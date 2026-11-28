@@ -20,6 +20,10 @@ test("Stripe checkout authorization, idempotency and signed payment confirmation
     DROPBOX_REDIRECT_URI:
       "http://localhost:8080/api/integrations/dropbox/callback",
     STRIPE_SECRET_KEY: "sk_test_local_contract_test_only",
+    STRIPE_TEST_SECRET_KEY: "sk_test_local_contract_test_only",
+    STRIPE_TEST_WEBHOOK_SECRET: "whsec_local_contract_test_only",
+    STRIPE_LIVE_SECRET_KEY: "sk_live_local_contract_test_only",
+    STRIPE_LIVE_WEBHOOK_SECRET: "whsec_live_local_contract_test_only",
     STRIPE_WEBHOOK_SECRET: "whsec_local_contract_test_only",
   });
   const { pool } = await import("../src/config/database.js");
@@ -106,9 +110,77 @@ test("Stripe checkout authorization, idempotency and signed payment confirmation
   try {
     await migrate();
     await migrate();
+    const { paymentConfiguration, changePaymentMode, stripeCredentials } =
+      await import("../src/services/payments.service.js");
+    assert.equal((await paymentConfiguration()).testMode, true);
+    await assert.rejects(
+      changePaymentMode({ role: "manager" }, "live"),
+      /Only an owner/,
+    );
+    await changePaymentMode({ role: "owner", status: "Active" }, "live");
+    assert.equal((await paymentConfiguration()).testMode, false);
+    assert.equal(
+      stripeCredentials("live").key,
+      process.env.STRIPE_LIVE_SECRET_KEY,
+    );
+    assert.equal(stripeCredentials("test").key, process.env.STRIPE_SECRET_KEY);
+    await changePaymentMode({ role: "owner", status: "Active" }, "test");
+    await assert.rejects(
+      changePaymentMode(
+        {
+          role: "owner",
+          status: "Active",
+          role_profile: "admin",
+          permissions: { "settings.manage": false },
+        },
+        "live",
+      ),
+      /Only an owner/,
+    );
+
     server = createApp().listen(0, "127.0.0.1");
     await new Promise((r) => server.once("listening", r));
     const root = `http://127.0.0.1:${server.address().port}/api`;
+    const eventBody = JSON.stringify({
+      id: "evt_mode_contract",
+      type: "checkout.session.completed",
+      livemode: true,
+      data: { object: { livemode: true, metadata: {} } },
+    });
+    const wrongSignature = stripe.webhooks.generateTestHeaderString({
+      payload: eventBody,
+      secret: process.env.STRIPE_TEST_WEBHOOK_SECRET,
+    });
+    assert.equal(
+      (
+        await fetch(root + "/payments/stripe/webhook", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "stripe-signature": wrongSignature,
+          },
+          body: eventBody,
+        })
+      ).status,
+      400,
+    );
+    const liveSignature = stripe.webhooks.generateTestHeaderString({
+      payload: eventBody,
+      secret: process.env.STRIPE_LIVE_WEBHOOK_SECRET,
+    });
+    assert.equal(
+      (
+        await fetch(root + "/payments/stripe/webhook", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "stripe-signature": liveSignature,
+          },
+          body: eventBody,
+        })
+      ).status,
+      200,
+    );
     class Client {
       cookie = "";
       csrf = "";
@@ -255,6 +327,19 @@ test("Stripe checkout authorization, idempotency and signed payment confirmation
       (await customer.request("/payments/config")).data.enabled,
       true,
     );
+    assert.equal(
+      (await customer.request("/payments/mode", "PUT", { mode: "live" }))
+        .status,
+      403,
+    );
+    assert.equal(
+      (
+        await customer.request(`/invoices/${id}/checkout`, "POST", {
+          paymentMode: "live",
+        })
+      ).status,
+      409,
+    );
     const first = await customer.request(`/invoices/${id}/checkout`, "POST", {
       amount: 1,
       currency: "gbp",
@@ -290,6 +375,7 @@ test("Stripe checkout authorization, idempotency and signed payment confirmation
       const body = JSON.stringify({
         id,
         object: "event",
+        livemode: false,
         type,
         data: { object },
       });
@@ -312,6 +398,11 @@ test("Stripe checkout authorization, idempotency and signed payment confirmation
     const eventId = "evt_payment_confirmed";
     session.status = "complete";
     session.payment_status = "paid";
+    await assert.rejects(
+      changePaymentMode({ role: "owner", status: "Active" }, "live"),
+      /checkout sessions are open/,
+    );
+    assert.equal((await paymentConfiguration()).testMode, true);
     assert.equal((await webhook(session, { signature: false })).status, 400);
     assert.equal(
       (await owner.request("/workspace")).data.invoices.find((i) => i.id === id)

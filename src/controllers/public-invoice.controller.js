@@ -110,7 +110,7 @@ export async function view(req, res) {
       email: r.customer.email,
       phone: r.customer.phone,
     },
-    payment: paymentConfiguration(),
+    payment: await paymentConfiguration(),
   });
 }
 export async function logo(req, res) {
@@ -166,7 +166,15 @@ export async function checkout(req, res) {
   );
   const { token, row } = await read(req);
   if (row.data.status === "Paid") return res.json({ paid: true });
-  res.json(await createPublicCheckout(await actor(row, token), row.id));
+  res.json(
+    await createPublicCheckout(
+      {
+        ...(await actor(row, token)),
+        expectedPaymentMode: req.body?.paymentMode,
+      },
+      row.id,
+    ),
+  );
 }
 export async function status(req, res) {
   const { token, row } = await read(req);

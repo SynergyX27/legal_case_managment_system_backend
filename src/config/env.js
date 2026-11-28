@@ -47,6 +47,18 @@ const schema = z.object({
   SESSION_SECRET: z.string().min(32),
   APP_ORIGIN: z.string().url(),
   APP_ENCRYPTION_KEY: z.string().regex(/^[a-fA-F0-9]{64}$/),
+  STRIPE_TEST_SECRET_KEY: z
+    .union([z.literal(""), z.string().regex(/^sk_test_/)])
+    .default(""),
+  STRIPE_TEST_WEBHOOK_SECRET: z
+    .union([z.literal(""), z.string().startsWith("whsec_")])
+    .default(""),
+  STRIPE_LIVE_SECRET_KEY: z
+    .union([z.literal(""), z.string().regex(/^sk_live_/)])
+    .default(""),
+  STRIPE_LIVE_WEBHOOK_SECRET: z
+    .union([z.literal(""), z.string().startsWith("whsec_")])
+    .default(""),
   STRIPE_SECRET_KEY: z
     .union([z.literal(""), z.string().regex(/^sk_(test|live)_/)])
     .default(""),

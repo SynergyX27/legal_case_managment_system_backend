@@ -278,6 +278,19 @@ export function userError(err, req, status) {
         "Ask your case team to send a new invoice link. Do not try to change the address in the link.",
       ],
     );
+  if (
+    /Payment mode changed|Payment mode cannot change|This payment mode is not ready|previous Stripe setup/.test(
+      raw,
+    )
+  )
+    return result(
+      "PAYMENT_MODE_REVIEW",
+      "Payment settings need attention",
+      raw,
+      [
+        "Follow the instructions above. Review the current payment mode before continuing.",
+      ],
+    );
   if (/checkout.*expired/i.test(raw))
     return result(
       "PAYMENT_PAGE_EXPIRED",

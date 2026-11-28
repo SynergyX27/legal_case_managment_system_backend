@@ -10,19 +10,79 @@ import { assert, HttpError } from "../utils/errors.js";
 import { accessibleCase } from "../models/case.model.js";
 import { activity, audit, notify } from "../models/audit.model.js";
 
-let client;
-export function stripeClient() {
-  assert(env.STRIPE_SECRET_KEY, 503, "Online payments are not configured");
-  return (client ??= new Stripe(env.STRIPE_SECRET_KEY, {
-    timeout: 20000,
-    maxNetworkRetries: 1,
-  }));
+const clients = new Map();
+export function stripeCredentials(mode = "test") {
+  const prefix = mode === "live" ? "STRIPE_LIVE" : "STRIPE_TEST";
+  // Legacy credentials are accepted only by automated tests, never as a live fallback.
+  const legacy =
+    env.NODE_ENV === "test" &&
+    env.STRIPE_SECRET_KEY.startsWith(mode === "live" ? "sk_live_" : "sk_test_");
+  return {
+    key: env[prefix + "_SECRET_KEY"] || (legacy ? env.STRIPE_SECRET_KEY : ""),
+    secret:
+      env[prefix + "_WEBHOOK_SECRET"] ||
+      (legacy ? env.STRIPE_WEBHOOK_SECRET : ""),
+  };
 }
-export const paymentConfiguration = () => ({
-  enabled: !!(env.STRIPE_SECRET_KEY && env.STRIPE_WEBHOOK_SECRET),
-  currency: "usd",
-  testMode: env.STRIPE_SECRET_KEY.startsWith("sk_test_"),
-});
+export function stripeClient(mode = "test") {
+  const { key } = stripeCredentials(mode);
+  assert(
+    key,
+    503,
+    "Online payments are not configured. Ask the owner to finish Stripe setup",
+  );
+  if (!clients.has(key))
+    clients.set(key, new Stripe(key, { timeout: 20000, maxNetworkRetries: 1 }));
+  return clients.get(key);
+}
+export async function paymentMode(db = pool) {
+  const result = await db.query(
+    "SELECT value FROM legalflow.settings WHERE key='stripe_payment_mode'",
+  );
+  return result.rows[0]?.value === "live" ? "live" : "test";
+}
+export async function paymentConfiguration() {
+  const mode = await paymentMode();
+  const { key, secret } = stripeCredentials(mode);
+  return {
+    enabled: !!(key && secret),
+    currency: "usd",
+    testMode: mode === "test",
+  };
+}
+export async function changePaymentMode(user, mode) {
+  assert(
+    user.role === "owner" && can(user, "settings.manage"),
+    403,
+    "Only an owner with Settings permission can change payment mode",
+  );
+  assert(["test", "live"].includes(mode), 422, "Choose Test mode or Live mode");
+  return transaction(async (db) => {
+    await db.query("SELECT pg_advisory_xact_lock(724601)");
+    if ((await paymentMode(db)) !== mode) {
+      const { key, secret } = stripeCredentials(mode);
+      assert(
+        key && secret,
+        409,
+        "This payment mode is not ready. Ask the owner to configure its Stripe API key and webhook signing secret before switching",
+      );
+      const active = await db.query(
+        "SELECT 1 FROM legalflow.invoice_payments WHERE status IN ('creating','open','processing') LIMIT 1",
+      );
+      assert(
+        !active.rowCount,
+        409,
+        "Payment mode cannot change while checkout sessions are open or payments are processing. Let customers finish, or wait for checkout sessions to expire and check their payment status from Invoices. Then try again. Do not create replacement invoices",
+      );
+      await db.query(
+        "INSERT INTO legalflow.settings(key,value) VALUES('stripe_payment_mode',$1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [mode],
+      );
+      await audit(db, user, "payments.mode-changed", mode);
+    }
+    return { ok: true, testMode: mode === "test" };
+  });
+}
 export function invoiceAmountCents(invoice) {
   const amount = invoiceTotals(invoice).total;
   assert(
@@ -91,6 +151,20 @@ async function authorizedInvoice(user, id, db = pool, lock = false) {
 }
 async function reservePayment(user, invoiceId) {
   return transaction(async (db) => {
+    await db.query("SELECT pg_advisory_xact_lock(724601)");
+    const selectedMode = await paymentMode(db);
+    const credentials = stripeCredentials(selectedMode);
+    assert(
+      credentials.key && credentials.secret,
+      503,
+      "Online payments are not configured. Ask the owner to finish Stripe setup",
+    );
+    assert(
+      user.expectedPaymentMode === undefined ||
+        user.expectedPaymentMode === selectedMode,
+      409,
+      "Payment mode changed since you opened this invoice. Refresh the page and review whether payment is TEST or LIVE before continuing",
+    );
     const invoice = await authorizedInvoice(user, invoiceId, db, true);
     assert(
       user.role === "customer" && user.client_id === invoice.client_id,
@@ -128,9 +202,17 @@ async function reservePayment(user, invoiceId) {
           },
         },
       ],
-      metadata: { invoiceId: invoice.id, paymentId: id },
+      metadata: {
+        invoiceId: invoice.id,
+        paymentId: id,
+        paymentMode: selectedMode,
+      },
       payment_intent_data: {
-        metadata: { invoiceId: invoice.id, paymentId: id },
+        metadata: {
+          invoiceId: invoice.id,
+          paymentId: id,
+          paymentMode: selectedMode,
+        },
       },
       success_url: user.publicReturnUrl
         ? publicReturn(user.publicReturnUrl, "success")
@@ -194,6 +276,7 @@ export async function applyStripeSession(session, event = null) {
       )
     ).rows[0];
     if (!payment) return;
+    attemptMode(payment);
     assert(
       session.mode === "payment" &&
         session.client_reference_id === invoiceId &&
@@ -203,7 +286,10 @@ export async function applyStripeSession(session, event = null) {
       "Stripe payment reference does not match the invoice",
     );
     assert(
-      session.livemode === env.STRIPE_SECRET_KEY.startsWith("sk_live_"),
+      session.livemode ===
+        ((payment.checkout_parameters?.metadata?.paymentMode ||
+          (env.NODE_ENV === "test" ? "test" : "legacy")) ===
+          "live"),
       409,
       "Stripe payment mode does not match the configured account",
     );
@@ -238,6 +324,7 @@ export async function applyStripeSession(session, event = null) {
             status: "Paid",
             paidAt,
             paymentMethod: "stripe",
+            stripePaymentMode: session.livemode ? "live" : "test",
             stripePaymentId: payment.id,
             stripeSessionId: session.id,
           }),
@@ -309,6 +396,7 @@ export async function applyStripeSession(session, event = null) {
 // Reconcile a legacy key before rotating it. Never create another checkout
 // until Stripe has been checked for a session with this exact payment identity.
 async function recoverChangedCheckout(user, payment) {
+  const mode = attemptMode(payment);
   assert(
     Date.now() - new Date(payment.created_at).getTime() >= 60000,
     409,
@@ -320,7 +408,7 @@ async function recoverChangedCheckout(user, payment) {
     0,
     Math.floor(new Date(payment.created_at).getTime() / 1000) - 600,
   );
-  for await (const session of stripeClient().checkout.sessions.list({
+  for await (const session of stripeClient(mode).checkout.sessions.list({
     created: { gte: since },
     limit: 100,
   })) {
@@ -343,7 +431,7 @@ async function recoverChangedCheckout(user, payment) {
     "Multiple Stripe sessions require an owner review before retrying",
   );
   if (matches.length) {
-    const session = await stripeClient().checkout.sessions.retrieve(
+    const session = await stripeClient(mode).checkout.sessions.retrieve(
       matches[0].id,
     );
     // Validate the current Stripe object before linking it to a local attempt.
@@ -354,7 +442,10 @@ async function recoverChangedCheckout(user, payment) {
         session.client_reference_id === payment.invoice_id &&
         session.amount_total === Number(payment.amount_cents) &&
         session.currency === payment.currency &&
-        session.livemode === env.STRIPE_SECRET_KEY.startsWith("sk_live_"),
+        session.livemode ===
+          ((payment.checkout_parameters?.metadata?.paymentMode ||
+            (env.NODE_ENV === "test" ? "test" : "legacy")) ===
+            "live"),
       409,
       "The existing Stripe checkout does not match this invoice. Ask the owner to review it",
     );
@@ -401,13 +492,23 @@ async function recoverChangedCheckout(user, payment) {
   });
   return false;
 }
+function attemptMode(payment) {
+  const mode = payment.checkout_parameters?.metadata?.paymentMode;
+  assert(
+    mode === "test" || mode === "live" || env.NODE_ENV === "test",
+    409,
+    "This checkout belongs to the previous Stripe setup. Ask the owner to review the original Stripe account and reconcile or expire this payment before retrying",
+  );
+  return mode || "test";
+}
 export async function createCheckout(user, invoiceId, allowRecovery = true) {
   assert(
-    paymentConfiguration().enabled,
+    (await paymentConfiguration()).enabled,
     503,
     "Online payments are not configured. Ask the owner to finish Stripe setup",
   );
   let payment = await reservePayment(user, invoiceId);
+  const mode = attemptMode(payment);
   try {
     if (payment.status === "creating" && !payment.stripe_session_id) {
       // Older rejected attempts persisted the removed API parameter. Remove it
@@ -432,7 +533,7 @@ export async function createCheckout(user, invoiceId, allowRecovery = true) {
         if (await recoverChangedCheckout(user, payment)) return { paid: true };
         return await createCheckout(user, invoiceId, false);
       }
-      const session = await stripeClient().checkout.sessions.create(
+      const session = await stripeClient(mode).checkout.sessions.create(
         payment.checkout_parameters,
         { idempotencyKey: `legalflow-checkout-${payment.id}` },
       );
@@ -442,7 +543,7 @@ export async function createCheckout(user, invoiceId, allowRecovery = true) {
       );
       payment = { ...payment, stripe_session_id: session.id };
     }
-    const session = await stripeClient().checkout.sessions.retrieve(
+    const session = await stripeClient(mode).checkout.sessions.retrieve(
       payment.stripe_session_id,
     );
     await applyStripeSession(session);
@@ -539,10 +640,13 @@ export async function paymentStatus(user, invoiceId) {
       [invoiceId],
     )
   ).rows[0];
-  if (p?.stripe_session_id && paymentConfiguration().enabled) {
+  if (p?.stripe_session_id) {
+    const mode = attemptMode(p);
     try {
       await applyStripeSession(
-        await stripeClient().checkout.sessions.retrieve(p.stripe_session_id),
+        await stripeClient(mode).checkout.sessions.retrieve(
+          p.stripe_session_id,
+        ),
       );
     } catch (error) {
       if (error instanceof HttpError) throw error;
@@ -560,6 +664,7 @@ export async function paymentStatus(user, invoiceId) {
   return { status: current.data.status };
 }
 export async function processStripeEvent(event) {
+  const mode = event.livemode ? "live" : "test";
   if (
     ![
       "checkout.session.completed",
@@ -573,7 +678,9 @@ export async function processStripeEvent(event) {
   // session before releasing its attempt for another payment.
   const session =
     event.type === "checkout.session.async_payment_failed"
-      ? await stripeClient().checkout.sessions.retrieve(event.data.object.id)
+      ? await stripeClient(mode).checkout.sessions.retrieve(
+          event.data.object.id,
+        )
       : event.data.object;
   await applyStripeSession(session, event);
 }
@@ -600,6 +707,7 @@ export async function createPublicCheckout(user, invoiceId) {
       409,
       "Payment is being confirmed. Please refresh shortly",
     );
+    const mode = attemptMode(attempt);
     let validReturn = false;
     try {
       const u = new URL(attempt.checkout_parameters.success_url);
@@ -611,9 +719,9 @@ export async function createPublicCheckout(user, invoiceId) {
         (await publicInvoice(token)).id === invoiceId;
     } catch {}
     if (validReturn) return result;
-    let session = await stripeClient().checkout.sessions.retrieve(
-      attempt.stripe_session_id,
-    );
+    let session = await stripeClient(
+      attemptMode(attempt),
+    ).checkout.sessions.retrieve(attempt.stripe_session_id);
     if (session.payment_status === "paid") {
       await applyStripeSession(session);
       return { paid: true };
@@ -625,9 +733,11 @@ export async function createPublicCheckout(user, invoiceId) {
     );
     if (session.status === "open") {
       try {
-        session = await stripeClient().checkout.sessions.expire(session.id);
+        session = await stripeClient(mode).checkout.sessions.expire(session.id);
       } catch {
-        session = await stripeClient().checkout.sessions.retrieve(session.id);
+        session = await stripeClient(mode).checkout.sessions.retrieve(
+          session.id,
+        );
       }
     }
     await applyStripeSession(session);

@@ -132,6 +132,7 @@ api.post("/email/verify", emailAdminLimit, mail.verifyEmail);
 api.post("/email/retry", emailAdminLimit, mail.retryEmails);
 api.get("/invoice-picker", invoicePicker.search);
 api.get("/payments/config", payments.configuration);
+api.put("/payments/mode", payments.setMode);
 api.post("/invoices/:id/checkout", payments.checkout);
 api.post("/invoices/:id/payment-status", payments.status);
 api.post("/users", c.createUser);
@@ -212,15 +213,20 @@ const uploadLimit = rateLimit({
   legacyHeaders: false,
   message: { error: "Too many uploads. Try again in a minute" },
 });
-api.get("/company-folders",companyFiles.folders);
-api.post("/company-folders",companyFiles.saveFolder);
-api.patch("/company-folders/:id",companyFiles.saveFolder);
-api.delete("/company-folders/:id",companyFiles.removeFolder);
-api.get("/company-files",companyFiles.files);
-api.post("/company-files",uploadLimit,upload.single("file"),companyFiles.upload);
-api.patch("/company-files/:id",companyFiles.editFile);
-api.get("/company-files/:id/content",companyFiles.content);
-api.delete("/company-files/:id",companyFiles.removeFile);
+api.get("/company-folders", companyFiles.folders);
+api.post("/company-folders", companyFiles.saveFolder);
+api.patch("/company-folders/:id", companyFiles.saveFolder);
+api.delete("/company-folders/:id", companyFiles.removeFolder);
+api.get("/company-files", companyFiles.files);
+api.post(
+  "/company-files",
+  uploadLimit,
+  upload.single("file"),
+  companyFiles.upload,
+);
+api.patch("/company-files/:id", companyFiles.editFile);
+api.get("/company-files/:id/content", companyFiles.content);
+api.delete("/company-files/:id", companyFiles.removeFile);
 api.get("/file-manager/review-queue", fileManager.reviewQueue);
 api.get("/file-manager/folders", fileManager.folders);
 api.get("/file-manager/cases/:id/collections", fileManager.collections);
