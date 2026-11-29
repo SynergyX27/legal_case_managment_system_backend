@@ -226,6 +226,7 @@ api.post(
 );
 api.patch("/company-files/:id", companyFiles.editFile);
 api.get("/company-files/:id/content", companyFiles.content);
+api.get("/company-files/:id/thumbnail", companyFiles.thumbnail);
 api.delete("/company-files/:id", companyFiles.removeFile);
 api.get("/file-manager/review-queue", fileManager.reviewQueue);
 api.get("/file-manager/folders", fileManager.folders);
@@ -236,6 +237,7 @@ api.delete("/file-manager/collections/:id", fileManager.removeCollection);
 api.patch("/file-manager/files", fileManager.updateFiles);
 api.post("/documents", uploadLimit, upload.single("file"), d.upload);
 api.get("/documents/:id/content", d.content);
+api.get("/documents/:id/thumbnail", d.thumbnail);
 api.delete("/documents/:id", d.remove);
 api.get("/integrations/dropbox", d.status);
 api.post("/integrations/dropbox/connect", d.connect);

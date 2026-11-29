@@ -175,6 +175,12 @@ async function call(endpoint, { arg, body, json = false, range } = {}) {
       502,
       "Dropbox could not complete this file operation. Check the connection and try again",
     );
+    error.thumbnailUnavailable =
+      endpoint === "files/get_thumbnail_v2" &&
+      response.status === 409 &&
+      /unsupported|conversion_error|too_large/.test(
+        String(v.error_summary || ""),
+      );
     error.notFound =
       response.status === 409 &&
       String(v.error_summary || "").includes("not_found");
@@ -228,4 +234,30 @@ export async function uploadReservedFile(path, buffer) {
       body: buffer,
     })
   ).json();
+}
+
+export async function thumbnailFile(path) {
+  try {
+    const response = await call("files/get_thumbnail_v2", {
+      arg: {
+        resource: { ".tag": "path", path },
+        format: "jpeg",
+        size: "w256h256",
+        mode: "strict",
+      },
+    });
+    const buffer = Buffer.from(await response.arrayBuffer());
+    assertThumbnailSize(buffer);
+    return buffer;
+  } catch (error) {
+    if (error.thumbnailUnavailable) return null;
+    throw error;
+  }
+}
+function assertThumbnailSize(buffer) {
+  if (buffer.length > 1024 * 1024)
+    throw new HttpError(
+      502,
+      "Thumbnail is unavailable. Open or download the original file",
+    );
 }

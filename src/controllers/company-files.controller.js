@@ -44,14 +44,12 @@ export async function folders(req, res) {
     )
   ).rows[0].n;
   res.json({
-    folders: rows
-      .slice(0, 50)
-      .map((f) => ({
-        id: f.id,
-        name: f.name,
-        files: f.files,
-        updatedAt: f.updated_at.toISOString(),
-      })),
+    folders: rows.slice(0, 50).map((f) => ({
+      id: f.id,
+      name: f.name,
+      files: f.files,
+      updatedAt: f.updated_at.toISOString(),
+    })),
     unfiled,
     hasMore: rows.length > 50,
   });
@@ -134,7 +132,13 @@ export async function removeFolder(req, res) {
 export async function files(req, res) {
   authorize(req.user);
   const v = page
-    .extend({ folderId: z.string().max(100).default("") })
+    .extend({
+      folderId: z.string().max(100).default(""),
+      pageSize: z.coerce
+        .number()
+        .refine((n) => [40, 50].includes(n))
+        .default(50),
+    })
     .parse(req.query);
   const folder = v.folderId
     ? (
@@ -147,8 +151,8 @@ export async function files(req, res) {
   assert(!v.folderId || folder, 404, "Folder not found");
   const rows = (
     await pool.query(
-      "SELECT d.*,u.name AS uploader FROM legalflow.documents d JOIN legalflow.users u ON u.id=d.uploaded_by WHERE d.case_id IS NULL AND d.state='ready' AND COALESCE(d.company_folder_id,'')=$1 AND strpos(lower(d.name),lower($2))>0 ORDER BY d.created_at DESC,d.id LIMIT 51 OFFSET $3",
-      [v.folderId, v.q, v.offset],
+      "SELECT d.*,u.name AS uploader FROM legalflow.documents d JOIN legalflow.users u ON u.id=d.uploaded_by WHERE d.case_id IS NULL AND d.state='ready' AND COALESCE(d.company_folder_id,'')=$1 AND strpos(lower(d.name),lower($2))>0 ORDER BY d.created_at DESC,d.id LIMIT $4 OFFSET $3",
+      [v.folderId, v.q, v.offset, v.pageSize + 1],
     )
   ).rows;
   res.json({
@@ -159,8 +163,8 @@ export async function files(req, res) {
           updatedAt: folder.updated_at.toISOString(),
         }
       : null,
-    files: rows.slice(0, 50).map(documentView),
-    hasMore: rows.length > 50,
+    files: rows.slice(0, v.pageSize).map(documentView),
+    hasMore: rows.length > v.pageSize,
   });
 }
 export async function editFile(req, res) {
@@ -233,6 +237,10 @@ async function companyDocument(req) {
     ])
   ).rows[0];
   assert(d && d.case_id === null, 404, "Company file not found");
+}
+export async function thumbnail(req, res) {
+  await companyDocument(req);
+  return documents.thumbnail(req, res);
 }
 export async function content(req, res) {
   await companyDocument(req);

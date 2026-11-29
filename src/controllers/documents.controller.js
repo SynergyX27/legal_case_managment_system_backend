@@ -1,3 +1,4 @@
+import { createThumbnailCache } from "../services/thumbnail-cache.js";
 import {
   collectionAccess,
   fileEditAccess,
@@ -337,6 +338,26 @@ export async function upload(req, res) {
     )
   ).rows[0];
   res.status(201).json(documentView(d));
+}
+const cachedThumbnail = createThumbnailCache();
+export async function thumbnail(req, res) {
+  const d = await authorizeDocument(req.user, req.params.id);
+  assert(d.state === "ready", 404, "Document not found");
+  res.setHeader("Cache-Control", "private, no-cache");
+  res.setHeader("Vary", "Cookie, Authorization");
+  if (!d.mime?.startsWith("image/")) return res.status(204).end();
+  // Immutable storage path + version prevents renamed/replaced files sharing stale previews.
+  const key = `${d.id}:${d.dropbox_path}:${new Date(d.updated_at).toISOString()}`;
+  const bytes = await cachedThumbnail(key, () =>
+    dropbox.thumbnailFile(d.dropbox_path),
+  );
+  if (!bytes) return res.status(204).end();
+  const etag = '"' + createHash("sha256").update(bytes).digest("hex") + '"';
+  res.setHeader("ETag", etag);
+  if (req.headers["if-none-match"] === etag) return res.status(304).end();
+  res.setHeader("Content-Type", "image/jpeg");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.send(bytes);
 }
 export async function content(req, res) {
   const d = await authorizeDocument(req.user, req.params.id);

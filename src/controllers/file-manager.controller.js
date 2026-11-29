@@ -14,6 +14,10 @@ import { audit, activity } from "../models/audit.model.js";
 import { documentView } from "../models/workspace.model.js";
 const page = z.object({
   q: z.string().max(150).default(""),
+  pageSize: z.coerce
+    .number()
+    .refine((n) => [40, 50].includes(n))
+    .default(50),
   offset: z.coerce.number().int().min(0).max(100000).default(0),
 });
 export async function folders(req, res) {
@@ -65,7 +69,7 @@ export async function files(req, res) {
     .parse(req.query);
   const rows = (
     await pool.query(
-      "SELECT d.*,u.name AS uploader FROM legalflow.documents d JOIN legalflow.users u ON u.id=d.uploaded_by WHERE d.case_id=$1 AND d.state='ready' AND ($2='' OR d.collection_id=$2) AND ($3::boolean OR d.approval='approved') AND strpos(lower(d.name),lower($4))>0 AND ($5='' OR d.approval=$5) AND ($7='' OR d.kind=$7) AND ($8::boolean OR EXISTS (SELECT 1 FROM legalflow.file_collections f WHERE f.id=d.collection_id AND f.section='visuals')) ORDER BY d.created_at DESC,d.id LIMIT 51 OFFSET $6",
+      "SELECT d.*,u.name AS uploader FROM legalflow.documents d JOIN legalflow.users u ON u.id=d.uploaded_by WHERE d.case_id=$1 AND d.state='ready' AND ($2='' OR d.collection_id=$2) AND ($3::boolean OR d.approval='approved') AND strpos(lower(d.name),lower($4))>0 AND ($5='' OR d.approval=$5) AND ($7='' OR d.kind=$7) AND ($8::boolean OR EXISTS (SELECT 1 FROM legalflow.file_collections f WHERE f.id=d.collection_id AND f.section='visuals')) ORDER BY d.created_at DESC,d.id LIMIT $9 OFFSET $6",
       [
         req.params.id,
         v.collectionId,
@@ -75,12 +79,13 @@ export async function files(req, res) {
         v.offset,
         v.kind,
         !req.user.role_profile || can(req.user, "files.legal"),
+        v.pageSize + 1,
       ],
     )
   ).rows;
   res.json({
-    files: rows.slice(0, 50).map(documentView),
-    hasMore: rows.length > 50,
+    files: rows.slice(0, v.pageSize).map(documentView),
+    hasMore: rows.length > v.pageSize,
   });
 }
 export async function saveCollection(req, res) {

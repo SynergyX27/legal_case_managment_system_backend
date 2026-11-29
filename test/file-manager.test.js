@@ -1,5 +1,5 @@
 import test from "node:test";
-import {readFile} from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { PGlite } from "@electric-sql/pglite";
 import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
@@ -58,7 +58,12 @@ test("file manager approvals, direct file authorization, retry idempotency and c
   const nativeFetch = globalThis.fetch;
   try {
     await migrate();
-    await pool.query(await readFile(new URL("../../Company_Folders_Database_Update.sql",import.meta.url),"utf8"));
+    await pool.query(
+      await readFile(
+        new URL("../../Company_Folders_Database_Update.sql", import.meta.url),
+        "utf8",
+      ),
+    );
     async function user(username, role, managerId) {
       return createUserRecord(
         {
@@ -84,29 +89,105 @@ test("file manager approvals, direct file authorization, retry idempotency and c
       member = await findUser(extra.id),
       managerActor = await findUser(extraManager.id),
       customerActor = await findUser(customer.id);
-    const companyResponse=()=>({value:null,json(v){this.value=v;return this;}});
-    const company = await import("../src/controllers/company-files.controller.js");
-    const folderResponse=companyResponse();
-    await company.saveFolder({user:actor,params:{},body:{name:"Policies"}},folderResponse);
-    const folderId=folderResponse.value.id;
-    await assert.rejects(()=>company.saveFolder({user:actor,params:{},body:{name:"policies"}},companyResponse()),/already uses/);
-    await assert.rejects(()=>company.folders({user:managerActor,query:{}},companyResponse()));
-    await assert.rejects(()=>company.folders({user:customerActor,query:{}},companyResponse()));
-    await pool.query("INSERT INTO legalflow.documents(id,name,mime,bytes,kind,dropbox_path,uploaded_by,state,approval) VALUES('company-test','policy.pdf','application/pdf',50,'pdf','/company/test',$1,'ready','approved')",[actor.id]);
-    const unfiledResponse=companyResponse();
-    await company.files({user:actor,query:{}},unfiledResponse);
-    assert.equal(unfiledResponse.value.files[0].name,'policy.pdf');
-    await company.editFile({user:actor,params:{id:'company-test'},body:{updatedAt:unfiledResponse.value.files[0].updatedAt,folderId,name:'renamed.pdf'}},companyResponse());
-    const foldersResponse=companyResponse();await company.folders({user:actor,query:{}},foldersResponse);
-    const folderVersion=foldersResponse.value.folders[0].updatedAt;
-    assert.equal(foldersResponse.value.folders[0].files,1);
-    await assert.rejects(()=>company.removeFolder({user:actor,params:{id:folderId},body:{updatedAt:folderVersion}},companyResponse()),/Move or delete/);
-    await assert.rejects(()=>company.editFile({user:actor,params:{id:'company-test'},body:{updatedAt:'2000-01-01T00:00:00.000Z',name:'stale.pdf'}},companyResponse()),/File changed/);
-    const fileResponse=companyResponse();await company.files({user:actor,query:{folderId}},fileResponse);
-    assert.equal(fileResponse.value.files[0].name,'renamed.pdf');
-    assert.match(fileResponse.value.files[0].url,/company-files/);
-    await company.editFile({user:actor,params:{id:'company-test'},body:{updatedAt:fileResponse.value.files[0].updatedAt,folderId:''}},companyResponse());
-    await company.removeFolder({user:actor,params:{id:folderId},body:{updatedAt:folderVersion}},companyResponse());
+    const companyResponse = () => ({
+      value: null,
+      json(v) {
+        this.value = v;
+        return this;
+      },
+    });
+    const company =
+      await import("../src/controllers/company-files.controller.js");
+    const folderResponse = companyResponse();
+    await company.saveFolder(
+      { user: actor, params: {}, body: { name: "Policies" } },
+      folderResponse,
+    );
+    const folderId = folderResponse.value.id;
+    await assert.rejects(
+      () =>
+        company.saveFolder(
+          { user: actor, params: {}, body: { name: "policies" } },
+          companyResponse(),
+        ),
+      /already uses/,
+    );
+    await assert.rejects(() =>
+      company.folders({ user: managerActor, query: {} }, companyResponse()),
+    );
+    await assert.rejects(() =>
+      company.folders({ user: customerActor, query: {} }, companyResponse()),
+    );
+    await pool.query(
+      "INSERT INTO legalflow.documents(id,name,mime,bytes,kind,dropbox_path,uploaded_by,state,approval) VALUES('company-test','policy.pdf','application/pdf',50,'pdf','/company/test',$1,'ready','approved')",
+      [actor.id],
+    );
+    const unfiledResponse = companyResponse();
+    await company.files({ user: actor, query: {} }, unfiledResponse);
+    assert.equal(unfiledResponse.value.files[0].name, "policy.pdf");
+    await company.editFile(
+      {
+        user: actor,
+        params: { id: "company-test" },
+        body: {
+          updatedAt: unfiledResponse.value.files[0].updatedAt,
+          folderId,
+          name: "renamed.pdf",
+        },
+      },
+      companyResponse(),
+    );
+    const foldersResponse = companyResponse();
+    await company.folders({ user: actor, query: {} }, foldersResponse);
+    const folderVersion = foldersResponse.value.folders[0].updatedAt;
+    assert.equal(foldersResponse.value.folders[0].files, 1);
+    await assert.rejects(
+      () =>
+        company.removeFolder(
+          {
+            user: actor,
+            params: { id: folderId },
+            body: { updatedAt: folderVersion },
+          },
+          companyResponse(),
+        ),
+      /Move or delete/,
+    );
+    await assert.rejects(
+      () =>
+        company.editFile(
+          {
+            user: actor,
+            params: { id: "company-test" },
+            body: { updatedAt: "2000-01-01T00:00:00.000Z", name: "stale.pdf" },
+          },
+          companyResponse(),
+        ),
+      /File changed/,
+    );
+    const fileResponse = companyResponse();
+    await company.files({ user: actor, query: { folderId } }, fileResponse);
+    assert.equal(fileResponse.value.files[0].name, "renamed.pdf");
+    assert.match(fileResponse.value.files[0].url, /company-files/);
+    await company.editFile(
+      {
+        user: actor,
+        params: { id: "company-test" },
+        body: {
+          updatedAt: fileResponse.value.files[0].updatedAt,
+          folderId: "",
+        },
+      },
+      companyResponse(),
+    );
+    await company.removeFolder(
+      {
+        user: actor,
+        params: { id: folderId },
+        body: { updatedAt: folderVersion },
+      },
+      companyResponse(),
+    );
     await pool.query("DELETE FROM legalflow.documents WHERE id='company-test'");
     const record = (id) => ({
       id,
@@ -159,6 +240,7 @@ test("file manager approvals, direct file authorization, retry idempotency and c
     env.DROPBOX_APP_KEY = "test-key";
     env.DROPBOX_APP_SECRET = "test-secret";
     env.DROPBOX_REFRESH_TOKEN = "test-refresh";
+    let thumbnailCalls = 0;
     globalThis.fetch = async (url, options = {}) => {
       if (!String(url).includes("dropbox")) return nativeFetch(url, options);
       if (String(url).includes("/oauth2/token"))
@@ -177,6 +259,14 @@ test("file manager approvals, direct file authorization, retry idempotency and c
       if (String(url).endsWith("/files/delete_v2")) {
         remote.delete(arg.path);
         return Response.json({ metadata: {} });
+      }
+      if (String(url).endsWith("/files/get_thumbnail_v2")) {
+        thumbnailCalls++;
+        assert.equal(arg.size, "w256h256");
+        assert.equal(arg.resource[".tag"], "path");
+        return new Response(Buffer.from([255, 216, 255, 217]), {
+          headers: { "Content-Type": "image/jpeg" },
+        });
       }
       if (String(url).endsWith("/files/download")) {
         const bytes = remote.get(arg.path);
@@ -485,25 +575,155 @@ test("file manager approvals, direct file authorization, retry idempotency and c
     );
     assert.equal(last.value.files.length, 2);
     assert.equal(last.value.hasMore, false);
+    const batch40 = response();
+    await fm.files(
+      {
+        user: customerActor,
+        params: { id: "case-one" },
+        query: { collectionId: "vis-to", pageSize: 40 },
+      },
+      batch40,
+    );
+    assert.equal(batch40.value.files.length, 40);
+    const { thumbnail } =
+      await import("../src/controllers/documents.controller.js");
+    const thumbResponse = () => ({
+      headers: {},
+      statusCode: 200,
+      setHeader(k, v) {
+        this.headers[k] = v;
+      },
+      status(v) {
+        this.statusCode = v;
+        return this;
+      },
+      send(v) {
+        this.value = v;
+        return this;
+      },
+      end() {
+        return this;
+      },
+    });
+    const request = {
+      user: customerActor,
+      params: { id: "bulk-1" },
+      headers: {},
+    };
+    const thumb = thumbResponse();
+    await thumbnail(request, thumb);
+    assert.equal(thumb.headers["Content-Type"], "image/jpeg");
+    assert.equal(thumbnailCalls, 1);
+    const cached = thumbResponse();
+    await thumbnail(
+      { ...request, headers: { "if-none-match": thumb.headers.ETag } },
+      cached,
+    );
+    assert.equal(cached.statusCode, 304);
+    assert.equal(thumbnailCalls, 1);
+    await pool.query(
+      "UPDATE legalflow.documents SET approval='pending' WHERE id='bulk-1'",
+    );
+    await assert.rejects(
+      thumbnail(
+        { ...request, headers: { "if-none-match": thumb.headers.ETag } },
+        thumbResponse(),
+      ),
+      (e) => e.status === 404,
+    );
+    assert.equal(
+      thumbnailCalls,
+      1,
+      "Denied requests must never read cached bytes",
+    );
+    await pool.query(
+      "UPDATE legalflow.documents SET approval='approved' WHERE id='bulk-1'",
+    );
+    await pool.query(
+      "INSERT INTO legalflow.documents(id,name,mime,bytes,kind,dropbox_path,uploaded_by,state) VALUES('company-thumb','photo.jpg','image/jpeg',12,'image','/company/photo',$1,'ready')",
+      [actor.id],
+    );
+    const companyThumb = thumbResponse();
+    await company.thumbnail(
+      { user: actor, params: { id: "company-thumb" }, headers: {} },
+      companyThumb,
+    );
+    assert.equal(companyThumb.value.length, 4);
+    await assert.rejects(
+      company.thumbnail(
+        { user: customerActor, params: { id: "company-thumb" }, headers: {} },
+        thumbResponse(),
+      ),
+    );
+    await pool.query(
+      "DELETE FROM legalflow.documents WHERE id='company-thumb'",
+    );
     const snapshot = (await workspace(customerActor)).cases.find(
       (c) => c.id === "case-one",
     );
     assert.equal(snapshot.attachmentsCount, 1002);
     assert.equal(snapshot.attachments.length, 1000);
-    for (const [ext,mime] of Object.entries({mp3:"audio/mpeg",wav:"audio/wav",m4a:"audio/mp4",aac:"audio/aac",ogg:"audio/ogg"})) {
-      const buffer=await readFile(new URL(`./fixtures/audio/sample.${ext}`,import.meta.url));
-      for(const companyFile of [false,true]){
-        const r=response();const fileId=`audio-${companyFile?'company':'case'}-${ext}`;
-        await upload({user:companyFile?actor:field,body:companyFile?{}:{caseId:"case-one",collectionId:"general-docs"},headers:{"x-upload-id":fileId},file:{originalname:`recording.${ext}`,buffer,size:buffer.length}},r);
-        assert.equal(r.value.type,"audio");assert.equal(r.value.mime,mime);
-        assert.equal(r.value.approval,companyFile?"approved":"pending");
-        await assert.rejects(()=>authorizeDocument(customerActor,fileId));
+    for (const [ext, mime] of Object.entries({
+      mp3: "audio/mpeg",
+      wav: "audio/wav",
+      m4a: "audio/mp4",
+      aac: "audio/aac",
+      ogg: "audio/ogg",
+    })) {
+      const buffer = await readFile(
+        new URL(`./fixtures/audio/sample.${ext}`, import.meta.url),
+      );
+      for (const companyFile of [false, true]) {
+        const r = response();
+        const fileId = `audio-${companyFile ? "company" : "case"}-${ext}`;
+        await upload(
+          {
+            user: companyFile ? actor : field,
+            body: companyFile
+              ? {}
+              : { caseId: "case-one", collectionId: "general-docs" },
+            headers: { "x-upload-id": fileId },
+            file: {
+              originalname: `recording.${ext}`,
+              buffer,
+              size: buffer.length,
+            },
+          },
+          r,
+        );
+        assert.equal(r.value.type, "audio");
+        assert.equal(r.value.mime, mime);
+        assert.equal(r.value.approval, companyFile ? "approved" : "pending");
+        await assert.rejects(() => authorizeDocument(customerActor, fileId));
       }
     }
-    await assert.rejects(()=>upload({user:actor,body:{},headers:{},file:{originalname:"fake.mp3",buffer:Buffer.from("not audio"),size:9}},response()),/Supported files/);
-    await pool.query("UPDATE legalflow.cases SET manager_id=$2 WHERE id=$1",['case-one',managerActor.id]);
-    assert.equal((await workspace(office)).notifications.filter(n=>n.kind==='file-review').length,0);
-
+    await assert.rejects(
+      () =>
+        upload(
+          {
+            user: actor,
+            body: {},
+            headers: {},
+            file: {
+              originalname: "fake.mp3",
+              buffer: Buffer.from("not audio"),
+              size: 9,
+            },
+          },
+          response(),
+        ),
+      /Supported files/,
+    );
+    await pool.query("UPDATE legalflow.cases SET manager_id=$2 WHERE id=$1", [
+      "case-one",
+      managerActor.id,
+    ]);
+    assert.equal(
+      (await workspace(office)).notifications.filter(
+        (n) => n.kind === "file-review",
+      ).length,
+      0,
+    );
   } finally {
     globalThis.fetch = nativeFetch;
     await pool.end();
