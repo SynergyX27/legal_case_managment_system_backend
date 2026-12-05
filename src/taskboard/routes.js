@@ -166,6 +166,17 @@ taskboard.get("/state", async (req, res) => {
       values,
     )
   ).rows;
+  const loadedCaseIds = new Set(cases.map(c => c.id));
+  const missingCaseIds = [...new Set(jobs.map(job => job.case_id))]
+    .filter(caseId => !loadedCaseIds.has(caseId));
+  if (missingCaseIds.length) {
+    const linked = await pool.query(
+      `SELECT c.id,c.number,c.manager_id,c.data FROM legalflow.cases c
+        WHERE ${cond} AND c.id=ANY(${values.length + 1}::text[])`,
+      [...values, missingCaseIds],
+    );
+    cases.push(...linked.rows);
+  }
   const people = (
     await pool.query(
       `SELECT u.id,u.name,u.email,u.phone,u.username,u.status,p.manager_id,p.data FROM legalflow.users u JOIN legalflow.crew_profiles p ON p.user_id=u.id WHERE u.deleted_at IS NULL AND ${u.role === "owner" ? "TRUE" : u.role === "manager" ? "(p.manager_id=$1 OR EXISTS(SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id JOIN legalflow.cases c ON c.id=a.case_id WHERE tc.user_id=u.id AND c.manager_id=$1))" : "u.id=$1"} ORDER BY u.name`,
@@ -237,6 +248,7 @@ taskboard.get("/state", async (req, res) => {
       ref: c.data.ref,
       community: c.data.community,
       city: c.data.city,
+      zip: c.data.zip,
       state: c.data.state,
       county: c.data.county,
       priority: c.data.priority,
@@ -522,6 +534,44 @@ taskboard.post("/assignments", async (req, res) =>
 taskboard.put("/assignments/:id", async (req, res) =>
   res.json({ id: await saveJob(req, req.params.id) }),
 );
+taskboard.get("/assignments/:id/messages", async (req, res) => {
+  const before = z.string().regex(/^[1-9]\d{0,18}$/)
+    .refine(value => value.length < 19 || value <= "9223372036854775807")
+    .optional().parse(req.query.before);
+  const result = await transaction(async db => {
+    const a = await assignment(db, req.user, req.params.id);
+    const { rows } = await db.query(
+      `SELECT m.id::text, m.user_id AS "authorId", u.name AS "authorName",
+              m.body, m.sent_at AS "sentAt"
+         FROM legalflow.task_messages m JOIN legalflow.users u ON u.id=m.user_id
+        WHERE m.assignment_id=$1 AND ($2::bigint IS NULL OR m.id<$2::bigint)
+        ORDER BY m.id DESC LIMIT 51`,
+      [a.id, before ?? null],
+    );
+    return { messages: rows.slice(0, 50).reverse(), hasOlder: rows.length > 50 };
+  });
+  res.set("Cache-Control", "private, no-store").json(result);
+});
+
+taskboard.post("/assignments/:id/messages", async (req, res) => {
+  const { body, clientId } = z.object({
+    body: z.string().trim().min(1).max(4000),
+    clientId: z.string().uuid(),
+  }).parse(req.body);
+  const message = await transaction(async db => {
+    const a = await assignment(db, req.user, req.params.id);
+    const { rows } = await db.query(
+      `INSERT INTO legalflow.task_messages (assignment_id,user_id,client_id,body)
+       VALUES ($1,$2,$3,$4)
+       ON CONFLICT (assignment_id,user_id,client_id) DO UPDATE SET client_id=EXCLUDED.client_id
+       RETURNING id::text, user_id AS "authorId", body, sent_at AS "sentAt"`,
+      [a.id, req.user.id, clientId, body],
+    );
+    return { ...rows[0], authorName: req.user.name };
+  });
+  res.set("Cache-Control", "private, no-store").json(message);
+});
+
 taskboard.post("/assignments/:id/update", async (req, res) => {
   const v = z
     .object({
