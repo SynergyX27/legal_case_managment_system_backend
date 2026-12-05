@@ -238,6 +238,7 @@ taskboard.get("/state", async (req, res) => {
       community: c.data.community,
       city: c.data.city,
       state: c.data.state,
+      county: c.data.county,
       priority: c.data.priority,
       address: c.data.address,
       date: c.data.serviceDate,
