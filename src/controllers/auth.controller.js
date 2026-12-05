@@ -131,7 +131,7 @@ export async function createUserRecord(input, actor = null) {
   });
 }
 export async function session(req, res) {
-  const user = req.session.userId ? await findUser(req.session.userId) : null;
+  const user = req.nativeSession ? req.user : req.session.userId ? await findUser(req.session.userId) : null;
   res.json({
     user: user?.status === "Active" ? publicUser(user) : null,
     csrfToken: csrfToken(req),

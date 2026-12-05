@@ -5,7 +5,7 @@ export const internal = (u) => u && u.role !== "customer";
 export const owner = (u) =>
   assert(u?.role === "owner", 403, "Only the owner can manage this resource");
 export function effectivePermissions(u) {
-  if (!u) return {};
+  if (!u || u.role === "crew") return {};
   if (
     u.role === "owner" &&
     (!u.role_profile || u.role_profile === "super_admin")

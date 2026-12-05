@@ -1,3 +1,4 @@
+import { taskboard } from "../taskboard/routes.js";
 import * as companyFiles from "../controllers/company-files.controller.js";
 import { permissionPolicy } from "../middleware/permissions.js";
 import * as fileManager from "../controllers/file-manager.controller.js";
@@ -86,6 +87,11 @@ const ipAuth = rateLimit({
 api.post("/auth/login", ipAuth, authThrottle(), auth.login);
 api.post("/auth/register", ipAuth, authThrottle(10), auth.register);
 api.use(requireAuth);
+api.use((req,res,next)=>{
+ if(req.user.role==='crew' && !req.path.startsWith('/taskboard') && !['/auth/logout','/auth/password','/mobile/auth/me','/mobile/auth/logout','/workspace','/notifications/read'].includes(req.path)) return res.status(403).json({error:'Your crew account can access assigned work through Task Board. Ask the case manager for help with other records.'});
+ next();
+});
+api.use('/taskboard',taskboard);
 api.use(permissionPolicy);
 api.get("/mobile/auth/me", (req, res) => res.json({ user: req.publicUser }));
 api.post("/mobile/auth/logout", mobile.logout);

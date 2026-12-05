@@ -5,6 +5,7 @@ import { pool } from "../config/database.js";
 import { publicUser } from "./user.model.js";
 import { caseScope, canMessage, can } from "../services/access.service.js";
 export async function workspace(u) {
+ if(u.role==='crew') return {accounts:[{id:'company',name:'LegalFlow'}],users:[publicUser(u)],clients:[],cases:[],invoices:[],events:[],activities:[],comments:[],documents:[],attachments:[],conversations:[],messages:[],customFields:[],preferences:{},rolePermissions:[],savedViews:[],chatRead:{},companyDocuments:[],notifications:(await pool.query('SELECT id,kind,text,link,read,at FROM legalflow.notifications WHERE user_id=$1 ORDER BY at DESC LIMIT 100',[u.id])).rows};
   const scope = caseScope(u);
   const rawCases = await withCaseBalances(
     pool,

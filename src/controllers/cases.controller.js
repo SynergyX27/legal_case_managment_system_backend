@@ -265,6 +265,7 @@ export async function deleteCase(req, res) {
           [mail.rows.map((m) => m.id)],
         );
       step = "delete-case";
+      assert(!(await db.query('SELECT 1 FROM legalflow.task_time t JOIN legalflow.task_assignments a ON a.id=t.assignment_id WHERE a.case_id=$1 LIMIT 1',[req.params.id])).rowCount,409,'This case has crew time records that must be retained. Keep the case and mark it Cancelled or Completed instead of deleting it.');
       await db.query("DELETE FROM legalflow.cases WHERE id=$1", [
         req.params.id,
       ]);
