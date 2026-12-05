@@ -125,6 +125,32 @@ taskboard.use((req, res, next) => {
   );
   next();
 });
+taskboard.get("/case-search", async (req, res) => {
+  assert(office(req.user), 403, "Only the owner and case managers can search for assignments.");
+  const lookup = z.object({
+    q: z.string().trim().min(1).max(120).optional(),
+    caseId: str.optional(),
+  }).refine(({ q, caseId }) => Boolean(q) !== Boolean(caseId)).safeParse(req.query);
+  assert(lookup.success, 422, "Enter up to 120 characters to search cases.");
+  const { q, caseId } = lookup.data;
+  const [condition, values] = scope(req.user);
+  const parameter = "$" + (values.length + 1);
+  const { rows } = await pool.query(
+    `SELECT c.id, c.number, c.data->>'tenant' AS tenant,
+            c.data->>'address' AS address, c.data->>'ref' AS ref,
+            c.data->>'serviceDate' AS date, c.data->>'serviceTime' AS time
+       FROM legalflow.cases c
+      WHERE ${condition}
+        AND ${caseId ? `c.id = ${parameter}` : `(strpos(lower(coalesce(c.number, '')), ${parameter}) > 0
+          OR strpos(lower(coalesce(c.data->>'tenant', '')), ${parameter}) > 0
+          OR strpos(lower(coalesce(c.data->>'address', '')), ${parameter}) > 0
+          OR strpos(lower(coalesce(c.data->>'ref', '')), ${parameter}) > 0)`}
+      ORDER BY (lower(c.number) = ${parameter}) DESC NULLS LAST, c.created_at DESC, c.id
+      LIMIT 26`,
+    [...values, caseId ?? q.toLowerCase()],
+  );
+  res.json({ cases: rows.slice(0, 25), hasMore: rows.length > 25 });
+});
 taskboard.get("/state", async (req, res) => {
   const u = req.user;
   const [cond, values] = scope(u);
