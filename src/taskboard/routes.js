@@ -137,13 +137,13 @@ taskboard.get("/case-search", async (req, res) => {
   const parameter = "$" + (values.length + 1);
   const { rows } = await pool.query(
     `SELECT c.id, c.number, c.data->>'tenant' AS tenant,
-            c.data->>'address' AS address, c.data->>'ref' AS ref,
+            coalesce(nullif(btrim(c.data->>'residentAddress'), ''), nullif(btrim(c.data->>'address'), ''), '') AS address, c.data->>'ref' AS ref,
             c.data->>'serviceDate' AS date, c.data->>'serviceTime' AS time
        FROM legalflow.cases c
       WHERE ${condition}
         AND ${caseId ? `c.id = ${parameter}` : `(strpos(lower(coalesce(c.number, '')), ${parameter}) > 0
           OR strpos(lower(coalesce(c.data->>'tenant', '')), ${parameter}) > 0
-          OR strpos(lower(coalesce(c.data->>'address', '')), ${parameter}) > 0
+          OR strpos(lower(coalesce(nullif(btrim(c.data->>'residentAddress'), ''), nullif(btrim(c.data->>'address'), ''), '')), ${parameter}) > 0
           OR strpos(lower(coalesce(c.data->>'ref', '')), ${parameter}) > 0)`}
       ORDER BY (lower(c.number) = ${parameter}) DESC NULLS LAST, c.created_at DESC, c.id
       LIMIT 26`,
@@ -252,7 +252,7 @@ taskboard.get("/state", async (req, res) => {
       state: c.data.state,
       county: c.data.county,
       priority: c.data.priority,
-      address: c.data.address,
+      address: c.data.residentAddress?.trim() || c.data.address?.trim() || "",
       date: c.data.serviceDate,
       time: c.data.serviceTime,
     })),
