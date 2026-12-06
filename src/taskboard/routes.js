@@ -117,7 +117,7 @@ async function profileAccess(db, u, key, write = false) {
 taskboard.use((req, res, next) => {
   assert(req.user.role!=='owner'||isSuper(req.user),403,'Task Board oversight is restricted to the main owner account. Ask the owner to check your access.');
   assert(req.user.role!=='manager'||can(req.user,'cases.details'),403,'Ask the owner to enable case-detail access before using Task Board.');
-  if(req.user.role==='manager' && req.method!=='GET')assert(can(req.user,'cases.edit'),403,'Your manager account is read-only. Ask the owner to enable case editing before changing Task Board records.');
+  if(req.user.role==='manager' && req.method!=='GET' && !(req.method==='POST' && /^\/assignments\/[^/]+\/messages\/read$/.test(req.path)))assert(can(req.user,'cases.edit'),403,'Your manager account is read-only. Ask the owner to enable case editing before changing Task Board records.');
   assert(
     ["owner", "manager", "crew"].includes(req.user.role),
     403,
@@ -534,6 +534,74 @@ taskboard.post("/assignments", async (req, res) =>
 taskboard.put("/assignments/:id", async (req, res) =>
   res.json({ id: await saveJob(req, req.params.id) }),
 );
+const chatStreams = new Set();
+function signalChat(assignment, recipient) {
+  for (const { user, response } of chatStreams) {
+    if (recipient ? user.id === recipient :
+      user.role === "owner" || user.id === assignment.manager_id || assignment.crew.includes(user.id)) {
+      if (!response.writableNeedDrain) response.write("event: chat\ndata: 1\n\n");
+    }
+  }
+}
+
+taskboard.get("/chat/events", (req, res) => {
+  res.set({
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "private, no-cache, no-transform",
+    "X-Accel-Buffering": "no",
+  });
+  res.flushHeaders();
+  const stream = { user: req.user, response: res };
+  chatStreams.add(stream);
+  res.write("event: chat\ndata: 1\n\n");
+  const heartbeat = setInterval(() => {
+    if (!res.writableNeedDrain) res.write(": heartbeat\n\n");
+  }, 15000);
+  const reconnect = setTimeout(() => res.end(), 120000);
+  res.on("close", () => {
+    clearInterval(heartbeat);
+    clearTimeout(reconnect);
+    chatStreams.delete(stream);
+  });
+});
+
+taskboard.get("/chat/unread", async (req, res) => {
+  const [condition, values] = scope(req.user);
+  const user = "$" + (values.length + 1);
+  const { rows } = await pool.query(
+    `SELECT m.assignment_id AS id, COUNT(*)::int AS count
+       FROM legalflow.task_messages m
+       JOIN legalflow.task_assignments a ON a.id=m.assignment_id
+       JOIN legalflow.cases c ON c.id=a.case_id
+       LEFT JOIN legalflow.task_message_reads r ON r.assignment_id=a.id AND r.user_id=${user}
+      WHERE ${condition}
+        AND m.user_id<>${user} AND m.id>COALESCE(r.last_read_id,0)
+        ${req.user.role === "crew" ? "AND EXISTS(SELECT 1 FROM legalflow.task_crew tc WHERE tc.assignment_id=a.id AND tc.user_id=$1)" : ""}
+      GROUP BY m.assignment_id`,
+    [...values, req.user.id],
+  );
+  res.set("Cache-Control", "private, no-store").json(Object.fromEntries(rows.map(row => [row.id, row.count])));
+});
+
+taskboard.post("/assignments/:id/messages/read", async (req, res) => {
+  const { through } = z.object({
+    through: z.string().regex(/^[1-9]\d{0,18}$/)
+      .refine(value => value.length < 19 || value <= "9223372036854775807"),
+  }).parse(req.body);
+  await transaction(async db => {
+    const a = await assignment(db, req.user, req.params.id);
+    await db.query(
+      `INSERT INTO legalflow.task_message_reads (assignment_id,user_id,last_read_id)
+       SELECT assignment_id,$2,id FROM legalflow.task_messages WHERE assignment_id=$1 AND id=$3::bigint
+       ON CONFLICT (assignment_id,user_id) DO UPDATE
+       SET last_read_id=GREATEST(task_message_reads.last_read_id,EXCLUDED.last_read_id)`,
+      [a.id, req.user.id, through],
+    );
+  });
+  signalChat(null, req.user.id);
+  res.json({ ok: true });
+});
+
 taskboard.get("/assignments/:id/messages", async (req, res) => {
   const before = z.string().regex(/^[1-9]\d{0,18}$/)
     .refine(value => value.length < 19 || value <= "9223372036854775807")
@@ -558,7 +626,7 @@ taskboard.post("/assignments/:id/messages", async (req, res) => {
     body: z.string().trim().min(1).max(4000),
     clientId: z.string().uuid(),
   }).parse(req.body);
-  const message = await transaction(async db => {
+  const { message, audience } = await transaction(async db => {
     const a = await assignment(db, req.user, req.params.id);
     const { rows } = await db.query(
       `INSERT INTO legalflow.task_messages (assignment_id,user_id,client_id,body)
@@ -567,8 +635,9 @@ taskboard.post("/assignments/:id/messages", async (req, res) => {
        RETURNING id::text, user_id AS "authorId", body, sent_at AS "sentAt"`,
       [a.id, req.user.id, clientId, body],
     );
-    return { ...rows[0], authorName: req.user.name };
+    return { message: { ...rows[0], authorName: req.user.name }, audience: a };
   });
+  signalChat(audience);
   res.set("Cache-Control", "private, no-store").json(message);
 });
 
