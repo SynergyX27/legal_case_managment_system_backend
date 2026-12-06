@@ -645,6 +645,7 @@ taskboard.post("/assignments/:id/update", async (req, res) => {
   const v = z
     .object({
       text: z.string().trim().min(1).max(5000),
+      kind: z.enum(["office note", "progress update", "completion note"]).optional(),
       eta: time.optional(),
       checklist: z
         .array(z.object({ text: str, done: z.boolean() }))
@@ -687,15 +688,18 @@ taskboard.post("/assignments/:id/update", async (req, res) => {
       );
       changes.reviewState = "Pending review";
     }
+    if (!v.kind || Object.keys(changes).length) {
+      await db.query(
+        "UPDATE legalflow.task_assignments SET data=data||$2::jsonb,version=version+1,updated_at=now() WHERE id=$1",
+        [a.id, JSON.stringify(changes)],
+      );
+    }
+    const kind = v.kind ?? "crew update";
     await db.query(
-      "UPDATE legalflow.task_assignments SET data=data||$2::jsonb,version=version+1,updated_at=now() WHERE id=$1",
-      [a.id, JSON.stringify(changes)],
+      "INSERT INTO legalflow.task_updates(id,assignment_id,user_id,text,kind) VALUES($1,$2,$3,$4,$5)",
+      [id(), a.id, req.user.id, v.text, kind],
     );
-    await db.query(
-      "INSERT INTO legalflow.task_updates(id,assignment_id,user_id,text) VALUES($1,$2,$3,$4)",
-      [id(), a.id, req.user.id, v.text],
-    );
-    await activity(db, req.user, a.case_id, v.text, "crew update");
+    await activity(db, req.user, a.case_id, v.text, kind);
     await notify(
       db,
       [a.manager_id, ...a.crew],
