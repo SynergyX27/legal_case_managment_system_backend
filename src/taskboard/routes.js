@@ -59,6 +59,17 @@ const jobSchema = z.object({
   leadId: z.string().max(200),
   instructions: z.string().max(10000),
   checklist: z.array(z.object({ text: str, done: z.boolean() })).max(50),
+  workItems: z.array(z.object({
+    id: z.string().uuid(),
+    kind: z.enum(["unit", "grounds", "other"]),
+    unit: z.string().trim().max(100),
+    description: z.string().trim().min(1).max(500),
+    priceCents: z.number().int().min(0).max(100000000),
+  }).refine(item => item.kind !== "unit" || !!item.unit, { message: "Enter a unit number." }))
+    .max(50)
+    .refine(items => new Set(items.map(item => item.id)).size === items.length, {
+      message: "Work item IDs must be unique.",
+    }).optional(),
   version: z.number().int().optional(),
 });
 const scope = (u, alias = "c") =>
@@ -235,6 +246,9 @@ taskboard.get("/state", async (req, res) => {
   res.json({
     jobs: jobs.map((j) => ({
       ...j.data,
+      ...(u.role === "crew" && j.data.workItems ? {
+        workItems: j.data.workItems.map(({ priceCents: _price, ...item }) => item),
+      } : {}),
       id: j.id,
       caseId: j.case_id,
       version: j.version,
