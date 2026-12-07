@@ -1,3 +1,4 @@
+import PDFDocument from "pdfkit";
 import {isSuper,can} from "../services/access.service.js";
 import { env } from "../config/env.js";
 import { Readable } from "node:stream";
@@ -42,7 +43,16 @@ const profileSchema = z.object({
   area: z.string().max(500),
 });
 const jobSchema = z.object({
-  caseId: str,
+  caseId: str.nullable(),
+  location: z.object({
+    clientId: str,
+    community: str,
+    address: str,
+    city: str,
+    state: z.string().trim().length(2).transform(value => value.toUpperCase()),
+    county: z.string().trim().max(100),
+    zip: z.string().trim().max(15),
+  }).optional(),
   title: str,
   date,
   time,
@@ -97,7 +107,7 @@ async function audit(db, u, record, action, before, after) {
 async function assignment(db, u, key, write = false) {
   const row = (
     await db.query(
-      "SELECT a.*,c.manager_id,c.data AS case_data,c.number FROM legalflow.task_assignments a JOIN legalflow.cases c ON c.id=a.case_id WHERE a.id=$1 FOR UPDATE OF a",
+      "SELECT a.*,COALESCE(c.manager_id,a.standalone_manager_id) AS manager_id,COALESCE(c.client_id,a.standalone_client_id) AS client_id,c.data AS case_data,c.number FROM legalflow.task_assignments a LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE a.id=$1 FOR UPDATE OF a",
       [key],
     )
   ).rows[0];
@@ -162,6 +172,11 @@ taskboard.get("/case-search", async (req, res) => {
   );
   res.json({ cases: rows.slice(0, 25), hasMore: rows.length > 25 });
 });
+function assignmentScope(user) {
+  if (user.role === "owner") return ["TRUE", []];
+  if (user.role === "manager") return ["COALESCE(c.manager_id,a.standalone_manager_id)=$1", [user.id]];
+  return ["EXISTS(SELECT 1 FROM legalflow.task_crew tc WHERE tc.assignment_id=a.id AND tc.user_id=$1)", [user.id]];
+}
 taskboard.get("/state", async (req, res) => {
   const u = req.user;
   const [cond, values] = scope(u);
@@ -171,26 +186,30 @@ taskboard.get("/state", async (req, res) => {
       values,
     )
   ).rows;
+  const [jobCondition, jobValues] = assignmentScope(u);
+  const focus = str.optional().parse(req.query.assignment);
+  const focusParameter = "$" + (jobValues.length + 1);
   const jobs = (
     await pool.query(
-      `SELECT a.*,ARRAY(SELECT user_id FROM legalflow.task_crew tc WHERE tc.assignment_id=a.id) AS crew FROM legalflow.task_assignments a JOIN legalflow.cases c ON c.id=a.case_id WHERE ${cond} ${u.role === "crew" ? "AND EXISTS(SELECT 1 FROM legalflow.task_crew tc WHERE tc.assignment_id=a.id AND tc.user_id=$1)" : ""} ORDER BY a.data->>'date',a.data->>'time' LIMIT 2000`,
-      values,
+      `SELECT a.*, (SELECT invoice_id FROM legalflow.service_invoice_assignments WHERE assignment_id=a.id) AS service_invoice_id,
+        ARRAY(SELECT user_id FROM legalflow.task_crew tc WHERE tc.assignment_id=a.id) AS crew FROM legalflow.task_assignments a LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE ${jobCondition} ORDER BY (a.id=${focusParameter}) DESC NULLS LAST,a.data->>'date',a.data->>'time' LIMIT 2000`,
+      [...jobValues, focus ?? null],
     )
   ).rows;
   const loadedCaseIds = new Set(cases.map(c => c.id));
   const missingCaseIds = [...new Set(jobs.map(job => job.case_id))]
-    .filter(caseId => !loadedCaseIds.has(caseId));
+    .filter(caseId => caseId && !loadedCaseIds.has(caseId));
   if (missingCaseIds.length) {
     const linked = await pool.query(
       `SELECT c.id,c.number,c.manager_id,c.data FROM legalflow.cases c
-        WHERE ${cond} AND c.id=ANY(${values.length + 1}::text[])`,
+        WHERE ${cond} AND c.id=ANY($${values.length + 1}::text[])`,
       [...values, missingCaseIds],
     );
     cases.push(...linked.rows);
   }
   const people = (
     await pool.query(
-      `SELECT u.id,u.name,u.email,u.phone,u.username,u.status,p.manager_id,p.data FROM legalflow.users u JOIN legalflow.crew_profiles p ON p.user_id=u.id WHERE u.deleted_at IS NULL AND ${u.role === "owner" ? "TRUE" : u.role === "manager" ? "(p.manager_id=$1 OR EXISTS(SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id JOIN legalflow.cases c ON c.id=a.case_id WHERE tc.user_id=u.id AND c.manager_id=$1))" : "u.id=$1"} ORDER BY u.name`,
+      `SELECT u.id,u.name,u.email,u.phone,u.username,u.status,p.manager_id,p.data FROM legalflow.users u JOIN legalflow.crew_profiles p ON p.user_id=u.id WHERE u.deleted_at IS NULL AND ${u.role === "owner" ? "TRUE" : u.role === "manager" ? "(p.manager_id=$1 OR EXISTS(SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE tc.user_id=u.id AND COALESCE(c.manager_id,a.standalone_manager_id)=$1))" : "u.id=$1"} ORDER BY u.name`,
       u.role === "owner" ? [] : [u.id],
     )
   ).rows;
@@ -251,9 +270,14 @@ taskboard.get("/state", async (req, res) => {
       } : {}),
       id: j.id,
       caseId: j.case_id,
+      managerId: j.standalone_manager_id,
+      serviceInvoiceId: office(u) && ["invoices.view", "invoices.create", "invoices.edit", "invoices.delete"].some(permission => can(u, permission)) ? j.service_invoice_id : undefined,
       version: j.version,
       crew: j.crew,
     })),
+    customers: office(u) ? (await pool.query(
+      "SELECT k.id,k.data->>'name' AS name FROM legalflow.clients k WHERE COALESCE(k.data->>'status','Active')='Active' AND ($1::boolean OR EXISTS (SELECT 1 FROM legalflow.cases cc WHERE cc.client_id=k.id AND cc.manager_id=$2) OR EXISTS (SELECT 1 FROM legalflow.task_assignments aa WHERE aa.standalone_client_id=k.id AND aa.standalone_manager_id=$2)) ORDER BY k.data->>'name',k.id", [u.role === "owner", u.id]
+    )).rows : [],
     cases: cases.map((c) => ({
       id: c.id,
       number: c.number,
@@ -434,11 +458,18 @@ async function saveJob(req, key) {
   return transaction(async (db) => {
     let old;
     if (key) old = await assignment(db, req.user, key, true);
-    const c = (
-      await db.query("SELECT * FROM legalflow.cases WHERE id=$1 FOR UPDATE", [
-        v.caseId,
-      ])
-    ).rows[0];
+    assert(office(req.user), 403, "Only office users can save service assignments.");
+    let c;
+    if (v.caseId) {
+      c = (await db.query("SELECT * FROM legalflow.cases WHERE id=$1 FOR UPDATE", [v.caseId])).rows[0];
+      assert(!v.location, 422, "A linked assignment uses its case address.");
+    } else {
+      assert(v.location && !v.followCase, 422, "Choose a customer and enter the standalone service location.");
+      const customer = await db.query("SELECT k.id FROM legalflow.clients k WHERE k.id=$1 AND COALESCE(k.data->>'status','Active')='Active' AND ($2::boolean OR EXISTS (SELECT 1 FROM legalflow.cases cc WHERE cc.client_id=k.id AND cc.manager_id=$3) OR EXISTS (SELECT 1 FROM legalflow.task_assignments aa WHERE aa.standalone_client_id=k.id AND aa.standalone_manager_id=$3))", [v.location.clientId, req.user.role === "owner", req.user.id]);
+      assert(customer.rowCount, 422, "Select an active customer.");
+      c = { manager_id: old?.standalone_manager_id ?? req.user.id, data: {} };
+      if (old) assert(old.standalone_client_id === v.location.clientId, 422, "The customer cannot be changed on a saved service.");
+    }
     assert(
       c && manages(req.user, c),
       403,
@@ -505,6 +536,15 @@ async function saveJob(req, key) {
       v.date = c.data.serviceDate;
       v.time = c.data.serviceTime || "09:00";
     }
+    if (old && v.workItems) {
+      const used = await db.query("SELECT DISTINCT work_item_id::text AS id FROM legalflow.task_files WHERE assignment_id=$1 AND work_item_id IS NOT NULL AND state<>'deleted'", [old.id]);
+      assert(used.rows.every(item => v.workItems.some(next => next.id === item.id)), 409,
+        "Work items with photos cannot be removed.");
+    }
+    if (old && (await db.query("SELECT 1 FROM legalflow.service_invoice_assignments WHERE assignment_id=$1", [old.id])).rowCount) {
+      assert(v.workItems === undefined || (await db.query("SELECT $1::jsonb = $2::jsonb AS same", [JSON.stringify(v.workItems), JSON.stringify(old.data.workItems ?? [])])).rows[0].same, 409,
+        "Work items are locked after the service is invoiced.");
+    }
     const { caseId, crew, version, ...data } = v;
     const target = key || id();
     if (key)
@@ -514,8 +554,8 @@ async function saveJob(req, key) {
       );
     else
       await db.query(
-        "INSERT INTO legalflow.task_assignments(id,case_id,data) VALUES($1,$2,$3)",
-        [target, caseId, data],
+        "INSERT INTO legalflow.task_assignments(id,case_id,data,standalone_manager_id,standalone_client_id) VALUES($1,$2,$3,$4,$5)",
+        [target, caseId, data, caseId ? null : c.manager_id, caseId ? null : v.location.clientId],
       );
     await db.query("DELETE FROM legalflow.task_crew WHERE assignment_id=$1", [
       target,
@@ -526,7 +566,7 @@ async function saveJob(req, key) {
         [target, m],
       );
     await audit(db, req.user, target, "Assignment saved", old?.data, data);
-    await activity(
+    if (caseId) await activity(
       db,
       req.user,
       caseId,
@@ -548,6 +588,185 @@ taskboard.post("/assignments", async (req, res) =>
 taskboard.put("/assignments/:id", async (req, res) =>
   res.json({ id: await saveJob(req, req.params.id) }),
 );
+taskboard.post("/assignments/from-cases", async (req, res) => {
+  const { caseIds, fallbackDate } = z.object({
+    caseIds: z.array(str).min(1).max(100),
+    fallbackDate: date,
+  }).parse(req.body);
+  assert(office(req.user), 403, "Only office users can schedule cases.");
+  const result = await transaction(async db => {
+    const ids = [...new Set(caseIds)].sort();
+    const { rows: cases } = await db.query(
+      "SELECT id,manager_id,data FROM legalflow.cases WHERE id=ANY($1::text[]) ORDER BY id FOR UPDATE", [ids],
+    );
+    assert(cases.length === ids.length && cases.every(c => manages(req.user, c)), 403,
+      "You can only schedule cases you manage.");
+    const assignmentIds = [];
+    let created = 0;
+    for (const c of cases) {
+      const key = "case-service-" + c.id;
+      const serviceDate = date.safeParse(c.data.serviceDate);
+      const serviceTime = time.safeParse(c.data.serviceTime);
+      const result = await db.query(
+        "INSERT INTO legalflow.task_assignments(id,case_id,data) VALUES($1,$2,$3) ON CONFLICT (id) DO NOTHING",
+        [key, c.id, {
+          title: c.data.type || c.data.title || "Case service",
+          date: serviceDate.success ? serviceDate.data : fallbackDate,
+          time: serviceTime.success ? serviceTime.data : "09:00",
+          followCase: serviceDate.success, status: "Scheduled", minutes: 60,
+          leadId: "", instructions: c.data.instructions || "", checklist: [],
+        }],
+      );
+      assignmentIds.push(key);
+      created += result.rowCount;
+    }
+    return { assignmentIds, created, existing: ids.length - created };
+  });
+  res.json(result);
+});
+
+taskboard.get("/cases/:id/services", async (req, res) => {
+  assert(office(req.user), 403, "Only office users can view case services.");
+  const c = (await pool.query("SELECT id,manager_id FROM legalflow.cases WHERE id=$1", [req.params.id])).rows[0];
+  assert(c && manages(req.user, c), 403, "This case is outside your service assignment access.");
+  const { rows } = await pool.query(
+    `SELECT a.id,a.data,ia.invoice_id AS "invoiceId",i.number AS "invoiceNumber"
+       FROM legalflow.task_assignments a
+       LEFT JOIN legalflow.service_invoice_assignments ia ON ia.assignment_id=a.id
+       LEFT JOIN legalflow.service_invoices i ON i.id=ia.invoice_id
+      WHERE a.case_id=$1 ORDER BY a.data->>'date',a.data->>'time',a.id`, [c.id],
+  );
+  res.set("Cache-Control", "private, no-store").json(rows.map(row => ({
+    id: row.id, title: row.data.title, date: row.data.date, time: row.data.time, status: row.data.status,
+    ...(["invoices.view", "invoices.create", "invoices.edit", "invoices.delete"].some(permission => can(req.user, permission))
+      ? { invoiceId: row.invoiceId, invoiceNumber: row.invoiceNumber } : {}),
+  })));
+});
+
+taskboard.post("/assignments/:id/service-invoice", async (req, res) => {
+  assert(office(req.user) && can(req.user, "invoices.create"), 403, "Invoice creation permission is required.");
+  const invoice = await transaction(async db => {
+    const initial = (await db.query("SELECT case_id FROM legalflow.task_assignments WHERE id=$1", [req.params.id])).rows[0];
+    assert(initial, 404, "Assignment not found.");
+    // Lock case-wide runs before taking assignment locks in deterministic order.
+    await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["service-invoice:" + (initial.case_id || req.params.id)]);
+    const a = await assignment(db, req.user, req.params.id, true);
+    const prior = await db.query(
+      "SELECT i.id,i.number FROM legalflow.service_invoice_assignments ia JOIN legalflow.service_invoices i ON i.id=ia.invoice_id WHERE ia.assignment_id=$1", [a.id],
+    );
+    if (prior.rowCount) return prior.rows[0];
+    const { rows: services } = await db.query(
+      `SELECT t.id,t.data FROM legalflow.task_assignments t
+        WHERE (t.id=$1 OR ($2::text IS NOT NULL AND t.case_id=$2))
+          AND t.data->>'status'='Completed'
+          AND NOT EXISTS (SELECT 1 FROM legalflow.service_invoice_assignments ia WHERE ia.assignment_id=t.id)
+        ORDER BY t.id FOR UPDATE OF t`, [a.id, a.case_id],
+    );
+    assert(services.some(service => service.id === a.id), 422, "Complete this service before creating its invoice.");
+    const fileRows = await db.query(
+      "SELECT assignment_id,work_item_id::text AS item,photo_phase FROM legalflow.task_files WHERE assignment_id=ANY($1::text[]) AND state='ready' AND work_item_id IS NOT NULL",
+      [services.map(service => service.id)],
+    );
+    const evidence = new Set(fileRows.rows.map(f => [f.assignment_id, f.item, f.photo_phase].join(":")));
+    const lines = [];
+    for (const service of services.sort((x,y) => x.data.date.localeCompare(y.data.date) || x.data.time.localeCompare(y.data.time))) {
+      assert(service.data.workItems?.length, 422, "Add priced work items to " + service.data.title + ".");
+      for (const item of service.data.workItems) {
+        assert(evidence.has([service.id,item.id,"before"].join(":")) && evidence.has([service.id,item.id,"after"].join(":")),
+          422, "Add before and after photos for every work item in " + service.data.title + ".");
+        lines.push({
+          service: service.data.title, date: service.data.date,
+          area: item.kind === "unit" ? "Unit " + item.unit : item.kind === "grounds" ? "Grounds" : "Other",
+          description: item.description, priceCents: item.priceCents,
+        });
+      }
+    }
+    const customer = (await db.query("SELECT data FROM legalflow.clients WHERE id=$1", [a.client_id])).rows[0];
+    const number = id();
+    const location = a.case_id ? a.case_data : a.data.location;
+    const profileRow = (await db.query("SELECT value FROM legalflow.settings WHERE key='company_profile'")).rows[0];
+    const company = profileRow ? JSON.parse(profileRow.value) : {};
+    const snapshot = {
+      company: { name: company.companyName || "LegalFlow", address: company.address || "", email: company.email || "", phone: company.phone || "" },
+      customer: customer?.data.name || customer?.data.company || "Customer",
+      billingAddress: customer?.data.address || "",
+      caseNumber: a.number || null,
+      location: [location?.community, location?.residentAddress || location?.address, location?.city, location?.state, location?.zip].filter(Boolean).join(", "),
+      lines, totalCents: lines.reduce((sum, line) => sum + line.priceCents, 0),
+    };
+    const { rows } = await db.query(
+      "INSERT INTO legalflow.service_invoices(id,client_id,case_id,data) VALUES($1,$2,$3,$4) RETURNING id,number",
+      [number,a.client_id,a.case_id,snapshot],
+    );
+    await db.query(
+      "INSERT INTO legalflow.service_invoice_assignments(assignment_id,invoice_id) SELECT unnest($1::text[]),$2",
+      [services.map(service => service.id),number],
+    );
+    await audit(db,req.user,a.id,"Service invoice created",null,{ invoiceId:number });
+    return rows[0];
+  });
+  res.json(invoice);
+});
+
+taskboard.get("/service-invoices", async (req, res) => {
+  assert(office(req.user) && ["invoices.view", "invoices.create", "invoices.edit", "invoices.delete"].some(permission => can(req.user, permission)), 403, "Invoice access is required.");
+  const caseId = str.optional().parse(req.query.caseId);
+  const [condition, values] = assignmentScope(req.user);
+  const parameter = "$" + (values.length + 1);
+  const { rows } = await pool.query(
+    `SELECT i.id,i.number,i.created_at AS "createdAt",i.data->>'customer' AS customer,
+            i.data->>'caseNumber' AS "caseNumber",(i.data->>'totalCents')::bigint AS "totalCents"
+       FROM legalflow.service_invoices i
+      WHERE (${parameter}::text IS NULL OR i.case_id=${parameter})
+        AND EXISTS (SELECT 1 FROM legalflow.service_invoice_assignments ia
+          JOIN legalflow.task_assignments a ON a.id=ia.assignment_id
+          LEFT JOIN legalflow.cases c ON c.id=a.case_id
+          WHERE ia.invoice_id=i.id AND (${condition}))
+      ORDER BY i.number DESC LIMIT 250`, [...values, caseId ?? null],
+  );
+  res.set("Cache-Control", "private, no-store").json(rows);
+});
+taskboard.get("/service-invoices/:id/pdf", async (req, res) => {
+  const invoice = await transaction(async db => {
+    const { rows } = await db.query(
+      `SELECT i.*, ia.assignment_id FROM legalflow.service_invoices i
+        JOIN legalflow.service_invoice_assignments ia ON ia.invoice_id=i.id
+       WHERE i.id=$1 ORDER BY ia.assignment_id LIMIT 1`, [req.params.id],
+    );
+    assert(rows.length, 404, "Service invoice not found.");
+    assert(office(req.user) && ["invoices.view", "invoices.create", "invoices.edit", "invoices.delete"].some(permission => can(req.user, permission)), 403, "Invoice access is required.");
+    await assignment(db, req.user, rows[0].assignment_id, true);
+    return rows[0];
+  });
+  const { data } = invoice;
+  const currency = new Intl.NumberFormat("en-US", { style:"currency",currency:"USD" });
+  const pdf = new PDFDocument({ margin: 48 });
+  res.set({
+    "Content-Type": "application/pdf",
+    "Content-Disposition": 'inline; filename="service-invoice-' + invoice.number + '.pdf"',
+    "Cache-Control": "private, no-store",
+  });
+  pdf.pipe(res);
+  pdf.fontSize(16).text(data.company?.name || "LegalFlow");
+  for (const value of [data.company?.address, data.company?.email, data.company?.phone]) {
+    if (value) pdf.fontSize(10).text(value);
+  }
+  pdf.moveDown().fontSize(22).text("Service invoice SV-" + invoice.number);
+  pdf.moveDown(0.5).fontSize(10).text("Issued " + new Date(invoice.created_at).toISOString().slice(0,10));
+  pdf.moveDown().fontSize(12).text("Bill to: " + data.customer);
+  if (data.billingAddress) pdf.fontSize(10).text(data.billingAddress);
+  if (data.caseNumber) pdf.text("Case: " + data.caseNumber);
+  if (data.location) pdf.text("Service location: " + data.location);
+  pdf.moveDown();
+  for (const line of data.lines) {
+    pdf.fontSize(11).text(line.date + " · " + line.service + " · " + line.area);
+    pdf.fontSize(10).text(line.description + "  —  " + currency.format(line.priceCents / 100));
+    pdf.moveDown(0.55);
+  }
+  pdf.moveDown().fontSize(14).text("Total: " + currency.format(data.totalCents / 100), { align:"right" });
+  pdf.end();
+});
+
 const chatStreams = new Set();
 function signalChat(assignment, recipient) {
   for (const { user, response } of chatStreams) {
@@ -580,17 +799,16 @@ taskboard.get("/chat/events", (req, res) => {
 });
 
 taskboard.get("/chat/unread", async (req, res) => {
-  const [condition, values] = scope(req.user);
+  const [condition, values] = assignmentScope(req.user);
   const user = "$" + (values.length + 1);
   const { rows } = await pool.query(
     `SELECT m.assignment_id AS id, COUNT(*)::int AS count
        FROM legalflow.task_messages m
        JOIN legalflow.task_assignments a ON a.id=m.assignment_id
-       JOIN legalflow.cases c ON c.id=a.case_id
+       LEFT JOIN legalflow.cases c ON c.id=a.case_id
        LEFT JOIN legalflow.task_message_reads r ON r.assignment_id=a.id AND r.user_id=${user}
       WHERE ${condition}
         AND m.user_id<>${user} AND m.id>COALESCE(r.last_read_id,0)
-        ${req.user.role === "crew" ? "AND EXISTS(SELECT 1 FROM legalflow.task_crew tc WHERE tc.assignment_id=a.id AND tc.user_id=$1)" : ""}
       GROUP BY m.assignment_id`,
     [...values, req.user.id],
   );
@@ -713,7 +931,7 @@ taskboard.post("/assignments/:id/update", async (req, res) => {
       "INSERT INTO legalflow.task_updates(id,assignment_id,user_id,text,kind) VALUES($1,$2,$3,$4,$5)",
       [id(), a.id, req.user.id, v.text, kind],
     );
-    await activity(db, req.user, a.case_id, v.text, kind);
+    if (a.case_id) await activity(db, req.user, a.case_id, v.text, kind);
     await notify(
       db,
       [a.manager_id, ...a.crew],
@@ -750,7 +968,7 @@ taskboard.post("/assignments/:id/review", async (req, res) => {
       [a.id, JSON.stringify(next)],
     );
     await audit(db, req.user, a.id, "Service review", a.data, next);
-    await activity(
+    if (a.case_id) await activity(
       db,
       req.user,
       a.case_id,
@@ -1126,7 +1344,10 @@ const allowed = new Set([
 taskboard.post("/files", upload.single("file"), async (req, res) => {
   assert(req.file, 422, "Choose a file to upload.");
   const v = z
-    .object({ assignmentId: str.optional(), profileId: str.optional() })
+    .object({
+      assignmentId: str.optional(), profileId: str.optional(),
+      workItemId: z.string().uuid().optional(), phase: z.enum(["before", "after"]).optional(),
+    }).refine(x => x.workItemId || x.phase ? !!(x.assignmentId && x.workItemId && x.phase) : true)
     .refine(
       (x) => !!x.assignmentId !== !!x.profileId,
       "Choose an assignment or crew profile.",
@@ -1149,11 +1370,15 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
     path = "",
     caseId = null,
     complete = false;
-  const hash = createHash("sha256").update(req.file.buffer).digest("hex");
+  if (v.workItemId) assert(mime.startsWith("image/"), 422, "Before and after evidence must be photos.");
+  const hash = createHash("sha256")
+    .update(v.workItemId ? v.workItemId + ":" + v.phase + ":" : "")
+    .update(req.file.buffer).digest("hex");
   await transaction(async (db) => {
     if (v.assignmentId) {
       const a = await assignment(db, req.user, v.assignmentId);
       caseId = a.case_id;
+      if (v.workItemId) assert(a.data.workItems?.some(item => item.id === v.workItemId), 422, "Choose an item on this assignment.");
     } else await profileAccess(db, req.user, v.profileId);
     await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
       (v.assignmentId || v.profileId) + ":" + hash,
@@ -1177,7 +1402,7 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
       "/" +
       req.file.originalname.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 180);
     await db.query(
-      "INSERT INTO legalflow.task_files(id,assignment_id,profile_id,name,mime,bytes,dropbox_path,upload_hash,uploaded_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+      "INSERT INTO legalflow.task_files(id,assignment_id,profile_id,name,mime,bytes,dropbox_path,upload_hash,uploaded_by,work_item_id,photo_phase) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
       [
         key,
         v.assignmentId || null,
@@ -1188,6 +1413,8 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
         path,
         hash,
         req.user.id,
+        v.workItemId ?? null,
+        v.phase ?? null,
       ],
     );
   });
@@ -1288,7 +1515,7 @@ taskboard.get("/files", async (req, res) => {
     ).rows[0].total;
     const rows = (
       await db.query(
-        `SELECT id,assignment_id,profile_id,name,mime,bytes,at FROM legalflow.task_files WHERE ${column}=$1 AND state='ready' ORDER BY at DESC,id DESC LIMIT 60 OFFSET $2`,
+        `SELECT id,assignment_id,profile_id,name,mime,bytes,at,work_item_id,photo_phase FROM legalflow.task_files WHERE ${column}=$1 AND state='ready' ORDER BY at DESC,id DESC LIMIT 60 OFFSET $2`,
         [key, v.offset],
       )
     ).rows;
