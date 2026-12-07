@@ -188,12 +188,14 @@ taskboard.get("/state", async (req, res) => {
   ).rows;
   const [jobCondition, jobValues] = assignmentScope(u);
   const focus = str.optional().parse(req.query.assignment);
+  const batch = z.array(str).max(100).parse(typeof req.query.batch === "string" ? req.query.batch.split(",") : []);
   const focusParameter = "$" + (jobValues.length + 1);
+  const batchParameter = "$" + (jobValues.length + 2);
   const jobs = (
     await pool.query(
       `SELECT a.*, (SELECT invoice_id FROM legalflow.service_invoice_assignments WHERE assignment_id=a.id) AS service_invoice_id,
-        ARRAY(SELECT user_id FROM legalflow.task_crew tc WHERE tc.assignment_id=a.id) AS crew FROM legalflow.task_assignments a LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE ${jobCondition} ORDER BY (a.id=${focusParameter}) DESC NULLS LAST,a.data->>'date',a.data->>'time' LIMIT 2000`,
-      [...jobValues, focus ?? null],
+        ARRAY(SELECT user_id FROM legalflow.task_crew tc WHERE tc.assignment_id=a.id) AS crew FROM legalflow.task_assignments a LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE ${jobCondition} ORDER BY (a.id=${focusParameter}) DESC NULLS LAST,(a.id=ANY(${batchParameter}::text[])) DESC,a.data->>'date',a.data->>'time' LIMIT 2000`,
+      [...jobValues, focus ?? null, batch],
     )
   ).rows;
   const loadedCaseIds = new Set(cases.map(c => c.id));
@@ -588,39 +590,96 @@ taskboard.post("/assignments", async (req, res) =>
 taskboard.put("/assignments/:id", async (req, res) =>
   res.json({ id: await saveJob(req, req.params.id) }),
 );
-taskboard.post("/assignments/from-cases", async (req, res) => {
-  const { caseIds, fallbackDate } = z.object({
+const bulkSchedule = jobSchema.pick({ date: true, time: true });
+const bulkDetails = jobSchema.pick({
+  title: true, minutes: true, status: true, instructions: true, crew: true, leadId: true,
+}).extend({
+  schedule: bulkSchedule.optional(),
+  overrides: z.array(bulkSchedule.extend({ caseId: str })).max(100),
+});
+
+taskboard.post(["/assignments/from-cases", "/assignments/from-cases/preview"], async (req, res) => {
+  const preview = req.path.endsWith("/preview");
+  const { caseIds, fallbackDate, details } = z.object({
     caseIds: z.array(str).min(1).max(100),
     fallbackDate: date,
+    details: bulkDetails.optional(),
   }).parse(req.body);
   assert(office(req.user), 403, "Only office users can schedule cases.");
   const result = await transaction(async db => {
     const ids = [...new Set(caseIds)].sort();
     const { rows: cases } = await db.query(
-      "SELECT id,manager_id,data FROM legalflow.cases WHERE id=ANY($1::text[]) ORDER BY id FOR UPDATE", [ids],
+      "SELECT id,number,manager_id,data FROM legalflow.cases WHERE id=ANY($1::text[]) ORDER BY id" + (preview ? "" : " FOR UPDATE"), [ids],
     );
     assert(cases.length === ids.length && cases.every(c => manages(req.user, c)), 403,
       "You can only schedule cases you manage.");
-    const assignmentIds = [];
-    let created = 0;
+    const { rows: existingRows } = await db.query(
+      "SELECT id,data FROM legalflow.task_assignments WHERE id=ANY($1::text[])", [ids.map(id => "case-service-" + id)],
+    );
+    const existingJobs = new Map(existingRows.map(row => [row.id, row.data]));
+    const activeCrew = async (selected = null) => (await db.query(
+      `SELECT u.id,u.name FROM legalflow.users u JOIN legalflow.crew_profiles p ON p.user_id=u.id
+       WHERE u.status='Active' AND u.deleted_at IS NULL AND ($1::boolean OR p.manager_id=$2)
+       AND ($3::text[] IS NULL OR u.id=ANY($3::text[])) ORDER BY u.name,u.id`,
+      [req.user.role === "owner", req.user.id, selected],
+    )).rows;
+    if (preview) return {
+      crew: await activeCrew(),
+      cases: cases.map(c => ({
+        id: c.id, number: c.number,
+        address: [c.data.residentAddress?.trim() || c.data.address?.trim(), c.data.city, c.data.state, c.data.zip].filter(Boolean).join(", "),
+        date: date.safeParse(c.data.serviceDate).data,
+        time: time.safeParse(c.data.serviceTime).data || "09:00",
+        existing: existingJobs.has("case-service-" + c.id),
+      })),
+    };
+
+    const crew = [...new Set(details?.crew ?? [])];
+    const overrides = new Map(details?.overrides.map(row => [row.caseId, row]));
+    if (details) {
+      assert(!crew.length ? !details.leadId : crew.includes(details.leadId), 422, "Choose a lead from the assigned crew.");
+      assert(!crew.length || (await activeCrew(crew)).length === crew.length, 422, "Select active crew available to you.");
+      assert([...overrides.keys()].every(key => ids.includes(key)), 422, "An override must belong to a selected case.");
+    }
+    const assignments = [];
     for (const c of cases) {
       const key = "case-service-" + c.id;
-      const serviceDate = date.safeParse(c.data.serviceDate);
-      const serviceTime = time.safeParse(c.data.serviceTime);
-      const result = await db.query(
+      const existing = existingJobs.get(key);
+      if (existing) {
+        assignments.push({ id: key, number: c.number, title: existing.title, date: existing.date, created: false });
+        continue;
+      }
+      const override = overrides.get(c.id) ?? details?.schedule;
+      const caseDate = date.safeParse(c.data.serviceDate).data;
+      assert(!details || override || caseDate, 422, "Choose a date for case " + c.number + ".");
+      const data = {
+        title: details?.title ?? (c.data.type || c.data.title || "Case service"),
+        date: override?.date ?? caseDate ?? fallbackDate,
+        time: override?.time ?? (time.safeParse(c.data.serviceTime).data || "09:00"),
+        followCase: !override && !!caseDate,
+        status: details?.status ?? "Scheduled",
+        minutes: details?.minutes ?? 60,
+        leadId: details?.leadId ?? "",
+        instructions: details?.instructions ?? (c.data.instructions || ""),
+        checklist: [],
+      };
+      const inserted = await db.query(
         "INSERT INTO legalflow.task_assignments(id,case_id,data) VALUES($1,$2,$3) ON CONFLICT (id) DO NOTHING",
-        [key, c.id, {
-          title: c.data.type || c.data.title || "Case service",
-          date: serviceDate.success ? serviceDate.data : fallbackDate,
-          time: serviceTime.success ? serviceTime.data : "09:00",
-          followCase: serviceDate.success, status: "Scheduled", minutes: 60,
-          leadId: "", instructions: c.data.instructions || "", checklist: [],
-        }],
+        [key, c.id, data],
       );
-      assignmentIds.push(key);
-      created += result.rowCount;
+      if (inserted.rowCount && details) {
+        if (crew.length) await db.query(
+          "INSERT INTO legalflow.task_crew(assignment_id,user_id) SELECT $1,unnest($2::text[])", [key, crew],
+        );
+        await audit(db, req.user, key, "Assignment saved", null, data);
+        await activity(db, req.user, c.id, "Task Board assignment created: " + data.title);
+        await notify(db, [...crew, c.manager_id], "task_assignment", "Assignment created: " + data.title,
+          "/task-board?assignment=" + encodeURIComponent(key));
+      }
+      assignments.push({ id: key, number: c.number, title: data.title, date: data.date, created: !!inserted.rowCount });
     }
-    return { assignmentIds, created, existing: ids.length - created };
+    const created = assignments.filter(row => row.created).length;
+    return { assignmentIds: assignments.map(row => row.id), assignments, created, existing: ids.length - created };
   });
   res.json(result);
 });
