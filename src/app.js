@@ -59,6 +59,8 @@ export function createApp() {
     await pool.query("SELECT 1 FROM legalflow.workspaces LIMIT 1");
     await pool.query("SELECT mail_headers FROM legalflow.email_outbox LIMIT 1");
     await pool.query("SELECT 1 FROM legalflow.task_time LIMIT 1");
+    await pool.query("SELECT 1 FROM legalflow.set_shares LIMIT 1");
+    await pool.query("SELECT 1 FROM legalflow.field_location_access LIMIT 1");
     res.json({ ok: true });
   });
   app.use(

@@ -677,7 +677,7 @@ taskboard.post("/assignments/:id/duty", async (req,res) => {
 });
 const bulkSchedule = jobSchema.pick({ date: true, time: true });
 const bulkDetails = jobSchema.pick({
-  title: true, minutes: true, status: true, instructions: true, crew: true, leadId: true,
+  title: true, minutes: true, status: true, instructions: true, crew: true, leadId: true, workItems: true,
 }).extend({
   schedule: bulkSchedule.optional(),
   overrides: z.array(bulkSchedule.extend({ caseId: str })).max(100),
@@ -748,6 +748,7 @@ taskboard.post(["/assignments/from-cases", "/assignments/from-cases/preview"], a
         leadId: details?.leadId ?? "",
         instructions: details?.instructions ?? (c.data.instructions || ""),
         checklist: [],
+        ...(details?.workItems?.length ? {workItems:details.workItems.map(item=>({...item,id:id()}))} : {}),
       };
       const inserted = await db.query(
         "INSERT INTO legalflow.task_assignments(id,case_id,data) VALUES($1,$2,$3) ON CONFLICT (id) DO NOTHING",
@@ -768,6 +769,24 @@ taskboard.post(["/assignments/from-cases", "/assignments/from-cases/preview"], a
     return { assignmentIds: assignments.map(row => row.id), assignments, created, existing: ids.length - created };
   });
   res.json(result);
+});
+
+taskboard.post("/assignments/duties/bulk", async (req,res) => {
+ const changes=z.array(z.object({assignmentId:str,duties:z.array(z.object({kind:propertyTask,member:str.nullable(),expected:str.nullable()})).min(1).max(5)})).min(1).max(100).parse(req.body.assignments);
+ assert(new Set(changes.map(x=>x.assignmentId)).size===changes.length,422,"Each property can appear only once.");
+ await transaction(async db=>{
+  for(const item of changes){
+   assert(new Set(item.duties.map(d=>d.kind)).size===item.duties.length,422,"Each duty can appear only once per property.");
+   const job=await assignment(db,req.user,item.assignmentId);
+   assert(office(req.user)||req.user.id===job.data.leadId,403,"Office or lead permission required.");
+   assert(!isEditLocked(job.data)&&job.data.status!=="Cancelled",409,"One of the selected assignments is closed.");
+   let duties=job.data.duties??{};
+   for(const itemDuty of item.duties) duties=assignPropertyTask({...job.data,duties},job.crew,itemDuty.kind,itemDuty.expected,itemDuty.member);
+   await db.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,'{duties}',$2::jsonb),updated_at=now() WHERE id=$1",[job.id,JSON.stringify(duties)]);
+   await audit(db,req.user,job.id,"Bulk property duty assignments",job.data.duties??{},duties);
+  }
+ });
+ res.json({ok:true,properties:changes.length});
 });
 
 taskboard.get("/cases/:id/services", async (req, res) => {
@@ -882,7 +901,8 @@ taskboard.get("/service-invoices/:id/pdf", async (req, res) => {
     assert(rows.length, 404, "Service invoice not found.");
     assert(office(req.user) && ["invoices.view", "invoices.create", "invoices.edit", "invoices.delete"].some(permission => can(req.user, permission)), 403, "Invoice access is required.");
     await assignment(db, req.user, rows[0].assignment_id, true);
-    const links=await db.query("SELECT s.token,f.name FROM legalflow.tra_shares s JOIN legalflow.task_files f ON f.id=s.file_id JOIN legalflow.service_invoice_assignments i ON i.assignment_id=f.assignment_id WHERE i.invoice_id=$1 AND f.state='ready' ORDER BY f.at",[req.params.id]);
+    const links=await db.query(`SELECT s.token,f.name,'TRA' AS kind FROM legalflow.tra_shares s JOIN legalflow.task_files f ON f.id=s.file_id JOIN legalflow.service_invoice_assignments i ON i.assignment_id=f.assignment_id WHERE i.invoice_id=$1 AND f.state='ready'
+      UNION ALL SELECT s.token,f.name,CASE WHEN (a.data->'duties'->'SET-1'->'files') ? f.id THEN 'SET-1' ELSE 'SET-2' END AS kind FROM legalflow.set_shares s JOIN legalflow.task_files f ON f.id=s.file_id JOIN legalflow.service_invoice_assignments i ON i.assignment_id=f.assignment_id JOIN legalflow.task_assignments a ON a.id=f.assignment_id WHERE i.invoice_id=$1 AND f.state='ready' ORDER BY kind,f.name`,[req.params.id]);
     return {...rows[0],links:links.rows};
   });
   const { data } = invoice;
@@ -911,7 +931,7 @@ taskboard.get("/service-invoices/:id/pdf", async (req, res) => {
     pdf.moveDown(0.55);
   }
   pdf.moveDown().fontSize(14).text("Total: " + currency.format(data.totalCents / 100), { align:"right" });
-  for(const f of invoice.links)pdf.moveDown().fontSize(10).fillColor("#245876").text("Trash removal photo: "+f.name,{link:new URL("/api/public/service-evidence/"+f.token,env.APP_ORIGIN).href,underline:true});
+  for(const f of invoice.links)pdf.moveDown().fontSize(10).fillColor("#245876").text((f.kind+" evidence: ")+f.name,{link:new URL("/api/public/service-evidence/"+f.token,env.APP_ORIGIN).href,underline:true});
   pdf.end();
 });
 

@@ -5,9 +5,32 @@ import {env} from "../config/env.js";
 import {assert} from "../utils/errors.js";
 const point=z.object({lat:z.number().min(-90).max(90),lng:z.number().min(-180).max(180)});
 const signature=s=>createHmac("sha256",env.SESSION_SECRET).update("drive:"+s).digest("hex");
-const scope=`($1='owner' OR ($1='manager' AND coalesce(c.manager_id,a.standalone_manager_id)=$2) OR d.user_id=$2)`;
+const scope=`($1='owner' OR ($1='manager' AND coalesce(c.manager_id,a.standalone_manager_id)=$2) OR d.user_id=$2 OR EXISTS(SELECT 1 FROM legalflow.field_location_access la WHERE la.member=d.user_id AND la.viewer=$2))`;
 const joins=`FROM legalflow.field_drives d JOIN legalflow.task_assignments a ON a.id=d.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id`;
 export function driveRoutes(router,assignment){
+ router.get("/drive/accessible",async(req,res)=>{
+  if(req.user.role!=="crew")return res.json({members:[]});
+  const {rows}=await pool.query(`SELECT u.id,u.name FROM legalflow.field_location_access la JOIN legalflow.users u ON u.id=la.member WHERE la.viewer=$1 AND u.status='Active' AND u.deleted_at IS NULL ORDER BY u.name`,[req.user.id]);
+  res.json({members:rows});
+ });
+ router.get("/field-clock/:member/access",async(req,res)=>{
+  const member=z.string().min(1).max(200).parse(req.params.member);
+  assert(["owner","manager"].includes(req.user.role),403,"Office access required.");
+  const profile=(await pool.query("SELECT p.manager_id FROM legalflow.crew_profiles p WHERE p.user_id=$1",[member])).rows[0];
+  assert(profile&&(req.user.role==="owner"||profile.manager_id===req.user.id),403,"Crew profile access unavailable.");
+  const {rows}=await pool.query("SELECT viewer FROM legalflow.field_location_access WHERE member=$1 ORDER BY granted_at",[member]);
+  res.json({viewers:rows.map(r=>r.viewer)});
+ });
+ router.put("/field-clock/:member/access",async(req,res)=>{
+  const member=z.string().min(1).max(200).parse(req.params.member),viewers=[...new Set(z.array(z.string().min(1).max(200)).max(100).parse(req.body.viewers))];
+  assert(["owner","manager"].includes(req.user.role),403,"Office access required.");
+  const profile=(await pool.query("SELECT manager_id FROM legalflow.crew_profiles WHERE user_id=$1",[member])).rows[0];
+  assert(profile&&(req.user.role==="owner"||profile.manager_id===req.user.id),403,"Crew profile access unavailable.");
+  const eligible=(await pool.query("SELECT u.id FROM legalflow.users u LEFT JOIN legalflow.crew_profiles p ON p.user_id=u.id WHERE u.id=ANY($1::text[]) AND u.status='Active' AND u.deleted_at IS NULL AND ($2='owner' OR u.id=$3 OR p.manager_id=$3)",[viewers,req.user.role,req.user.id])).rows;
+  assert(eligible.length===viewers.length,403,"Choose active users available in your workspace.");
+  await transaction(async db=>{await db.query("DELETE FROM legalflow.field_location_access WHERE member=$1",[member]);if(viewers.length)await db.query("INSERT INTO legalflow.field_location_access(member,viewer,granted_by) SELECT $1,unnest($2::text[]),$3",[member,viewers,req.user.id]);});
+  res.json({viewers});
+ });
  router.post("/drive/:id/override",async(req,res)=>{
   assert(["owner","manager"].includes(req.user.role),403,"Office permission required.");
   const {minutes}=z.object({minutes:z.union([z.literal(0),z.literal(15),z.literal(30),z.literal(60)])}).parse(req.body);
@@ -54,7 +77,7 @@ export function driveRoutes(router,assignment){
    ${joins} JOIN legalflow.field_positions p ON p.drive_id=d.id
    JOIN legalflow.field_site_points site ON site.user_id=d.user_id AND site.action='arrival' AND site.assignment_id<>d.assignment_id
    JOIN legalflow.task_assignments sitejob ON sitejob.id=site.assignment_id LEFT JOIN legalflow.cases sc ON sc.id=sitejob.case_id
-   WHERE ${scope} AND d.id=$3 AND ($1<>'manager' OR coalesce(sc.manager_id,sitejob.standalone_manager_id)=$2)
+   WHERE ${scope} AND d.id=$3
    AND coalesce(p.accuracy,100)<=100 AND coalesce(site.accuracy,100)<=100
    AND abs(site.lat-p.lat)<0.001 AND abs(site.lng-p.lng)*cos(radians(p.lat))<0.001
    ORDER BY site.assignment_id,p.at`,[req.user.role,req.user.id,key]);res.json(rows);
