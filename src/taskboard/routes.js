@@ -42,7 +42,15 @@ const profileSchema = z.object({
   arrangement: z.enum(["Individual", "Own crew lead", "Office crew lead"]),
   area: z.string().max(500),
 });
+const editWindowHours = [4, 6, 8, 10, 12];
+const defaultEditWindowHours = 4;
+const onsiteActions = ["arrival", "start", "end", "departure"];
+const isEditLocked = (data, now = Date.now()) =>
+  data.status === "Completed" && !!data.editUntil && Date.parse(data.editUntil) <= now;
+const editDeadline = (hours) => new Date(Date.now() + hours * 3600000).toISOString();
+
 const jobSchema = z.object({
+  editWindowHours: z.number().refine(hours => editWindowHours.includes(hours), "Choose an assignment edit window.").optional(),
   caseId: str.nullable(),
   location: z.object({
     clientId: str,
@@ -265,10 +273,11 @@ taskboard.get("/state", async (req, res) => {
       ).rows
     : [];
   res.json({
-    jobs: jobs.map((j) => ({
-      ...j.data,
-      ...(u.role === "crew" && j.data.workItems ? {
-        workItems: j.data.workItems.map(({ priceCents: _price, ...item }) => item),
+    jobs: jobs.map(({ data: { onsiteTimes, ...jobData }, ...j }) => ({
+      ...jobData,
+      onsiteTimes: office(u) ? onsiteTimes : onsiteTimes?.[u.id] ? { [u.id]: onsiteTimes[u.id] } : {},
+      ...(u.role === "crew" && jobData.workItems ? {
+        workItems: jobData.workItems.map(({ priceCents: _price, ...item }) => item),
       } : {}),
       id: j.id,
       caseId: j.case_id,
@@ -459,7 +468,10 @@ async function saveJob(req, key) {
   const v = jobSchema.parse(req.body);
   return transaction(async (db) => {
     let old;
-    if (key) old = await assignment(db, req.user, key, true);
+    if (key) {
+      old = await assignment(db, req.user, key, true);
+      assert(!isEditLocked(old.data), 409, "The assignment is locked. Ask the owner to reopen editing.");
+    }
     assert(office(req.user), 403, "Only office users can save service assignments.");
     let c;
     if (v.caseId) {
@@ -548,6 +560,11 @@ async function saveJob(req, key) {
         "Work items are locked after the service is invoiced.");
     }
     const { caseId, crew, version, ...data } = v;
+    if (data.status === "Completed" && old?.data.status !== "Completed") {
+      data.editUntil = editDeadline(data.editWindowHours ?? old?.data.editWindowHours ?? defaultEditWindowHours);
+    } else if (old?.data.status === "Completed" && data.status !== "Completed") {
+      data.editUntil = null;
+    }
     const target = key || id();
     if (key)
       await db.query(
@@ -590,6 +607,51 @@ taskboard.post("/assignments", async (req, res) =>
 taskboard.put("/assignments/:id", async (req, res) =>
   res.json({ id: await saveJob(req, req.params.id) }),
 );
+taskboard.post("/assignments/:id/reopen-editing", async (req, res) => {
+  assert(req.user.role === "owner" || isSuper(req.user), 403, "Only the owner or super admin can reopen editing.");
+  await transaction(async db => {
+    const job = await assignment(db, req.user, req.params.id, true);
+    assert(isEditLocked(job.data), 409, "This assignment is not locked.");
+    const editUntil = editDeadline(job.data.editWindowHours ?? defaultEditWindowHours);
+    await db.query(
+      "UPDATE legalflow.task_assignments SET data=jsonb_set(data,'{editUntil}',to_jsonb($2::text)),version=version+1,updated_at=now() WHERE id=$1",
+      [job.id, editUntil],
+    );
+    await audit(db, req.user, job.id, "Assignment editing reopened", { editUntil: job.data.editUntil }, { editUntil });
+  });
+  res.json({ ok: true });
+});
+
+taskboard.post("/assignments/:id/onsite-time", async (req, res) => {
+  const { action } = z.object({ action: z.enum(onsiteActions) }).parse(req.body);
+  assert(req.user.role === "crew", 403, "Crew can only record their own onsite times.");
+  const times = await transaction(async db => {
+    const worker = (await db.query(
+      "SELECT status FROM legalflow.users WHERE id=$1 FOR UPDATE", [req.user.id],
+    )).rows[0];
+    assert(worker?.status === "Active", 403, "This crew account has been deactivated.");
+    const job = await assignment(db, req.user, req.params.id);
+    assert(job.crew.includes(req.user.id), 403, "You are not assigned to this service.");
+    const onsiteTimes = job.data.onsiteTimes ?? {};
+    const current = onsiteTimes[req.user.id] ?? {};
+    if (current[action]) return current;
+    assert(job.data.status !== "Cancelled" &&
+      (job.data.status !== "Completed" || (action === "departure" && !isEditLocked(job.data))),
+      409, "This assignment is closed.");
+    const index = onsiteActions.indexOf(action);
+    assert(index === 0 || current[onsiteActions[index - 1]], 409,
+      "Record " + onsiteActions[index - 1] + " first.");
+    const next = { ...current, [action]: new Date().toISOString() };
+    await db.query(
+      "UPDATE legalflow.task_assignments SET data=jsonb_set(data,'{onsiteTimes}',$2::jsonb),updated_at=now() WHERE id=$1",
+      [job.id, JSON.stringify({ ...onsiteTimes, [req.user.id]: next })],
+    );
+    await audit(db, req.user, job.id, "Onsite " + action, current, next);
+    return next;
+  });
+  res.json({ times });
+});
+
 const bulkSchedule = jobSchema.pick({ date: true, time: true });
 const bulkDetails = jobSchema.pick({
   title: true, minutes: true, status: true, instructions: true, crew: true, leadId: true,
@@ -659,6 +721,7 @@ taskboard.post(["/assignments/from-cases", "/assignments/from-cases/preview"], a
         followCase: !override && !!caseDate,
         status: details?.status ?? "Scheduled",
         minutes: details?.minutes ?? 60,
+        ...(details?.status === "Completed" ? { editUntil: editDeadline(defaultEditWindowHours) } : {}),
         leadId: details?.leadId ?? "",
         instructions: details?.instructions ?? (c.data.instructions || ""),
         checklist: [],
@@ -1020,7 +1083,7 @@ taskboard.post("/assignments/:id/review", async (req, res) => {
     const next = {
       reviewState: v.accept ? "Accepted" : "Changes requested",
       reviewFeedback: v.feedback,
-      ...(v.accept ? { status: "Completed" } : {}),
+      ...(v.accept ? { status: "Completed", editUntil: editDeadline(a.data.editWindowHours ?? defaultEditWindowHours) } : {}),
     };
     await db.query(
       "UPDATE legalflow.task_assignments SET data=data||$2::jsonb,version=version+1 WHERE id=$1",
