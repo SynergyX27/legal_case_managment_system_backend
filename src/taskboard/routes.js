@@ -1,3 +1,4 @@
+import {propertyTask,assignPropertyTask} from "./property-tasks.js";
 import PDFDocument from "pdfkit";
 import {isSuper,can} from "../services/access.service.js";
 import { env } from "../config/env.js";
@@ -550,6 +551,7 @@ async function saveJob(req, key) {
       v.date = c.data.serviceDate;
       v.time = c.data.serviceTime || "09:00";
     }
+    if(old) assert(Object.values(old.data.duties ?? {}).every(d=>d.submitted || v.crew.includes(d.member)),409,"Reassign outstanding property tasks before removing a crew member.");
     if (old && v.workItems) {
       const used = await db.query("SELECT DISTINCT work_item_id::text AS id FROM legalflow.task_files WHERE assignment_id=$1 AND work_item_id IS NOT NULL AND state<>'deleted'", [old.id]);
       assert(used.rows.every(item => v.workItems.some(next => next.id === item.id)), 409,
@@ -652,6 +654,18 @@ taskboard.post("/assignments/:id/onsite-time", async (req, res) => {
   res.json({ times });
 });
 
+taskboard.post("/assignments/:id/duty", async (req,res) => {
+  const v=z.object({kind:propertyTask,expected:str.nullable(),member:str.nullable()}).parse(req.body);
+  await transaction(async db=>{
+    const job=await assignment(db,req.user,req.params.id);
+    assert(office(req.user) || req.user.id===job.data.leadId,403,"Office or lead permission required.");
+    assert(!isEditLocked(job.data) && job.data.status!=="Cancelled",409,"Assignment closed.");
+    const duties=assignPropertyTask(job.data,job.crew,v.kind,v.expected,v.member);
+    await db.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,'{duties}',$2::jsonb),updated_at=now() WHERE id=$1",[job.id,JSON.stringify(duties)]);
+    await audit(db,req.user,job.id,"Assign "+v.kind,job.data.duties?.[v.kind] ?? null,duties[v.kind] ?? null);
+  });
+  res.json({ok:true});
+});
 const bulkSchedule = jobSchema.pick({ date: true, time: true });
 const bulkDetails = jobSchema.pick({
   title: true, minutes: true, status: true, instructions: true, crew: true, leadId: true,
@@ -1468,6 +1482,7 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
   const v = z
     .object({
       assignmentId: str.optional(), profileId: str.optional(),
+      dutyKind: propertyTask.optional(), lockCount: z.coerce.number().int().min(0).max(9999).optional(),
       workItemId: z.string().uuid().optional(), phase: z.enum(["before", "after"]).optional(),
     }).refine(x => x.workItemId || x.phase ? !!(x.assignmentId && x.workItemId && x.phase) : true)
     .refine(
@@ -1492,14 +1507,20 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
     path = "",
     caseId = null,
     complete = false;
-  if (v.workItemId) assert(mime.startsWith("image/"), 422, "Before and after evidence must be photos.");
+  if (v.dutyKind) assert(v.assignmentId && !v.workItemId && (v.dutyKind!=="LOC" || v.lockCount!=null),422,"Choose an assignment and enter a lock count for LOC.");
+  if (v.workItemId || v.dutyKind) assert(mime.startsWith("image/"), 422, "Before and after evidence must be photos.");
   const hash = createHash("sha256")
+    .update(v.dutyKind ? req.user.id+":"+v.dutyKind+":" : "")
     .update(v.workItemId ? v.workItemId + ":" + v.phase + ":" : "")
     .update(req.file.buffer).digest("hex");
   await transaction(async (db) => {
     if (v.assignmentId) {
       const a = await assignment(db, req.user, v.assignmentId);
       caseId = a.case_id;
+      if(v.dutyKind){
+        assert(a.data.duties?.[v.dutyKind]?.member===req.user.id && !isEditLocked(a.data) && a.data.status!=="Cancelled",403,"This task is unavailable.");
+        if(["VAL","LOC"].includes(v.dutyKind))caseId=null;
+      }
       if (v.workItemId) assert(a.data.workItems?.some(item => item.id === v.workItemId), 422, "Choose an item on this assignment.");
     } else await profileAccess(db, req.user, v.profileId);
     await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
@@ -1551,7 +1572,16 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
       )
     ).rows[0];
     if (reserved.state === "ready") return;
-    if (v.assignmentId) await assignment(db, req.user, v.assignmentId);
+    if (v.assignmentId) {
+      const job=await assignment(db,req.user,v.assignmentId);
+      if(v.dutyKind){
+        const duty=job.data.duties?.[v.dutyKind];
+        assert(duty?.member===req.user.id && !isEditLocked(job.data) && job.data.status!=="Cancelled",409,"This task changed during upload.");
+        const next={...duty,submitted:duty.submitted ?? new Date().toISOString(),files:[...(duty.files || []),key],...(v.dutyKind==="LOC"?{lockCount:v.lockCount}:{})};
+        await db.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,$2::text[],$3::jsonb),updated_at=now() WHERE id=$1",[job.id,["duties",v.dutyKind],JSON.stringify(next)]);
+        await audit(db,req.user,job.id,"Submit "+v.dutyKind,duty,next);
+      }
+    }
     else await profileAccess(db, req.user, v.profileId);
     if (caseId) {
       await db.query(
