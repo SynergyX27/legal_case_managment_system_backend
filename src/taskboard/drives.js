@@ -1,0 +1,45 @@
+import {randomUUID,createHmac,timingSafeEqual} from "node:crypto";
+import {z} from "zod";
+import {pool,transaction} from "../config/database.js";
+import {env} from "../config/env.js";
+import {assert} from "../utils/errors.js";
+const point=z.object({lat:z.number().min(-90).max(90),lng:z.number().min(-180).max(180)});
+const signature=s=>createHmac("sha256",env.SESSION_SECRET).update("drive:"+s).digest("hex");
+const scope=`($1='owner' OR ($1='manager' AND coalesce(c.manager_id,a.standalone_manager_id)=$2) OR d.user_id=$2)`;
+const joins=`FROM legalflow.field_drives d JOIN legalflow.task_assignments a ON a.id=d.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id`;
+export function driveRoutes(router,assignment){
+ router.post("/drive/estimate",async(req,res)=>{
+  assert(req.user.role==="crew",403,"Crew access required.");
+  const v=point.extend({destination:z.string().min(1).max(200)}).parse(req.body);
+  const job=await transaction(db=>assignment(db,req.user,v.destination));
+  const data=job.case_data || job.data.location || {},address=[data.residentAddress||data.address,data.city,data.state,data.zip].filter(Boolean).join(", ");
+  assert(address && env.GOOGLE_MAPS_API_KEY,422,"A service address and server Google Maps configuration are required.");
+  const result=await fetch("https://routes.googleapis.com/directions/v2:computeRoutes",{method:"POST",signal:AbortSignal.timeout(10000),headers:{"Content-Type":"application/json","X-Goog-Api-Key":env.GOOGLE_MAPS_API_KEY,"X-Goog-FieldMask":"routes.duration,routes.distanceMeters"},body:JSON.stringify({origin:{location:{latLng:{latitude:v.lat,longitude:v.lng}}},destination:{address},travelMode:"DRIVE"})});
+  assert(result.ok,502,"Driving estimate unavailable.");const route=(await result.json()).routes?.[0];assert(route,422,"No route found.");
+  const quote={member:req.user.id,destination:v.destination,seconds:Math.ceil(parseFloat(route.duration)),meters:route.distanceMeters || 0,until:Date.now()+1800000};
+  res.json({...quote,signature:signature(JSON.stringify(quote))});
+ });
+ router.post("/drive",async(req,res)=>{
+  assert(req.user.role==="crew",403,"Crew access required.");
+  const {destination,quote}=z.object({destination:z.string().min(1).max(200),quote:z.object({member:z.string(),destination:z.string(),seconds:z.number().int().nonnegative(),meters:z.number().int().nonnegative(),until:z.number(),signature:z.string().regex(/^[0-9a-f]{64}$/)}).optional()}).parse(req.body);
+  if(quote){const {signature:sig,...payload}=quote;assert(quote.member===req.user.id && quote.destination===destination && quote.until>Date.now() && timingSafeEqual(Buffer.from(sig),Buffer.from(signature(JSON.stringify(payload)))),409,"Refresh the route estimate.");}
+  const drive=await transaction(async db=>{
+   await db.query("SELECT id FROM legalflow.users WHERE id=$1 FOR UPDATE",[req.user.id]);const job=await assignment(db,req.user,destination);
+   assert(!["Completed","Cancelled"].includes(job.data.status),409,"Destination is closed.");
+   const timers=(await db.query("SELECT * FROM legalflow.task_time WHERE user_id=$1 AND ended_at IS NULL",[req.user.id])).rows;
+   assert(timers.length===1 && !timers[0].assignment_id && !timers[0].break_started_at,409,"Clock in and end any break or work timer before driving.");
+   const old=(await db.query("SELECT * FROM legalflow.field_drives WHERE user_id=$1 AND ended_at IS NULL",[req.user.id])).rows[0];
+   if(old){assert(old.assignment_id===destination,409,"End your current drive first.");return old;}
+   return (await db.query("INSERT INTO legalflow.field_drives(id,user_id,shift_id,assignment_id,planned_seconds,planned_meters) VALUES($1,$2,$3,$4,$5,$6) RETURNING *",[randomUUID(),req.user.id,timers[0].id,destination,quote?.seconds??null,quote?.meters??null])).rows[0];
+  });res.json(drive);
+ });
+ router.post("/drive/:id/end",async(req,res)=>{await pool.query("UPDATE legalflow.field_drives SET ended_at=coalesce(ended_at,now()) WHERE id=$1 AND user_id=$2",[z.string().uuid().parse(req.params.id),req.user.id]);res.json({ok:true});});
+ router.post("/drive/:id/points",async(req,res)=>{
+  const points=z.array(point.extend({at:z.string().datetime(),accuracy:z.number().nonnegative().nullable()})).min(1).max(200).parse(req.body);
+  await transaction(async db=>{const trip=(await db.query("SELECT * FROM legalflow.field_drives WHERE id=$1 AND user_id=$2 FOR UPDATE",[z.string().uuid().parse(req.params.id),req.user.id])).rows[0];assert(trip&&!trip.ended_at,409,"Drive has ended.");
+   await db.query(`INSERT INTO legalflow.field_positions(drive_id,at,lat,lng,accuracy) SELECT $1,p.at,p.lat,p.lng,p.accuracy FROM jsonb_to_recordset($2::jsonb) AS p(at timestamptz,lat float8,lng float8,accuracy float8) WHERE p.at>=$3 AND p.at<=now()+interval '10 seconds' ON CONFLICT DO NOTHING`,[trip.id,JSON.stringify(points),trip.started_at]);
+  });res.json({ok:true});
+ });
+ router.get("/drive",async(req,res)=>{res.json((await pool.query(`SELECT d.*,a.data->>'title' AS title ${joins} WHERE ${scope} ORDER BY d.started_at DESC LIMIT 200`,[req.user.role,req.user.id])).rows);});
+ router.get("/drive/:id/points",async(req,res)=>{res.json((await pool.query(`SELECT p.* ${joins} JOIN legalflow.field_positions p ON p.drive_id=d.id WHERE ${scope} AND d.id=$3 ORDER BY p.at`,[req.user.role,req.user.id,z.string().uuid().parse(req.params.id)])).rows);});
+}

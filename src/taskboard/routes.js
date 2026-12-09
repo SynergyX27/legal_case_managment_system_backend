@@ -1,3 +1,7 @@
+import {reportRoutes} from "./field-reports.js";
+import {shareRoutes} from "./evidence-sharing.js";
+import {driveRoutes} from "./drives.js";
+import {privateChat} from "./private-chat.js";
 import {propertyTask,assignPropertyTask} from "./property-tasks.js";
 import PDFDocument from "pdfkit";
 import {isSuper,can} from "../services/access.service.js";
@@ -147,7 +151,7 @@ async function profileAccess(db, u, key, write = false) {
 taskboard.use((req, res, next) => {
   assert(req.user.role!=='owner'||isSuper(req.user),403,'Task Board oversight is restricted to the main owner account. Ask the owner to check your access.');
   assert(req.user.role!=='manager'||can(req.user,'cases.details'),403,'Ask the owner to enable case-detail access before using Task Board.');
-  if(req.user.role==='manager' && req.method!=='GET' && !(req.method==='POST' && /^\/assignments\/[^/]+\/messages\/read$/.test(req.path)))assert(can(req.user,'cases.edit'),403,'Your manager account is read-only. Ask the owner to enable case editing before changing Task Board records.');
+  if(req.user.role==='manager' && req.method!=='GET' && !(req.method==='POST' && /^\/assignments\/[^/]+\/(?:private\/[^/]+\/)?messages\/read$/.test(req.path)))assert(can(req.user,'cases.edit'),403,'Your manager account is read-only. Ask the owner to enable case editing before changing Task Board records.');
   assert(
     ["owner", "manager", "crew"].includes(req.user.role),
     403,
@@ -643,6 +647,7 @@ taskboard.post("/assignments/:id/onsite-time", async (req, res) => {
     const index = onsiteActions.indexOf(action);
     assert(index === 0 || current[onsiteActions[index - 1]], 409,
       "Record " + onsiteActions[index - 1] + " first.");
+    if(action==="arrival")await db.query("UPDATE legalflow.field_drives SET ended_at=now() WHERE user_id=$1 AND assignment_id=$2 AND ended_at IS NULL",[req.user.id,job.id]);
     const next = { ...current, [action]: new Date().toISOString() };
     await db.query(
       "UPDATE legalflow.task_assignments SET data=jsonb_set(data,'{onsiteTimes}',$2::jsonb),updated_at=now() WHERE id=$1",
@@ -872,7 +877,8 @@ taskboard.get("/service-invoices/:id/pdf", async (req, res) => {
     assert(rows.length, 404, "Service invoice not found.");
     assert(office(req.user) && ["invoices.view", "invoices.create", "invoices.edit", "invoices.delete"].some(permission => can(req.user, permission)), 403, "Invoice access is required.");
     await assignment(db, req.user, rows[0].assignment_id, true);
-    return rows[0];
+    const links=await db.query("SELECT s.token,f.name FROM legalflow.tra_shares s JOIN legalflow.task_files f ON f.id=s.file_id JOIN legalflow.service_invoice_assignments i ON i.assignment_id=f.assignment_id WHERE i.invoice_id=$1 AND f.state='ready' ORDER BY f.at",[req.params.id]);
+    return {...rows[0],links:links.rows};
   });
   const { data } = invoice;
   const currency = new Intl.NumberFormat("en-US", { style:"currency",currency:"USD" });
@@ -900,6 +906,7 @@ taskboard.get("/service-invoices/:id/pdf", async (req, res) => {
     pdf.moveDown(0.55);
   }
   pdf.moveDown().fontSize(14).text("Total: " + currency.format(data.totalCents / 100), { align:"right" });
+  for(const f of invoice.links)pdf.moveDown().fontSize(10).fillColor("#245876").text("Trash removal photo: "+f.name,{link:new URL("/api/public/service-evidence/"+f.token,env.APP_ORIGIN).href,underline:true});
   pdf.end();
 });
 
@@ -934,23 +941,10 @@ taskboard.get("/chat/events", (req, res) => {
   });
 });
 
-taskboard.get("/chat/unread", async (req, res) => {
-  const [condition, values] = assignmentScope(req.user);
-  const user = "$" + (values.length + 1);
-  const { rows } = await pool.query(
-    `SELECT m.assignment_id AS id, COUNT(*)::int AS count
-       FROM legalflow.task_messages m
-       JOIN legalflow.task_assignments a ON a.id=m.assignment_id
-       LEFT JOIN legalflow.cases c ON c.id=a.case_id
-       LEFT JOIN legalflow.task_message_reads r ON r.assignment_id=a.id AND r.user_id=${user}
-      WHERE ${condition}
-        AND m.user_id<>${user} AND m.id>COALESCE(r.last_read_id,0)
-      GROUP BY m.assignment_id`,
-    [...values, req.user.id],
-  );
-  res.set("Cache-Control", "private, no-store").json(Object.fromEntries(rows.map(row => [row.id, row.count])));
-});
-
+privateChat(taskboard,assignment,signalChat);
+driveRoutes(taskboard,assignment);
+reportRoutes(taskboard);
+shareRoutes(taskboard,assignment,audit);
 taskboard.post("/assignments/:id/messages/read", async (req, res) => {
   const { through } = z.object({
     through: z.string().regex(/^[1-9]\d{0,18}$/)
@@ -980,7 +974,7 @@ taskboard.get("/assignments/:id/messages", async (req, res) => {
       `SELECT m.id::text, m.user_id AS "authorId", u.name AS "authorName",
               m.body, m.sent_at AS "sentAt"
          FROM legalflow.task_messages m JOIN legalflow.users u ON u.id=m.user_id
-        WHERE m.assignment_id=$1 AND ($2::bigint IS NULL OR m.id<$2::bigint)
+        WHERE m.assignment_id=$1 AND member_id IS NULL AND ($2::bigint IS NULL OR m.id<$2::bigint)
         ORDER BY m.id DESC LIMIT 51`,
       [a.id, before ?? null],
     );
@@ -990,23 +984,7 @@ taskboard.get("/assignments/:id/messages", async (req, res) => {
 });
 
 taskboard.post("/assignments/:id/messages", async (req, res) => {
-  const { body, clientId } = z.object({
-    body: z.string().trim().min(1).max(4000),
-    clientId: z.string().uuid(),
-  }).parse(req.body);
-  const { message, audience } = await transaction(async db => {
-    const a = await assignment(db, req.user, req.params.id);
-    const { rows } = await db.query(
-      `INSERT INTO legalflow.task_messages (assignment_id,user_id,client_id,body)
-       VALUES ($1,$2,$3,$4)
-       ON CONFLICT (assignment_id,user_id,client_id) DO UPDATE SET client_id=EXCLUDED.client_id
-       RETURNING id::text, user_id AS "authorId", body, sent_at AS "sentAt"`,
-      [a.id, req.user.id, clientId, body],
-    );
-    return { message: { ...rows[0], authorName: req.user.name }, audience: a };
-  });
-  signalChat(audience);
-  res.set("Cache-Control", "private, no-store").json(message);
+  res.status(409).json({error:"Select a private property conversation in the updated Task Board."});
 });
 
 taskboard.post("/assignments/:id/update", async (req, res) => {
@@ -1133,6 +1111,7 @@ taskboard.post("/clock", async (req, res) => {
         "day-finish",
       ]),
       assignmentId: str.optional(),
+      breakMinutes:z.union([z.literal(15),z.literal(30),z.literal(45),z.literal(60)]).optional(),
       confirm: z.boolean().optional(),
     })
     .parse(req.body);
@@ -1181,6 +1160,7 @@ taskboard.post("/clock", async (req, res) => {
         [t.id, now, JSON.stringify(breaks)],
       );
     };
+    if(["break","case-start","day-finish"].includes(v.action)) await db.query("UPDATE legalflow.field_drives SET ended_at=now() WHERE user_id=$1 AND ended_at IS NULL",[req.user.id]);
     if (v.action === "day-start") {
       assert(
         !day,
@@ -1230,8 +1210,8 @@ taskboard.post("/clock", async (req, res) => {
         if (v.action === "break") {
           assert(!t.break_started_at, 409, "Your break is already running.");
           await db.query(
-            "UPDATE legalflow.task_time SET break_started_at=$2 WHERE id=$1",
-            [t.id, now],
+            "UPDATE legalflow.task_time SET break_started_at=$2,break_minutes=$3 WHERE id=$1",
+            [t.id, now,v.breakMinutes ?? null],
           );
         } else {
           assert(
