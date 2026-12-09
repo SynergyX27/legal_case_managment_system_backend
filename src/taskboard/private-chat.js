@@ -10,7 +10,8 @@ export function privateChat(router,assignment,signal){
  router.get("/inbox",async(req,res)=>{
   const q=z.string().trim().max(200).parse(req.query.q??"").toLowerCase(), filter=z.string().max(200).optional().parse(req.query.assignment);
   const {rows}=await pool.query(`SELECT a.id AS assignment,tc.user_id AS member,u.name,a.data->>'title' AS title,coalesce(nullif(c.data->>'residentAddress',''),c.data->>'address',a.data->'location'->>'address') AS address,
-   count(m.id) FILTER(WHERE m.user_id<>$1 AND m.id>coalesce(r.through,0))::int AS unread ${joins} ${reads}
+   count(m.id) FILTER(WHERE m.user_id<>$1 AND m.id>coalesce(r.through,0))::int AS unread,max(m.sent_at) AS "lastAt",
+   (array_agg(m.body ORDER BY m.id DESC) FILTER(WHERE m.id IS NOT NULL))[1] AS preview ${joins} ${reads}
    LEFT JOIN legalflow.task_messages m ON m.assignment_id=a.id AND m.member_id=tc.user_id
    WHERE ${scope} AND ($4::text IS NULL OR a.id=$4) GROUP BY a.id,tc.user_id,u.name,c.id
    HAVING $3='' OR strpos(lower(concat_ws(' ',u.name,a.data->>'title',c.number,c.data->>'residentAddress',c.data->>'address',a.data->'location'->>'address')),$3)>0 OR bool_or(strpos(lower(m.body),$3)>0)
