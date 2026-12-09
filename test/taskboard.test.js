@@ -155,6 +155,34 @@ test("Task Board: real roles, persistence, scoped assignments, clocks, correctio
       ).status,
       409,
     );
+    const taskPath="/taskboard/assignments/"+job.id;
+    const duty=await manager.call(taskPath+"/duty","POST",{kind:"SET-1",expected:null,member:uid});
+    assert.equal(duty.status,200,JSON.stringify(duty));
+    assert.equal((await manager.call(taskPath+"/duty","POST",{kind:"SET-2",expected:null,member:uid})).status,422);
+    assert.equal((await other.call(taskPath+"/duty","POST",{kind:"TRA",expected:null,member:uid})).status,403);
+    const conv=taskPath+"/private/"+uid+"/messages";
+    const sent=await crew.call(conv,"POST",{body:"Meet at the south entrance",clientId:crypto.randomUUID()});
+    assert.equal(sent.status,200,JSON.stringify(sent));
+    const inbox=await manager.call("/taskboard/inbox?q=south");
+    assert.equal(inbox.status,200,JSON.stringify(inbox));assert.equal(inbox.d[0].unread,1);
+    assert.equal((await manager.call("/taskboard/chat/unread")).d[job.id],1);
+    assert.equal((await other.call(conv)).status,403);
+    assert.equal((await manager.call(conv+"/read","POST",{through:sent.d.id})).status,200);
+    assert.equal((await manager.call("/taskboard/chat/unread")).d[job.id],undefined);
+    assert.equal((await crew.call(taskPath+"/messages")).d.messages.length,0);
+    assert.equal((await crew.call("/taskboard/clock","POST",{action:"day-start"})).status,200);
+    const drive=await crew.call("/taskboard/drive","POST",{destination:job.id});
+    assert.equal(drive.status,200,JSON.stringify(drive));
+    const coords=[{at:new Date().toISOString(),lat:33.5,lng:-84.1,accuracy:5}];
+    assert.equal((await crew.call("/taskboard/drive/"+drive.d.id+"/points","POST",coords)).status,200);
+    assert.equal((await other.call("/taskboard/drive/"+drive.d.id+"/points")).d.length,0);
+    assert.equal((await manager.call("/taskboard/drive/"+drive.d.id+"/points")).d.length,1);
+    assert.equal((await crew.call("/taskboard/clock","POST",{action:"day-finish"})).status,200);
+    assert.equal((await crew.call("/taskboard/drive/"+drive.d.id+"/points","POST",coords)).status,409);
+    const clockReport=await crew.call("/taskboard/field-clock/"+uid+"?"+new URLSearchParams({start:new Date(Date.now()-86400000).toISOString(),end:new Date(Date.now()+86400000).toISOString()}));
+    assert.equal(clockReport.status,200,JSON.stringify(clockReport));
+    await pool.query("DELETE FROM legalflow.field_drives WHERE id=$1",[drive.d.id]);
+    await pool.query("DELETE FROM legalflow.task_time WHERE id=$1",[drive.d.shift_id]);
     assert.equal((await crew.call("/taskboard/state")).d.jobs.length, 1);
     assert.equal(
       (

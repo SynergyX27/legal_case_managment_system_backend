@@ -1,3 +1,4 @@
+import {guestEvidence} from "../taskboard/evidence-sharing.js";
 import { taskboard } from "../taskboard/routes.js";
 import * as companyFiles from "../controllers/company-files.controller.js";
 import { permissionPolicy } from "../middleware/permissions.js";
@@ -59,6 +60,7 @@ const publicPayLimit = rateLimit({
   standardHeaders: "draft-8",
   legacyHeaders: false,
 });
+api.get("/public/service-evidence/:token",publicLimit,guestEvidence);
 api.use("/public/invoices", publicInvoice.privateResponse, publicLimit);
 api.post("/public/invoices/view", publicInvoice.view);
 api.post("/public/invoices/logo", publicInvoice.logo);

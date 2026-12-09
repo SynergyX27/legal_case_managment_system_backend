@@ -1,0 +1,14 @@
+ALTER TABLE legalflow.task_messages ADD COLUMN member_id text REFERENCES legalflow.users(id);
+CREATE INDEX field_chat_thread ON legalflow.task_messages(assignment_id,member_id,id);
+CREATE TABLE legalflow.field_reads(assignment_id text REFERENCES legalflow.task_assignments(id) ON DELETE CASCADE,member_id text REFERENCES legalflow.users(id),reader text REFERENCES legalflow.users(id),through bigint NOT NULL,PRIMARY KEY(assignment_id,member_id,reader));
+CREATE TABLE legalflow.field_drives(id uuid PRIMARY KEY,user_id text NOT NULL REFERENCES legalflow.users(id),shift_id text NOT NULL REFERENCES legalflow.task_time(id),assignment_id text NOT NULL REFERENCES legalflow.task_assignments(id) ON DELETE CASCADE,started_at timestamptz NOT NULL DEFAULT now(),ended_at timestamptz,planned_seconds integer,planned_meters integer);
+CREATE UNIQUE INDEX field_active_drive ON legalflow.field_drives(user_id) WHERE ended_at IS NULL;
+CREATE TABLE legalflow.field_positions(drive_id uuid REFERENCES legalflow.field_drives(id) ON DELETE CASCADE,at timestamptz NOT NULL,lat double precision NOT NULL,lng double precision NOT NULL,accuracy double precision,PRIMARY KEY(drive_id,at));
+ALTER TABLE legalflow.task_time ADD COLUMN break_minutes integer;
+CREATE TABLE legalflow.tra_shares(file_id text PRIMARY KEY REFERENCES legalflow.task_files(id) ON DELETE CASCADE, token uuid UNIQUE NOT NULL, approved_by text NOT NULL REFERENCES legalflow.users(id));
+CREATE TABLE legalflow.field_rates(member text PRIMARY KEY REFERENCES legalflow.users(id), hourly numeric NOT NULL, mileage numeric NOT NULL, mpg numeric NOT NULL, gallon numeric NOT NULL, vehicle text NOT NULL,paid_drive boolean NOT NULL,paid_break boolean NOT NULL);
+CREATE TABLE legalflow.field_costs(group_id text REFERENCES legalflow.crew_groups(id) ON DELETE CASCADE,day date NOT NULL,revenue numeric NOT NULL,supplies numeric NOT NULL,other numeric NOT NULL,PRIMARY KEY(group_id,day));
+ALTER TABLE legalflow.field_drives ADD COLUMN override_until timestamptz;
+ALTER TABLE legalflow.field_drives ADD COLUMN override_by text REFERENCES legalflow.users(id);
+ALTER TABLE legalflow.field_drives ADD COLUMN extended boolean NOT NULL DEFAULT false;
+CREATE TABLE legalflow.field_site_points(assignment_id text REFERENCES legalflow.task_assignments(id) ON DELETE CASCADE,user_id text REFERENCES legalflow.users(id),action text NOT NULL,at timestamptz NOT NULL DEFAULT now(),lat double precision NOT NULL,lng double precision NOT NULL,accuracy double precision,PRIMARY KEY(assignment_id,user_id,action));

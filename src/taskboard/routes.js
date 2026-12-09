@@ -1,3 +1,8 @@
+import {reportRoutes} from "./field-reports.js";
+import {shareRoutes} from "./evidence-sharing.js";
+import {driveRoutes} from "./drives.js";
+import {privateChat} from "./private-chat.js";
+import {propertyTask,assignPropertyTask} from "./property-tasks.js";
 import PDFDocument from "pdfkit";
 import {isSuper,can} from "../services/access.service.js";
 import { env } from "../config/env.js";
@@ -146,7 +151,7 @@ async function profileAccess(db, u, key, write = false) {
 taskboard.use((req, res, next) => {
   assert(req.user.role!=='owner'||isSuper(req.user),403,'Task Board oversight is restricted to the main owner account. Ask the owner to check your access.');
   assert(req.user.role!=='manager'||can(req.user,'cases.details'),403,'Ask the owner to enable case-detail access before using Task Board.');
-  if(req.user.role==='manager' && req.method!=='GET' && !(req.method==='POST' && /^\/assignments\/[^/]+\/messages\/read$/.test(req.path)))assert(can(req.user,'cases.edit'),403,'Your manager account is read-only. Ask the owner to enable case editing before changing Task Board records.');
+  if(req.user.role==='manager' && req.method!=='GET' && !(req.method==='POST' && /^\/assignments\/[^/]+\/(?:private\/[^/]+\/)?messages\/read$/.test(req.path)))assert(can(req.user,'cases.edit'),403,'Your manager account is read-only. Ask the owner to enable case editing before changing Task Board records.');
   assert(
     ["owner", "manager", "crew"].includes(req.user.role),
     403,
@@ -201,7 +206,7 @@ taskboard.get("/state", async (req, res) => {
   const batchParameter = "$" + (jobValues.length + 2);
   const jobs = (
     await pool.query(
-      `SELECT a.*, (SELECT invoice_id FROM legalflow.service_invoice_assignments WHERE assignment_id=a.id) AS service_invoice_id,
+      `SELECT a.*, (SELECT jsonb_object_agg(tc.user_id,worker.name) FROM legalflow.task_crew tc JOIN legalflow.users worker ON worker.id=tc.user_id WHERE tc.assignment_id=a.id) AS crew_names, (SELECT invoice_id FROM legalflow.service_invoice_assignments WHERE assignment_id=a.id) AS service_invoice_id,
         ARRAY(SELECT user_id FROM legalflow.task_crew tc WHERE tc.assignment_id=a.id) AS crew FROM legalflow.task_assignments a LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE ${jobCondition} ORDER BY (a.id=${focusParameter}) DESC NULLS LAST,(a.id=ANY(${batchParameter}::text[])) DESC,a.data->>'date',a.data->>'time' LIMIT 2000`,
       [...jobValues, focus ?? null, batch],
     )
@@ -273,8 +278,11 @@ taskboard.get("/state", async (req, res) => {
       ).rows
     : [];
   res.json({
-    jobs: jobs.map(({ data: { onsiteTimes, ...jobData }, ...j }) => ({
+    jobs: jobs.map(({ data: { onsiteTimes, duties, chatGrants, ...jobData }, ...j }) => ({
       ...jobData,
+      duties: office(u) || jobData.leadId===u.id ? duties : Object.fromEntries(Object.entries(duties??{}).filter(([,d])=>d.member===u.id)),
+      chatGrants: office(u)?chatGrants:undefined,
+      crewNames: office(u) || jobData.leadId===u.id ? j.crew_names : undefined,
       onsiteTimes: office(u) ? onsiteTimes : onsiteTimes?.[u.id] ? { [u.id]: onsiteTimes[u.id] } : {},
       ...(u.role === "crew" && jobData.workItems ? {
         workItems: jobData.workItems.map(({ priceCents: _price, ...item }) => item),
@@ -284,7 +292,7 @@ taskboard.get("/state", async (req, res) => {
       managerId: j.standalone_manager_id,
       serviceInvoiceId: office(u) && ["invoices.view", "invoices.create", "invoices.edit", "invoices.delete"].some(permission => can(u, permission)) ? j.service_invoice_id : undefined,
       version: j.version,
-      crew: j.crew,
+      crew: office(u)||jobData.leadId===u.id?j.crew:[u.id],
     })),
     customers: office(u) ? (await pool.query(
       "SELECT k.id,k.data->>'name' AS name FROM legalflow.clients k WHERE COALESCE(k.data->>'status','Active')='Active' AND ($1::boolean OR EXISTS (SELECT 1 FROM legalflow.cases cc WHERE cc.client_id=k.id AND cc.manager_id=$2) OR EXISTS (SELECT 1 FROM legalflow.task_assignments aa WHERE aa.standalone_client_id=k.id AND aa.standalone_manager_id=$2)) ORDER BY k.data->>'name',k.id", [u.role === "owner", u.id]
@@ -550,6 +558,7 @@ async function saveJob(req, key) {
       v.date = c.data.serviceDate;
       v.time = c.data.serviceTime || "09:00";
     }
+    if(old) assert(Object.values(old.data.duties ?? {}).every(d=>d.submitted || v.crew.includes(d.member)),409,"Reassign outstanding property tasks before removing a crew member.");
     if (old && v.workItems) {
       const used = await db.query("SELECT DISTINCT work_item_id::text AS id FROM legalflow.task_files WHERE assignment_id=$1 AND work_item_id IS NOT NULL AND state<>'deleted'", [old.id]);
       assert(used.rows.every(item => v.workItems.some(next => next.id === item.id)), 409,
@@ -623,7 +632,7 @@ taskboard.post("/assignments/:id/reopen-editing", async (req, res) => {
 });
 
 taskboard.post("/assignments/:id/onsite-time", async (req, res) => {
-  const { action } = z.object({ action: z.enum(onsiteActions) }).parse(req.body);
+  const { action,position } = z.object({ action: z.enum(onsiteActions),position:z.object({lat:z.number().min(-90).max(90),lng:z.number().min(-180).max(180),accuracy:z.number().nonnegative().nullable()}).optional() }).parse(req.body);
   assert(req.user.role === "crew", 403, "Crew can only record their own onsite times.");
   const times = await transaction(async db => {
     const worker = (await db.query(
@@ -641,6 +650,8 @@ taskboard.post("/assignments/:id/onsite-time", async (req, res) => {
     const index = onsiteActions.indexOf(action);
     assert(index === 0 || current[onsiteActions[index - 1]], 409,
       "Record " + onsiteActions[index - 1] + " first.");
+    if(position && ["arrival","departure"].includes(action))await db.query("INSERT INTO legalflow.field_site_points(assignment_id,user_id,action,lat,lng,accuracy) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",[job.id,req.user.id,action,position.lat,position.lng,position.accuracy]);
+    if(action==="arrival")await db.query("UPDATE legalflow.field_drives SET ended_at=now() WHERE user_id=$1 AND assignment_id=$2 AND ended_at IS NULL",[req.user.id,job.id]);
     const next = { ...current, [action]: new Date().toISOString() };
     await db.query(
       "UPDATE legalflow.task_assignments SET data=jsonb_set(data,'{onsiteTimes}',$2::jsonb),updated_at=now() WHERE id=$1",
@@ -652,6 +663,18 @@ taskboard.post("/assignments/:id/onsite-time", async (req, res) => {
   res.json({ times });
 });
 
+taskboard.post("/assignments/:id/duty", async (req,res) => {
+  const v=z.object({kind:propertyTask,expected:str.nullable(),member:str.nullable()}).parse(req.body);
+  await transaction(async db=>{
+    const job=await assignment(db,req.user,req.params.id);
+    assert(office(req.user) || req.user.id===job.data.leadId,403,"Office or lead permission required.");
+    assert(!isEditLocked(job.data) && job.data.status!=="Cancelled",409,"Assignment closed.");
+    const duties=assignPropertyTask(job.data,job.crew,v.kind,v.expected,v.member);
+    await db.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,'{duties}',$2::jsonb),updated_at=now() WHERE id=$1",[job.id,JSON.stringify(duties)]);
+    await audit(db,req.user,job.id,"Assign "+v.kind,job.data.duties?.[v.kind] ?? null,duties[v.kind] ?? null);
+  });
+  res.json({ok:true});
+});
 const bulkSchedule = jobSchema.pick({ date: true, time: true });
 const bulkDetails = jobSchema.pick({
   title: true, minutes: true, status: true, instructions: true, crew: true, leadId: true,
@@ -759,6 +782,7 @@ taskboard.get("/cases/:id/services", async (req, res) => {
       WHERE a.case_id=$1 ORDER BY a.data->>'date',a.data->>'time',a.id`, [c.id],
   );
   res.set("Cache-Control", "private, no-store").json(rows.map(row => ({
+    evidence: Object.entries(row.data.duties??{}).flatMap(([kind,d])=>(d.files??[]).map(id=>({id,kind}))),
     id: row.id, title: row.data.title, date: row.data.date, time: row.data.time, status: row.data.status,
     ...(["invoices.view", "invoices.create", "invoices.edit", "invoices.delete"].some(permission => can(req.user, permission))
       ? { invoiceId: row.invoiceId, invoiceNumber: row.invoiceNumber } : {}),
@@ -858,7 +882,8 @@ taskboard.get("/service-invoices/:id/pdf", async (req, res) => {
     assert(rows.length, 404, "Service invoice not found.");
     assert(office(req.user) && ["invoices.view", "invoices.create", "invoices.edit", "invoices.delete"].some(permission => can(req.user, permission)), 403, "Invoice access is required.");
     await assignment(db, req.user, rows[0].assignment_id, true);
-    return rows[0];
+    const links=await db.query("SELECT s.token,f.name FROM legalflow.tra_shares s JOIN legalflow.task_files f ON f.id=s.file_id JOIN legalflow.service_invoice_assignments i ON i.assignment_id=f.assignment_id WHERE i.invoice_id=$1 AND f.state='ready' ORDER BY f.at",[req.params.id]);
+    return {...rows[0],links:links.rows};
   });
   const { data } = invoice;
   const currency = new Intl.NumberFormat("en-US", { style:"currency",currency:"USD" });
@@ -886,6 +911,7 @@ taskboard.get("/service-invoices/:id/pdf", async (req, res) => {
     pdf.moveDown(0.55);
   }
   pdf.moveDown().fontSize(14).text("Total: " + currency.format(data.totalCents / 100), { align:"right" });
+  for(const f of invoice.links)pdf.moveDown().fontSize(10).fillColor("#245876").text("Trash removal photo: "+f.name,{link:new URL("/api/public/service-evidence/"+f.token,env.APP_ORIGIN).href,underline:true});
   pdf.end();
 });
 
@@ -920,23 +946,10 @@ taskboard.get("/chat/events", (req, res) => {
   });
 });
 
-taskboard.get("/chat/unread", async (req, res) => {
-  const [condition, values] = assignmentScope(req.user);
-  const user = "$" + (values.length + 1);
-  const { rows } = await pool.query(
-    `SELECT m.assignment_id AS id, COUNT(*)::int AS count
-       FROM legalflow.task_messages m
-       JOIN legalflow.task_assignments a ON a.id=m.assignment_id
-       LEFT JOIN legalflow.cases c ON c.id=a.case_id
-       LEFT JOIN legalflow.task_message_reads r ON r.assignment_id=a.id AND r.user_id=${user}
-      WHERE ${condition}
-        AND m.user_id<>${user} AND m.id>COALESCE(r.last_read_id,0)
-      GROUP BY m.assignment_id`,
-    [...values, req.user.id],
-  );
-  res.set("Cache-Control", "private, no-store").json(Object.fromEntries(rows.map(row => [row.id, row.count])));
-});
-
+privateChat(taskboard,assignment,signalChat);
+driveRoutes(taskboard,assignment);
+reportRoutes(taskboard);
+shareRoutes(taskboard,assignment,audit);
 taskboard.post("/assignments/:id/messages/read", async (req, res) => {
   const { through } = z.object({
     through: z.string().regex(/^[1-9]\d{0,18}$/)
@@ -966,7 +979,7 @@ taskboard.get("/assignments/:id/messages", async (req, res) => {
       `SELECT m.id::text, m.user_id AS "authorId", u.name AS "authorName",
               m.body, m.sent_at AS "sentAt"
          FROM legalflow.task_messages m JOIN legalflow.users u ON u.id=m.user_id
-        WHERE m.assignment_id=$1 AND ($2::bigint IS NULL OR m.id<$2::bigint)
+        WHERE m.assignment_id=$1 AND member_id IS NULL AND ($2::bigint IS NULL OR m.id<$2::bigint)
         ORDER BY m.id DESC LIMIT 51`,
       [a.id, before ?? null],
     );
@@ -976,23 +989,7 @@ taskboard.get("/assignments/:id/messages", async (req, res) => {
 });
 
 taskboard.post("/assignments/:id/messages", async (req, res) => {
-  const { body, clientId } = z.object({
-    body: z.string().trim().min(1).max(4000),
-    clientId: z.string().uuid(),
-  }).parse(req.body);
-  const { message, audience } = await transaction(async db => {
-    const a = await assignment(db, req.user, req.params.id);
-    const { rows } = await db.query(
-      `INSERT INTO legalflow.task_messages (assignment_id,user_id,client_id,body)
-       VALUES ($1,$2,$3,$4)
-       ON CONFLICT (assignment_id,user_id,client_id) DO UPDATE SET client_id=EXCLUDED.client_id
-       RETURNING id::text, user_id AS "authorId", body, sent_at AS "sentAt"`,
-      [a.id, req.user.id, clientId, body],
-    );
-    return { message: { ...rows[0], authorName: req.user.name }, audience: a };
-  });
-  signalChat(audience);
-  res.set("Cache-Control", "private, no-store").json(message);
+  res.status(409).json({error:"Select a private property conversation in the updated Task Board."});
 });
 
 taskboard.post("/assignments/:id/update", async (req, res) => {
@@ -1119,6 +1116,8 @@ taskboard.post("/clock", async (req, res) => {
         "day-finish",
       ]),
       assignmentId: str.optional(),
+      extendDrive:z.boolean().optional(),
+      breakMinutes:z.union([z.literal(15),z.literal(30),z.literal(45),z.literal(60)]).optional(),
       confirm: z.boolean().optional(),
     })
     .parse(req.body);
@@ -1167,6 +1166,11 @@ taskboard.post("/clock", async (req, res) => {
         [t.id, now, JSON.stringify(breaks)],
       );
     };
+    if(v.action==="day-finish" && v.extendDrive){
+      const extended=await db.query("UPDATE legalflow.field_drives SET extended=true WHERE user_id=$1 AND ended_at IS NULL AND override_until>now() RETURNING id",[req.user.id]);
+      assert(extended.rowCount,409,"An active office authorization is required to extend this drive.");
+    }
+    if(["break","case-start","day-finish","day-start"].includes(v.action) && !(v.action==="day-finish" && v.extendDrive)) await db.query("UPDATE legalflow.field_drives SET ended_at=now() WHERE user_id=$1 AND ended_at IS NULL",[req.user.id]);
     if (v.action === "day-start") {
       assert(
         !day,
@@ -1216,8 +1220,8 @@ taskboard.post("/clock", async (req, res) => {
         if (v.action === "break") {
           assert(!t.break_started_at, 409, "Your break is already running.");
           await db.query(
-            "UPDATE legalflow.task_time SET break_started_at=$2 WHERE id=$1",
-            [t.id, now],
+            "UPDATE legalflow.task_time SET break_started_at=$2,break_minutes=$3 WHERE id=$1",
+            [t.id, now,v.breakMinutes ?? null],
           );
         } else {
           assert(
@@ -1468,6 +1472,7 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
   const v = z
     .object({
       assignmentId: str.optional(), profileId: str.optional(),
+      dutyKind: propertyTask.optional(), lockCount: z.coerce.number().int().min(0).max(9999).optional(),
       workItemId: z.string().uuid().optional(), phase: z.enum(["before", "after"]).optional(),
     }).refine(x => x.workItemId || x.phase ? !!(x.assignmentId && x.workItemId && x.phase) : true)
     .refine(
@@ -1492,14 +1497,20 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
     path = "",
     caseId = null,
     complete = false;
-  if (v.workItemId) assert(mime.startsWith("image/"), 422, "Before and after evidence must be photos.");
+  if (v.dutyKind) assert(v.assignmentId && !v.workItemId && (v.dutyKind!=="LOC" || v.lockCount!=null),422,"Choose an assignment and enter a lock count for LOC.");
+  if (v.workItemId || v.dutyKind) assert(mime.startsWith("image/"), 422, "Before and after evidence must be photos.");
   const hash = createHash("sha256")
+    .update(v.dutyKind ? req.user.id+":"+v.dutyKind+":" : "")
     .update(v.workItemId ? v.workItemId + ":" + v.phase + ":" : "")
     .update(req.file.buffer).digest("hex");
   await transaction(async (db) => {
     if (v.assignmentId) {
       const a = await assignment(db, req.user, v.assignmentId);
       caseId = a.case_id;
+      if(v.dutyKind){
+        assert(a.data.duties?.[v.dutyKind]?.member===req.user.id && !isEditLocked(a.data) && a.data.status!=="Cancelled",403,"This task is unavailable.");
+        if(["VAL","LOC"].includes(v.dutyKind))caseId=null;
+      }
       if (v.workItemId) assert(a.data.workItems?.some(item => item.id === v.workItemId), 422, "Choose an item on this assignment.");
     } else await profileAccess(db, req.user, v.profileId);
     await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
@@ -1551,7 +1562,16 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
       )
     ).rows[0];
     if (reserved.state === "ready") return;
-    if (v.assignmentId) await assignment(db, req.user, v.assignmentId);
+    if (v.assignmentId) {
+      const job=await assignment(db,req.user,v.assignmentId);
+      if(v.dutyKind){
+        const duty=job.data.duties?.[v.dutyKind];
+        assert(duty?.member===req.user.id && !isEditLocked(job.data) && job.data.status!=="Cancelled",409,"This task changed during upload.");
+        const next={...duty,submitted:duty.submitted ?? new Date().toISOString(),files:[...(duty.files || []),key],...(v.dutyKind==="LOC"?{lockCount:v.lockCount}:{})};
+        await db.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,$2::text[],$3::jsonb),updated_at=now() WHERE id=$1",[job.id,["duties",v.dutyKind],JSON.stringify(next)]);
+        await audit(db,req.user,job.id,"Submit "+v.dutyKind,duty,next);
+      }
+    }
     else await profileAccess(db, req.user, v.profileId);
     if (caseId) {
       await db.query(
