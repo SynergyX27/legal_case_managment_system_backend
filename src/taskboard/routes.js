@@ -47,7 +47,7 @@ const profileSchema = z.object({
   arrangement: z.enum(["Individual", "Own crew lead", "Office crew lead"]),
   area: z.string().max(500),
 });
-const editWindowHours = [4, 6, 8, 10, 12];
+const editWindowHours = [2, 4, 6, 8, 10, 12];
 const defaultEditWindowHours = 4;
 const onsiteActions = ["arrival", "start", "end", "departure"];
 const isEditLocked = (data, now = Date.now()) =>
@@ -617,7 +617,7 @@ taskboard.put("/assignments/:id", async (req, res) =>
   res.json({ id: await saveJob(req, req.params.id) }),
 );
 taskboard.post("/assignments/:id/reopen-editing", async (req, res) => {
-  assert(req.user.role === "owner" || isSuper(req.user), 403, "Only the owner or super admin can reopen editing.");
+  assert((req.user.role === "owner" && isSuper(req.user)) || (req.user.role === "manager" && can(req.user,"cases.edit")), 403, "Only an authorized office admin can reopen editing.");
   await transaction(async db => {
     const job = await assignment(db, req.user, req.params.id, true);
     assert(isEditLocked(job.data), 409, "This assignment is not locked.");
@@ -1587,7 +1587,8 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
       if(v.dutyKind){
         const duty=job.data.duties?.[v.dutyKind];
         assert(duty?.member===req.user.id && !isEditLocked(job.data) && job.data.status!=="Cancelled",409,"This task changed during upload.");
-        const next={...duty,submitted:duty.submitted ?? new Date().toISOString(),files:[...(duty.files || []),key],...(v.dutyKind==="LOC"?{lockCount:v.lockCount}:{})};
+        const submittedAt=new Date().toISOString();
+        const next={...duty,submitted:duty.submitted ?? submittedAt,...(duty.submitted?{lastEditedAt:submittedAt}:{}),files:[...(duty.files || []),key],...(v.dutyKind==="LOC"?{lockCount:v.lockCount}:{})};
         await db.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,$2::text[],$3::jsonb),updated_at=now() WHERE id=$1",[job.id,["duties",v.dutyKind],JSON.stringify(next)]);
         await audit(db,req.user,job.id,"Submit "+v.dutyKind,duty,next);
       }
