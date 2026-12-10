@@ -667,7 +667,7 @@ taskboard.post("/assignments/:id/duty", async (req,res) => {
   const v=z.object({kind:propertyTask,expected:str.nullable(),member:str.nullable()}).parse(req.body);
   await transaction(async db=>{
     const job=await assignment(db,req.user,req.params.id);
-    assert(office(req.user) || req.user.id===job.data.leadId,403,"Office or lead permission required.");
+    assert(office(req.user),403,"Only office users can assign property tasks.");
     assert(!isEditLocked(job.data) && job.data.status!=="Cancelled",409,"Assignment closed.");
     const duties=assignPropertyTask(job.data,job.crew,v.kind,v.expected,v.member);
     await db.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,'{duties}',$2::jsonb),updated_at=now() WHERE id=$1",[job.id,JSON.stringify(duties)]);
@@ -778,7 +778,7 @@ taskboard.post("/assignments/duties/bulk", async (req,res) => {
   for(const item of changes){
    assert(new Set(item.duties.map(d=>d.kind)).size===item.duties.length,422,"Each duty can appear only once per property.");
    const job=await assignment(db,req.user,item.assignmentId);
-   assert(office(req.user)||req.user.id===job.data.leadId,403,"Office or lead permission required.");
+   assert(office(req.user),403,"Only office users can assign property tasks.");
    assert(!isEditLocked(job.data)&&job.data.status!=="Cancelled",409,"One of the selected assignments is closed.");
    let duties=job.data.duties??{};
    for(const itemDuty of item.duties) duties=assignPropertyTask({...job.data,duties},job.crew,itemDuty.kind,itemDuty.expected,itemDuty.member);
