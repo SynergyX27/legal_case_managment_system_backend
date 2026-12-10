@@ -1,4 +1,4 @@
-CREATE TABLE legalflow.service_invoice_public_links (
+CREATE TABLE IF NOT EXISTS legalflow.service_invoice_public_links (
   token_hash text PRIMARY KEY,
   invoice_id text NOT NULL REFERENCES legalflow.service_invoices(id) ON DELETE CASCADE,
   created_by text REFERENCES legalflow.users(id),
@@ -6,9 +6,9 @@ CREATE TABLE legalflow.service_invoice_public_links (
   revoked_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX service_invoice_public_links_invoice ON legalflow.service_invoice_public_links(invoice_id);
+CREATE INDEX IF NOT EXISTS service_invoice_public_links_invoice ON legalflow.service_invoice_public_links(invoice_id);
 
-CREATE TABLE legalflow.service_invoice_payments (
+CREATE TABLE IF NOT EXISTS legalflow.service_invoice_payments (
   id text PRIMARY KEY,
   invoice_id text NOT NULL REFERENCES legalflow.service_invoices(id) ON DELETE CASCADE,
   amount_cents bigint NOT NULL,
@@ -19,4 +19,4 @@ CREATE TABLE legalflow.service_invoice_payments (
   created_at timestamptz NOT NULL DEFAULT now(),
   paid_at timestamptz
 );
-CREATE INDEX service_invoice_payments_invoice ON legalflow.service_invoice_payments(invoice_id,created_at DESC);
+CREATE INDEX IF NOT EXISTS service_invoice_payments_invoice ON legalflow.service_invoice_payments(invoice_id,created_at DESC);
