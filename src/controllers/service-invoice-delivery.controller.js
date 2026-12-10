@@ -126,10 +126,10 @@ export async function applyServiceSession(session) {
 export async function staffEmail(req, res) {
   assert(env.SMTP_ENABLED, 503, "Email delivery is disabled");
   const row = await officeInvoice(req.user, req.params.id);
-  const body = z.object({ mode: z.enum(["invoice","payment"]), message: z.string().trim().max(4000).default("") }).parse(req.body);
+  const body = z.object({ mode: z.enum(["invoice","payment"]), message: z.string().trim().max(4000).default(""), recipientEmail: z.string().trim().email().optional() }).parse(req.body);
   const client = row.data.customerInfo ? null : (await pool.query("SELECT data FROM legalflow.clients WHERE id=$1", [row.client_id])).rows[0]?.data;
   const customer = row.data.customerInfo || { name: client?.name || row.data.customer || "Customer", company: client?.company || "", address: client?.address || row.data.billingAddress || "", email: client?.email || "", phone: client?.phone || "" };
-  const to = z.string().email().safeParse(customer.email);
+  const to = z.string().email().safeParse(body.recipientEmail || customer.email);
   assert(to.success, 422, "Add a valid customer email before sending this service invoice.");
   // Tokens are stored by hash; issue a fresh, non-guessable link through the shared helper.
   const { issueServiceInvoiceLink } = await import("../services/service-invoice-delivery.service.js");
@@ -137,6 +137,6 @@ export async function staffEmail(req, res) {
   const pdf = body.mode === "invoice" ? await serviceInvoicePdf(row) : null;
   const text = [body.message || (body.mode === "payment" ? "Please review your service invoice and pay securely online." : "Your service invoice is attached."), "", `Invoice SV-${row.number}`, publicLink.url, "Open this private link to review, download, or pay. No sign-in is required."].join("\n");
   await pool.query("INSERT INTO legalflow.email_outbox(id,event_key,to_email,subject,text_body,html_body,attachments) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb)", [randomUUID(),"service-invoice.delivery:"+randomUUID(),to.data,`Service invoice SV-${row.number}`,text,`<p>Your service invoice is ready. <a href="${publicLink.url}">View invoice and pay online</a></p><p>${text.replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]).replaceAll("\n","<br>")}</p>`,JSON.stringify(pdf ? [{filename:pdf.filename,content:pdf.buffer.toString("base64"),contentType:"application/pdf"}] : [])]);
-  if (row.data.status === "Draft") await pool.query("UPDATE legalflow.service_invoices SET data=data||$2::jsonb WHERE id=$1", [row.id,JSON.stringify({ status: "Sent", sentAt: new Date().toISOString() })]);
+  await pool.query("UPDATE legalflow.service_invoices SET data=data||$2::jsonb WHERE id=$1 AND COALESCE(data->>'status','Draft')='Draft'", [row.id,JSON.stringify({ status: "Sent", sentAt: new Date().toISOString() })]);
   res.json({ ok: true, url: publicLink.url, expiresAt: publicLink.expiresAt });
 }
