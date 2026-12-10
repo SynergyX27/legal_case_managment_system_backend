@@ -250,6 +250,30 @@ export async function applyStripeSession(session, event = null) {
     }
     const paymentId = session.metadata?.paymentId,
       invoiceId = session.metadata?.invoiceId;
+    const servicePaymentId = session.metadata?.servicePaymentId,
+      serviceInvoiceId = session.metadata?.serviceInvoiceId;
+    if (servicePaymentId && serviceInvoiceId) {
+      const payment = (await db.query(
+        "SELECT * FROM legalflow.service_invoice_payments WHERE id=$1 AND invoice_id=$2 FOR UPDATE",
+        [servicePaymentId, serviceInvoiceId],
+      )).rows[0];
+      if (!payment || payment.status === "paid") return;
+      assert(
+        session.mode === "payment" && session.client_reference_id === serviceInvoiceId &&
+          session.id === payment.stripe_session_id &&
+          session.amount_total === Number(payment.amount_cents) && session.currency === payment.currency,
+        409,
+        "Stripe payment reference does not match this service invoice",
+      );
+      assert(session.livemode === (payment.payment_mode === "live"), 409, "Stripe payment mode does not match the invoice");
+      if (session.payment_status === "paid") {
+        await db.query("UPDATE legalflow.service_invoice_payments SET status='paid',paid_at=now() WHERE id=$1", [servicePaymentId]);
+        await db.query("UPDATE legalflow.service_invoices SET data=data||$2::jsonb WHERE id=$1", [serviceInvoiceId, JSON.stringify({ status:"Paid", paidAt:new Date().toISOString(), paymentMethod:"stripe" })]);
+      } else if (session.status === "expired") {
+        await db.query("UPDATE legalflow.service_invoice_payments SET status='expired' WHERE id=$1", [servicePaymentId]);
+      }
+      return;
+    }
     if (!paymentId || !invoiceId) return; // Ignore Checkout sessions belonging to other applications.
     const before = (
       await db.query(

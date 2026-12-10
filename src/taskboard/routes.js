@@ -3,14 +3,14 @@ import {shareRoutes} from "./evidence-sharing.js";
 import {driveRoutes} from "./drives.js";
 import {privateChat} from "./private-chat.js";
 import {propertyTask,assignPropertyTask} from "./property-tasks.js";
-import PDFDocument from "pdfkit";
 import {isSuper,can} from "../services/access.service.js";
 import { env } from "../config/env.js";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { Router } from "express";
 import { randomUUID, createHash } from "node:crypto";
-import { fileURLToPath } from "node:url";
+import { issueServiceInvoiceLink, serviceInvoicePdf } from "../services/service-invoice-delivery.service.js";
+import { staffEmail } from "../controllers/service-invoice-delivery.controller.js";
 import { z } from "zod";
 import multer from "multer";
 import { fileTypeFromBuffer } from "file-type";
@@ -931,10 +931,14 @@ taskboard.post("/assignments/:id/service-invoice", async (req, res) => {
     const snapshot = {
       company: { name: company.companyName || "LegalFlow", address: company.address || "", email: company.email || "", phone: company.phone || "" },
       customer: customer?.data.name || customer?.data.company || "Customer",
+      customerInfo: { name: customer?.data.name || "Customer", company: customer?.data.company || "", address: customer?.data.address || "", email: customer?.data.email || "", phone: customer?.data.phone || "" },
       billingAddress: customer?.data.address || "",
       caseNumber: a.number || null,
       location: [location?.community, location?.residentAddress || location?.address, location?.city, location?.state, location?.zip].filter(Boolean).join(", "),
       lines, totalCents: lines.reduce((sum, line) => sum + line.priceCents, 0),
+      date: new Date().toISOString().slice(0, 10),
+      dueDate: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
+      status: "Draft", taxRate: 0,
     };
     const { rows } = await db.query(
       "INSERT INTO legalflow.service_invoices(id,client_id,case_id,data) VALUES($1,$2,$3,$4) RETURNING id,number",
@@ -953,90 +957,69 @@ taskboard.post("/assignments/:id/service-invoice", async (req, res) => {
 taskboard.get("/service-invoices", async (req, res) => {
   assert(office(req.user) && ["invoices.view", "invoices.create", "invoices.edit", "invoices.delete"].some(permission => can(req.user, permission)), 403, "Invoice access is required.");
   const caseId = str.optional().parse(req.query.caseId);
+  const search = str.optional().parse(req.query.search);
+  const page = Math.max(1, Math.min(10000, Number.parseInt(req.query.page,10) || 1));
+  const pageSize = Math.max(10, Math.min(100, Number.parseInt(req.query.pageSize,10) || 50));
   const [condition, values] = assignmentScope(req.user);
   const parameter = "$" + (values.length + 1);
   const { rows } = await pool.query(
     `SELECT i.id,i.number,i.created_at AS "createdAt",i.data->>'customer' AS customer,
-            i.data->>'caseNumber' AS "caseNumber",(i.data->>'totalCents')::bigint AS "totalCents"
+            i.data->>'caseNumber' AS "caseNumber",(i.data->>'totalCents')::bigint AS "totalCents",
+            COALESCE(i.data->>'status','Draft') AS status,i.data->>'dueDate' AS "dueDate",
+            i.data->'customerInfo'->>'email' AS email,i.data
        FROM legalflow.service_invoices i
       WHERE (${parameter}::text IS NULL OR i.case_id=${parameter})
+        AND ($${values.length+2}::text IS NULL OR i.number::text ILIKE '%'||$${values.length+2}||'%' OR i.data->>'customer' ILIKE '%'||$${values.length+2}||'%' OR COALESCE(i.data->>'caseNumber','') ILIKE '%'||$${values.length+2}||'%')
         AND EXISTS (SELECT 1 FROM legalflow.service_invoice_assignments ia
           JOIN legalflow.task_assignments a ON a.id=ia.assignment_id
           LEFT JOIN legalflow.cases c ON c.id=a.case_id
           WHERE ia.invoice_id=i.id AND (${condition}))
-      ORDER BY i.number DESC LIMIT 250`, [...values, caseId ?? null],
+      ORDER BY i.number DESC LIMIT $${values.length+3} OFFSET $${values.length+4}`, [...values, caseId ?? null,search??null,pageSize,(page-1)*pageSize],
   );
   res.set("Cache-Control", "private, no-store").json(rows);
 });
+taskboard.get("/service-invoices/count", async (req,res)=>{
+  assert(office(req.user) && ["invoices.view", "invoices.create", "invoices.edit", "invoices.delete"].some(permission => can(req.user, permission)),403,"Invoice access is required.");
+  const caseId=str.optional().parse(req.query.caseId);
+  const search=str.optional().parse(req.query.search);
+  const [condition,values]=assignmentScope(req.user);
+  const parameter="$"+(values.length+1);
+  const summary=(await pool.query(`SELECT count(*)::int AS count,
+      count(*) FILTER (WHERE COALESCE(i.data->>'status','Draft')='Draft')::int AS draft,
+      count(*) FILTER (WHERE COALESCE(i.data->>'status','Draft') IN ('Sent','Overdue'))::int AS awaiting,
+      count(*) FILTER (WHERE i.data->>'status'='Paid')::int AS paid
+    FROM legalflow.service_invoices i
+    WHERE (${parameter}::text IS NULL OR i.case_id=${parameter})
+    AND ($${values.length+2}::text IS NULL OR i.number::text ILIKE '%'||$${values.length+2}||'%' OR i.data->>'customer' ILIKE '%'||$${values.length+2}||'%' OR COALESCE(i.data->>'caseNumber','') ILIKE '%'||$${values.length+2}||'%')
+    AND EXISTS (SELECT 1 FROM legalflow.service_invoice_assignments ia JOIN legalflow.task_assignments a ON a.id=ia.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE ia.invoice_id=i.id AND (${condition}))`,[...values,caseId??null,search??null])).rows[0];
+  res.set("Cache-Control","private, no-store").json(summary);
+});
 taskboard.get("/service-invoices/:id/pdf", async (req, res) => {
-  const invoice = await transaction(async db => {
-    const { rows } = await db.query(
-      `SELECT i.*, ia.assignment_id FROM legalflow.service_invoices i
-        JOIN legalflow.service_invoice_assignments ia ON ia.invoice_id=i.id
-       WHERE i.id=$1 ORDER BY ia.assignment_id LIMIT 1`, [req.params.id],
-    );
-    assert(rows.length, 404, "Service invoice not found.");
-    assert(office(req.user) && ["invoices.view", "invoices.create", "invoices.edit", "invoices.delete"].some(permission => can(req.user, permission)), 403, "Invoice access is required.");
-    await assignment(db, req.user, rows[0].assignment_id, true);
-    // Evidence-share tables are introduced by separate field-operations migrations.
-    // Keep PDF generation available if a production database is missing either
-    // optional table; include approved evidence links whenever the table exists.
-    const shareTables = (await db.query(
-      `SELECT to_regclass('legalflow.tra_shares') IS NOT NULL AS tra,
-              to_regclass('legalflow.set_shares') IS NOT NULL AS set`,
-    )).rows[0];
-    const linkQueries = [];
-    if (shareTables?.tra) linkQueries.push(
-      `SELECT s.token,f.name,'TRA' AS kind FROM legalflow.tra_shares s
-        JOIN legalflow.task_files f ON f.id=s.file_id
-        JOIN legalflow.service_invoice_assignments i ON i.assignment_id=f.assignment_id
-       WHERE i.invoice_id=$1 AND f.state='ready'`,
-    );
-    if (shareTables?.set) linkQueries.push(
-      `SELECT s.token,f.name,
-              CASE WHEN (a.data->'duties'->'SET-1'->'files') ? f.id THEN 'SET-1' ELSE 'SET-2' END AS kind
-         FROM legalflow.set_shares s
-         JOIN legalflow.task_files f ON f.id=s.file_id
-         JOIN legalflow.service_invoice_assignments i ON i.assignment_id=f.assignment_id
-         JOIN legalflow.task_assignments a ON a.id=f.assignment_id
-        WHERE i.invoice_id=$1 AND f.state='ready'`,
-    );
-    const links = linkQueries.length
-      ? await db.query(`${linkQueries.join(" UNION ALL ")} ORDER BY kind,f.name`, [req.params.id])
-      : { rows: [] };
-    return {...rows[0],links:links.rows};
-  });
-  const { data } = invoice;
-  const currency = new Intl.NumberFormat("en-US", { style:"currency",currency:"USD" });
-  const pdf = new PDFDocument({ margin: 48 });
-  pdf.registerFont("Regular", fileURLToPath(new URL("../../assets/fonts/DejaVuSans.ttf", import.meta.url)));
-  pdf.registerFont("Bold", fileURLToPath(new URL("../../assets/fonts/DejaVuSans-Bold.ttf", import.meta.url)));
-  pdf.font("Regular");
-  res.set({
-    "Content-Type": "application/pdf",
-    "Content-Disposition": 'inline; filename="service-invoice-' + invoice.number + '.pdf"',
-    "Cache-Control": "private, no-store",
-  });
-  pdf.pipe(res);
-  pdf.font("Bold").fontSize(16).text(data.company?.name || "LegalFlow");
-  for (const value of [data.company?.address, data.company?.email, data.company?.phone]) {
-    if (value) pdf.font("Regular").fontSize(10).text(value);
-  }
-  pdf.moveDown().font("Bold").fontSize(22).text("Service invoice SV-" + invoice.number);
-  pdf.moveDown(0.5).font("Regular").fontSize(10).text("Issued " + new Date(invoice.created_at).toISOString().slice(0,10));
-  pdf.moveDown().font("Bold").fontSize(12).text("Bill to: " + data.customer);
-  if (data.billingAddress) pdf.font("Regular").fontSize(10).text(data.billingAddress);
-  if (data.caseNumber) pdf.text("Case: " + data.caseNumber);
-  if (data.location) pdf.text("Service location: " + data.location);
-  pdf.moveDown();
-  for (const line of data.lines) {
-    pdf.font("Bold").fontSize(11).text(line.date + " · " + line.service + " · " + line.area);
-    pdf.font("Regular").fontSize(10).text(line.description + "  —  " + currency.format(line.priceCents / 100));
-    pdf.moveDown(0.55);
-  }
-  pdf.moveDown().font("Bold").fontSize(14).text("Total: " + currency.format(data.totalCents / 100), { align:"right" });
-  for(const f of invoice.links)pdf.moveDown().font("Regular").fontSize(10).fillColor("#245876").text((f.kind+" evidence: ")+f.name,{link:new URL("/api/public/service-evidence/"+f.token,env.APP_ORIGIN).href,underline:true});
-  pdf.end();
+  assert(office(req.user) && ["invoices.view", "invoices.create", "invoices.edit", "invoices.delete"].some(permission => can(req.user, permission)),403,"Invoice access is required.");
+  const row=(await pool.query("SELECT * FROM legalflow.service_invoices WHERE id=$1",[req.params.id])).rows[0];
+  assert(row,404,"Service invoice not found.");
+  const assignments=(await pool.query("SELECT assignment_id FROM legalflow.service_invoice_assignments WHERE invoice_id=$1 ORDER BY assignment_id",[row.id])).rows;
+  assert(assignments.length,404,"Service invoice not found.");
+  for(const item of assignments) await assignment(pool,req.user,item.assignment_id,true);
+  const result=await serviceInvoicePdf(row);
+  res.type("application/pdf").set("Content-Disposition",`inline; filename="${result.filename}"`).set("Cache-Control","private, no-store").send(result.buffer);
+});
+taskboard.post("/service-invoices/:id/email", async (req,res,next)=>{
+  const assignments=(await pool.query("SELECT assignment_id FROM legalflow.service_invoice_assignments WHERE invoice_id=$1 ORDER BY assignment_id",[req.params.id])).rows;
+  assert(assignments.length,404,"Service invoice not found.");
+  for(const item of assignments) await assignment(pool,req.user,item.assignment_id,true);
+  next();
+},staffEmail);
+taskboard.post("/service-invoices/:id/public-link", async (req,res) => {
+  assert(office(req.user) && ["invoices.view", "invoices.create", "invoices.edit"].some(permission => can(req.user, permission)),403,"Invoice access is required.");
+  const row=(await pool.query("SELECT * FROM legalflow.service_invoices WHERE id=$1",[req.params.id])).rows[0];
+  assert(row,404,"Service invoice not found.");
+  const assignments=(await pool.query("SELECT assignment_id FROM legalflow.service_invoice_assignments WHERE invoice_id=$1 ORDER BY assignment_id",[row.id])).rows;
+  assert(assignments.length,404,"Service invoice not found.");
+  for(const item of assignments) await assignment(pool,req.user,item.assignment_id,true);
+  const link=await issueServiceInvoiceLink(row.id,req.user.id);
+  if(row.data.status==="Draft") await pool.query("UPDATE legalflow.service_invoices SET data=data||$2::jsonb WHERE id=$1",[row.id,JSON.stringify({status:"Sent"})]);
+  res.json(link);
 });
 
 const chatStreams = new Set();

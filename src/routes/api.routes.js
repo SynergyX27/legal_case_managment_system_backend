@@ -6,6 +6,7 @@ import * as fileManager from "../controllers/file-manager.controller.js";
 import { exportCases } from "../controllers/case-export.controller.js";
 import * as caseTeam from "../controllers/case-team.controller.js";
 import * as publicInvoice from "../controllers/public-invoice.controller.js";
+import * as publicServiceInvoice from "../controllers/service-invoice-delivery.controller.js";
 import * as invoicePicker from "../controllers/invoice-picker.controller.js";
 import * as invoiceDelivery from "../controllers/invoice-delivery.controller.js";
 import * as inbox from "../controllers/email-conversations.controller.js";
@@ -61,6 +62,11 @@ const publicPayLimit = rateLimit({
   legacyHeaders: false,
 });
 api.get("/public/service-evidence/:token",publicLimit,guestEvidence);
+api.use("/public/service-invoices", publicServiceInvoice.publicResponse, publicLimit);
+api.post("/public/service-invoices/view", publicServiceInvoice.publicView);
+api.post("/public/service-invoices/pdf", publicServiceInvoice.publicPdf);
+api.post("/public/service-invoices/status", publicServiceInvoice.publicStatus);
+api.post("/public/service-invoices/checkout", publicPayLimit, publicServiceInvoice.publicCheckout);
 api.use("/public/invoices", publicInvoice.privateResponse, publicLimit);
 api.post("/public/invoices/view", publicInvoice.view);
 api.post("/public/invoices/logo", publicInvoice.logo);
