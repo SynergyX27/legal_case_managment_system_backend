@@ -164,24 +164,27 @@ taskboard.get("/case-search", async (req, res) => {
   const lookup = z.object({
     q: z.string().trim().min(1).max(120).optional(),
     caseId: str.optional(),
+    clientId: str.optional(),
   }).refine(({ q, caseId }) => Boolean(q) !== Boolean(caseId)).safeParse(req.query);
   assert(lookup.success, 422, "Enter up to 120 characters to search cases.");
-  const { q, caseId } = lookup.data;
+  const { q, caseId, clientId } = lookup.data;
   const [condition, values] = scope(req.user);
   const parameter = "$" + (values.length + 1);
+  const clientParameter = "$" + (values.length + 2);
   const { rows } = await pool.query(
-    `SELECT c.id, c.number, c.data->>'tenant' AS tenant,
+    `SELECT c.id, c.client_id AS "clientId", c.number, c.data->>'tenant' AS tenant,
             coalesce(nullif(btrim(c.data->>'residentAddress'), ''), nullif(btrim(c.data->>'address'), ''), '') AS address, c.data->>'ref' AS ref,
             c.data->>'serviceDate' AS date, c.data->>'serviceTime' AS time
        FROM legalflow.cases c
       WHERE ${condition}
+        AND (${clientParameter}::text IS NULL OR c.client_id = ${clientParameter})
         AND ${caseId ? `c.id = ${parameter}` : `(strpos(lower(coalesce(c.number, '')), ${parameter}) > 0
           OR strpos(lower(coalesce(c.data->>'tenant', '')), ${parameter}) > 0
           OR strpos(lower(coalesce(nullif(btrim(c.data->>'residentAddress'), ''), nullif(btrim(c.data->>'address'), ''), '')), ${parameter}) > 0
           OR strpos(lower(coalesce(c.data->>'ref', '')), ${parameter}) > 0)`}
       ORDER BY (lower(c.number) = ${parameter}) DESC NULLS LAST, c.created_at DESC, c.id
       LIMIT 26`,
-    [...values, caseId ?? q.toLowerCase()],
+    [...values, caseId ?? q.toLowerCase(), clientId ?? null],
   );
   res.json({ cases: rows.slice(0, 25), hasMore: rows.length > 25 });
 });
@@ -616,6 +619,30 @@ taskboard.post("/assignments", async (req, res) =>
 taskboard.put("/assignments/:id", async (req, res) =>
   res.json({ id: await saveJob(req, req.params.id) }),
 );
+taskboard.post("/assignments/:id/link-case", async (req, res) => {
+  assert(office(req.user) && can(req.user, "cases.edit"), 403, "Case edit permission is required.");
+  const { caseId } = z.object({ caseId: str }).parse(req.body);
+  await transaction(async db => {
+    const service = await assignment(db, req.user, req.params.id, true);
+    assert(!service.case_id, 409, "This service is already linked to a case file.");
+    assert(service.data.status !== "Cancelled", 409, "Cancelled services cannot be linked to a case file.");
+    assert(service.standalone_client_id, 409, "This service has no bill-to customer.");
+    assert(!(await db.query("SELECT 1 FROM legalflow.service_invoice_assignments WHERE assignment_id=$1", [service.id])).rowCount,
+      409, "An invoiced service cannot be linked to a case file.");
+    assert(!(await db.query("SELECT 1 FROM legalflow.task_time WHERE assignment_id=$1 AND ended_at IS NULL", [service.id])).rowCount,
+      409, "Finish active case work before linking this service.");
+    const linkedCase = (await db.query("SELECT * FROM legalflow.cases WHERE id=$1 FOR UPDATE", [caseId])).rows[0];
+    assert(linkedCase && manages(req.user, linkedCase), 403, "This case is outside your access.");
+    assert(linkedCase.client_id === service.standalone_client_id, 422,
+      "Choose a case belonging to the same bill-to customer as this service.");
+    await db.query("UPDATE legalflow.task_assignments SET case_id=$2,standalone_manager_id=NULL,standalone_client_id=NULL,version=version+1,updated_at=now() WHERE id=$1",
+      [service.id, caseId]);
+    await audit(db, req.user, service.id, "Standalone service linked to case", service.data, { ...service.data, caseId });
+    await activity(db, req.user, caseId, "Task Board service linked: " + service.data.title);
+    await notify(db, [...service.crew, linkedCase.manager_id], "task_assignment", "Service linked to case: " + service.data.title, "/task-board");
+  });
+  res.json({ ok: true });
+});
 taskboard.post("/assignments/:id/reopen-editing", async (req, res) => {
   assert((req.user.role === "owner" && isSuper(req.user)) || (req.user.role === "manager" && can(req.user,"cases.edit")), 403, "Only an authorized office admin can reopen editing.");
   await transaction(async db => {
