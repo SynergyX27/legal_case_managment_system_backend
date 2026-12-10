@@ -966,7 +966,8 @@ taskboard.get("/service-invoices", async (req, res) => {
     `SELECT i.id,i.number,i.created_at AS "createdAt",i.data->>'customer' AS customer,
             i.data->>'caseNumber' AS "caseNumber",(i.data->>'totalCents')::bigint AS "totalCents",
             COALESCE(i.data->>'status','Draft') AS status,i.data->>'dueDate' AS "dueDate",
-            i.data->'customerInfo'->>'email' AS email,i.data
+            COALESCE(i.data->'customerInfo'->>'email',
+              (SELECT c.data->>'email' FROM legalflow.clients c WHERE c.id=i.client_id), '') AS email,i.data
        FROM legalflow.service_invoices i
       WHERE (${parameter}::text IS NULL OR i.case_id=${parameter})
         AND ($${values.length+2}::text IS NULL OR i.number::text ILIKE '%'||$${values.length+2}||'%' OR i.data->>'customer' ILIKE '%'||$${values.length+2}||'%' OR COALESCE(i.data->>'caseNumber','') ILIKE '%'||$${values.length+2}||'%')
@@ -1017,8 +1018,10 @@ taskboard.post("/service-invoices/:id/public-link", async (req,res) => {
   const assignments=(await pool.query("SELECT assignment_id FROM legalflow.service_invoice_assignments WHERE invoice_id=$1 ORDER BY assignment_id",[row.id])).rows;
   assert(assignments.length,404,"Service invoice not found.");
   for(const item of assignments) await assignment(pool,req.user,item.assignment_id,true);
-  const link=await issueServiceInvoiceLink(row.id,req.user.id);
-  if(row.data.status==="Draft") await pool.query("UPDATE legalflow.service_invoices SET data=data||$2::jsonb WHERE id=$1",[row.id,JSON.stringify({status:"Sent"})]);
+  const link=await transaction(async db=>{
+    await db.query("UPDATE legalflow.service_invoices SET data=data||$2::jsonb WHERE id=$1 AND COALESCE(data->>'status','Draft')='Draft'",[row.id,JSON.stringify({status:"Sent",sentAt:new Date().toISOString()})]);
+    return issueServiceInvoiceLink(row.id,req.user.id,db);
+  });
   res.json(link);
 });
 
