@@ -59,7 +59,7 @@ async function summary(member,start,end){
  for(const d of drives)if(d.planned_seconds!=null && d.ended_at && new Date(d.ended_at)>=new Date(start)&&new Date(d.ended_at)<new Date(end)){planned+=d.planned_seconds;actual+=(new Date(d.ended_at)-new Date(d.started_at))/1000;}
  const efficiency=actual>0&&planned>0?Math.min(100,Math.round(planned/actual*100)):null;
  const kpiParts=[efficiency,quality,communications,mobile,submission,lateEdits].filter(x=>x!==null);
- return {hours,siteMinutes,assignmentTotal:assigned.length,submissionCount:submissions.length,meanSubmissionMinutes:delays.length?delays.reduce((a,b)=>a+b,0)/delays.length/60000:null,miles:distance,rates,pay,reimbursement:rates?distance*Number(rates.mileage):null,fuel:rates?distance/Number(rates.mpg)*Number(rates.gallon):null,sites:sites.length,efficiency,kpi:{score:kpiParts.length?Math.round(kpiParts.reduce((a,b)=>a+b,0)/kpiParts.length):null,efficiency,quality,communications,mobile,submission,lateEdits,weighting:"Equal weights; provisional. Submission scale is 0–240 minutes; office reply target is 15 minutes. Crew duty edits are scored against the assignment edit window; office edits are excluded."}};
+ return {hours,siteMinutes,assignmentTotal:assigned.length,submissionCount:submissions.length,meanSubmissionMinutes:delays.length?delays.reduce((a,b)=>a+b,0)/delays.length/60000:null,miles:distance,rates,pay,reimbursement:rates?distance*Number(rates.mileage):null,fuel:rates?distance/Number(rates.mpg)*Number(rates.gallon):null,sites:sites.length,efficiency,kpi:{score:kpiParts.length?Math.round(kpiParts.reduce((a,b)=>a+b,0)/kpiParts.length):null,efficiency,quality,communications,mobile,submission,lateEdits,weighting:"Equal weights; provisional. Submission score declines over 0–240 minutes; crew replies are measured against a 15-minute target. Crew duty edits are scored against the assignment edit window; office edits are excluded."}};
 }
 export function reportRoutes(router){
  router.get("/site-points/:assignment",async(req,res)=>{
@@ -71,6 +71,32 @@ export function reportRoutes(router){
  const v=z.object({hourly:money,mileage:money,mpg:z.number().positive().max(1000),gallon:money,vehicle:z.string().trim().min(1).max(180),paidDrive:z.boolean(),paidBreak:z.boolean()}).parse(req.body);
  await pool.query(`INSERT INTO legalflow.field_rates VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(member) DO UPDATE SET hourly=excluded.hourly,mileage=excluded.mileage,mpg=excluded.mpg,gallon=excluded.gallon,vehicle=excluded.vehicle,paid_drive=excluded.paid_drive,paid_break=excluded.paid_break`,[req.params.member,v.hourly,v.mileage,v.mpg,v.gallon,v.vehicle,v.paidDrive,v.paidBreak]);res.json({ok:true});});
  const group=async(u,id)=>{const g=(await pool.query("SELECT * FROM legalflow.crew_groups WHERE id=$1 AND ($2='owner' OR ($2='manager' AND manager_id=$3))",[id,u.role,u.id])).rows[0];assert(g,403,"Group access unavailable.");return g;};
+ router.get("/field-profitability",async(req,res)=>{
+  assert(["owner","manager"].includes(req.user.role),403,"Office access required.");
+  const v=z.object({day:z.string().date(),start:z.string().datetime(),end:z.string().datetime()})
+   .refine(x=>Date.parse(x.end)>Date.parse(x.start)&&Date.parse(x.end)-Date.parse(x.start)<=25*3600000,"Choose one day.").parse(req.query);
+  const {rows:groups}=await pool.query("SELECT id,name,members FROM legalflow.crew_groups WHERE ($1='owner' OR manager_id=$2) ORDER BY name",[req.user.role,req.user.id]);
+  const groupIds=groups.map(g=>g.id);
+  const costRows=groupIds.length?(await pool.query("SELECT group_id,revenue,supplies,other FROM legalflow.field_costs WHERE day=$1 AND group_id=ANY($2::text[])",[v.day,groupIds])).rows:[];
+  const savedCosts=new Map(costRows.map(row=>[row.group_id,row]));
+  const summaries=new Map();
+  const reportFor=member=>{
+   if(!summaries.has(member))summaries.set(member,(async()=>{await validateUser(req.user,member);return summary(member,v.start,v.end);})());
+   return summaries.get(member);
+  };
+  const result=await Promise.all(groups.map(async g=>{
+   const members=[...new Set(Array.isArray(g.members)?g.members:[])];
+   const reports=await Promise.all(members.map(reportFor));
+   const configured=reports.length>0&&reports.every(report=>report.rates);
+   const estimated=configured?reports.reduce((sum,report)=>sum+Number(report.pay||0)+Number(report.reimbursement||0),0):null;
+   const fuel=configured?reports.reduce((sum,report)=>sum+Number(report.fuel||0),0):null;
+   const saved=savedCosts.get(g.id);
+   const costs=saved?{revenue:Number(saved.revenue),supplies:Number(saved.supplies),other:Number(saved.other)}:null;
+   const margin=costs&&estimated!=null?costs.revenue-costs.supplies-costs.other-estimated:null;
+   return {id:g.id,name:g.name,memberCount:members.length,costs,estimated,fuel,margin};
+  }));
+  res.set("Cache-Control","private, no-store").json({day:v.day,groups:result});
+ });
  router.put("/field-costs/:group",async(req,res)=>{await group(req.user,req.params.group);const v=z.object({day:z.string().date(),revenue:money,supplies:money,other:money}).parse(req.body);
  await pool.query("INSERT INTO legalflow.field_costs VALUES($1,$2,$3,$4,$5) ON CONFLICT(group_id,day) DO UPDATE SET revenue=excluded.revenue,supplies=excluded.supplies,other=excluded.other",[req.params.group,v.day,v.revenue,v.supplies,v.other]);res.json({ok:true});});
  router.get("/field-costs/:group",async(req,res)=>{const g=await group(req.user,req.params.group);const {start,end}=span.parse(req.query),day=z.string().date().parse(req.query.day);
