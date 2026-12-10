@@ -39,7 +39,7 @@ async function summary(member,start,end){
    FROM legalflow.task_assignments a CROSS JOIN LATERAL jsonb_each(coalesce(a.data->'duties','{}')) d
    WHERE d.value->>'member'=$1 AND (d.value->>'submitted')::timestamptz>=$2 AND (d.value->>'submitted')::timestamptz<$3`,args);
  const delays=submissions.filter(s=>s.finished).map(s=>Math.max(0,Date.parse(s.submitted)-Date.parse(s.finished)));
- const {rows:assigned}=await pool.query(`SELECT a.id,a.data FROM legalflow.task_assignments a JOIN legalflow.task_crew tc ON tc.assignment_id=a.id WHERE tc.user_id=$1 AND a.data->>'status'<>'Cancelled' AND a.data->>'date' >= $2::date AND a.data->>'date' < $3::date`,args);
+ const {rows:assigned}=await pool.query(`SELECT a.id,a.data FROM legalflow.task_assignments a JOIN legalflow.task_crew tc ON tc.assignment_id=a.id WHERE tc.user_id=$1 AND a.data->>'status'<>'Cancelled' AND NULLIF(a.data->>'date','')::date >= $2::date AND NULLIF(a.data->>'date','')::date < $3::date`,args);
  const reviews=assigned.filter(a=>["Accepted","Changes requested"].includes(a.data.reviewState));
  const quality=reviews.length?Math.round(reviews.filter(a=>a.data.reviewState==="Accepted").length/reviews.length*100):null;
  const editedDuties=assigned.flatMap(a=>Object.values(a.data.duties??{}).filter(d=>d.member===member&&d.lastEditedAt&&a.data.editUntil).map(d=>({editedAt:d.lastEditedAt,deadline:a.data.editUntil,window:Number(a.data.editWindowHours)||4})));
