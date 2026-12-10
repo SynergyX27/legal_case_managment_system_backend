@@ -10,6 +10,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { Router } from "express";
 import { randomUUID, createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import multer from "multer";
 import { fileTypeFromBuffer } from "file-type";
@@ -246,7 +247,7 @@ taskboard.get("/state", async (req, res) => {
   ).rows;
   const files = (
     await pool.query(
-      "SELECT id,assignment_id,profile_id,document_id,name,mime,bytes,uploaded_by,at FROM legalflow.task_files WHERE state='ready' AND (assignment_id=ANY($1::text[]) OR profile_id=ANY($2::text[])) ORDER BY at DESC LIMIT 500",
+      "SELECT id,assignment_id,profile_id,document_id,name,mime,bytes,uploaded_by,at,work_item_id,photo_phase FROM legalflow.task_files WHERE state='ready' AND (assignment_id=ANY($1::text[]) OR profile_id=ANY($2::text[])) ORDER BY at DESC LIMIT 500",
       [
         jobIds,
         people
@@ -835,6 +836,53 @@ taskboard.get("/cases/:id/services", async (req, res) => {
   })));
 });
 
+taskboard.get("/assignments/:id/service-invoice-preview", async (req, res) => {
+  assert(office(req.user) && can(req.user, "invoices.create"), 403, "Invoice creation permission is required.");
+  const preview = await transaction(async db => {
+    const a = await assignment(db, req.user, req.params.id);
+    const prior = await db.query(
+      "SELECT i.id,i.number FROM legalflow.service_invoice_assignments ia JOIN legalflow.service_invoices i ON i.id=ia.invoice_id WHERE ia.assignment_id=$1", [a.id],
+    );
+    if (prior.rowCount) return { alreadyInvoiced: true, invoice: prior.rows[0], lines: [], totalCents: 0, services: [] };
+    const { rows: services } = await db.query(
+      `SELECT t.id,t.data FROM legalflow.task_assignments t
+        WHERE (t.id=$1 OR ($2::text IS NOT NULL AND t.case_id=$2))
+          AND t.data->>'status'='Completed'
+          AND NOT EXISTS (SELECT 1 FROM legalflow.service_invoice_assignments ia WHERE ia.assignment_id=t.id)
+        ORDER BY t.id`, [a.id, a.case_id],
+    );
+    assert(services.some(service => service.id === a.id), 422, "Complete this service before creating its invoice.");
+    const fileRows = await db.query(
+      "SELECT assignment_id,work_item_id::text AS item,photo_phase FROM legalflow.task_files WHERE assignment_id=ANY($1::text[]) AND state='ready' AND work_item_id IS NOT NULL",
+      [services.map(service => service.id)],
+    );
+    const evidence = new Set(fileRows.rows.map(f => [f.assignment_id, f.item, f.photo_phase].join(":")));
+    const lines = [], serviceRows = [];
+    for (const service of services.sort((x,y) => x.data.date.localeCompare(y.data.date) || x.data.time.localeCompare(y.data.time))) {
+      const items = service.data.workItems || [];
+      serviceRows.push({ id: service.id, title: service.data.title, date: service.data.date, itemCount: items.length });
+      for (const item of items) lines.push({
+        assignmentId: service.id, workItemId: item.id, service: service.data.title, date: service.data.date,
+        area: item.kind === "unit" ? "Unit " + item.unit : item.kind === "grounds" ? "Grounds" : "Other",
+        description: item.description, priceCents: Number(item.priceCents) || 0,
+        beforePhoto: evidence.has([service.id,item.id,"before"].join(":")),
+        afterPhoto: evidence.has([service.id,item.id,"after"].join(":")),
+      });
+    }
+    const customer = (await db.query("SELECT data FROM legalflow.clients WHERE id=$1", [a.client_id])).rows[0];
+    return {
+      alreadyInvoiced: false,
+      customer: customer?.data.name || customer?.data.company || "Customer",
+      caseNumber: a.number || null,
+      serviceCount: serviceRows.length,
+      services: serviceRows,
+      lines,
+      totalCents: lines.reduce((sum, line) => sum + line.priceCents, 0),
+    };
+  });
+  res.set("Cache-Control", "private, no-store").json(preview);
+});
+
 taskboard.post("/assignments/:id/service-invoice", async (req, res) => {
   assert(office(req.user) && can(req.user, "invoices.create"), 403, "Invoice creation permission is required.");
   const invoice = await transaction(async db => {
@@ -873,6 +921,8 @@ taskboard.post("/assignments/:id/service-invoice", async (req, res) => {
         });
       }
     }
+    assert(lines.reduce((sum, line) => sum + line.priceCents, 0) > 0, 422,
+      "This invoice total is $0.00. Add the correct prices to the work items before creating the invoice.");
     const customer = (await db.query("SELECT data FROM legalflow.clients WHERE id=$1", [a.client_id])).rows[0];
     const number = id();
     const location = a.case_id ? a.case_data : a.data.location;
@@ -935,30 +985,33 @@ taskboard.get("/service-invoices/:id/pdf", async (req, res) => {
   const { data } = invoice;
   const currency = new Intl.NumberFormat("en-US", { style:"currency",currency:"USD" });
   const pdf = new PDFDocument({ margin: 48 });
+  pdf.registerFont("Regular", fileURLToPath(new URL("../../assets/fonts/DejaVuSans.ttf", import.meta.url)));
+  pdf.registerFont("Bold", fileURLToPath(new URL("../../assets/fonts/DejaVuSans-Bold.ttf", import.meta.url)));
+  pdf.font("Regular");
   res.set({
     "Content-Type": "application/pdf",
     "Content-Disposition": 'inline; filename="service-invoice-' + invoice.number + '.pdf"',
     "Cache-Control": "private, no-store",
   });
   pdf.pipe(res);
-  pdf.fontSize(16).text(data.company?.name || "LegalFlow");
+  pdf.font("Bold").fontSize(16).text(data.company?.name || "LegalFlow");
   for (const value of [data.company?.address, data.company?.email, data.company?.phone]) {
-    if (value) pdf.fontSize(10).text(value);
+    if (value) pdf.font("Regular").fontSize(10).text(value);
   }
-  pdf.moveDown().fontSize(22).text("Service invoice SV-" + invoice.number);
-  pdf.moveDown(0.5).fontSize(10).text("Issued " + new Date(invoice.created_at).toISOString().slice(0,10));
-  pdf.moveDown().fontSize(12).text("Bill to: " + data.customer);
-  if (data.billingAddress) pdf.fontSize(10).text(data.billingAddress);
+  pdf.moveDown().font("Bold").fontSize(22).text("Service invoice SV-" + invoice.number);
+  pdf.moveDown(0.5).font("Regular").fontSize(10).text("Issued " + new Date(invoice.created_at).toISOString().slice(0,10));
+  pdf.moveDown().font("Bold").fontSize(12).text("Bill to: " + data.customer);
+  if (data.billingAddress) pdf.font("Regular").fontSize(10).text(data.billingAddress);
   if (data.caseNumber) pdf.text("Case: " + data.caseNumber);
   if (data.location) pdf.text("Service location: " + data.location);
   pdf.moveDown();
   for (const line of data.lines) {
-    pdf.fontSize(11).text(line.date + " · " + line.service + " · " + line.area);
-    pdf.fontSize(10).text(line.description + "  —  " + currency.format(line.priceCents / 100));
+    pdf.font("Bold").fontSize(11).text(line.date + " · " + line.service + " · " + line.area);
+    pdf.font("Regular").fontSize(10).text(line.description + "  —  " + currency.format(line.priceCents / 100));
     pdf.moveDown(0.55);
   }
-  pdf.moveDown().fontSize(14).text("Total: " + currency.format(data.totalCents / 100), { align:"right" });
-  for(const f of invoice.links)pdf.moveDown().fontSize(10).fillColor("#245876").text((f.kind+" evidence: ")+f.name,{link:new URL("/api/public/service-evidence/"+f.token,env.APP_ORIGIN).href,underline:true});
+  pdf.moveDown().font("Bold").fontSize(14).text("Total: " + currency.format(data.totalCents / 100), { align:"right" });
+  for(const f of invoice.links)pdf.moveDown().font("Regular").fontSize(10).fillColor("#245876").text((f.kind+" evidence: ")+f.name,{link:new URL("/api/public/service-evidence/"+f.token,env.APP_ORIGIN).href,underline:true});
   pdf.end();
 });
 
