@@ -978,8 +978,32 @@ taskboard.get("/service-invoices/:id/pdf", async (req, res) => {
     assert(rows.length, 404, "Service invoice not found.");
     assert(office(req.user) && ["invoices.view", "invoices.create", "invoices.edit", "invoices.delete"].some(permission => can(req.user, permission)), 403, "Invoice access is required.");
     await assignment(db, req.user, rows[0].assignment_id, true);
-    const links=await db.query(`SELECT s.token,f.name,'TRA' AS kind FROM legalflow.tra_shares s JOIN legalflow.task_files f ON f.id=s.file_id JOIN legalflow.service_invoice_assignments i ON i.assignment_id=f.assignment_id WHERE i.invoice_id=$1 AND f.state='ready'
-      UNION ALL SELECT s.token,f.name,CASE WHEN (a.data->'duties'->'SET-1'->'files') ? f.id THEN 'SET-1' ELSE 'SET-2' END AS kind FROM legalflow.set_shares s JOIN legalflow.task_files f ON f.id=s.file_id JOIN legalflow.service_invoice_assignments i ON i.assignment_id=f.assignment_id JOIN legalflow.task_assignments a ON a.id=f.assignment_id WHERE i.invoice_id=$1 AND f.state='ready' ORDER BY kind,f.name`,[req.params.id]);
+    // Evidence-share tables are introduced by separate field-operations migrations.
+    // Keep PDF generation available if a production database is missing either
+    // optional table; include approved evidence links whenever the table exists.
+    const shareTables = (await db.query(
+      `SELECT to_regclass('legalflow.tra_shares') IS NOT NULL AS tra,
+              to_regclass('legalflow.set_shares') IS NOT NULL AS set`,
+    )).rows[0];
+    const linkQueries = [];
+    if (shareTables?.tra) linkQueries.push(
+      `SELECT s.token,f.name,'TRA' AS kind FROM legalflow.tra_shares s
+        JOIN legalflow.task_files f ON f.id=s.file_id
+        JOIN legalflow.service_invoice_assignments i ON i.assignment_id=f.assignment_id
+       WHERE i.invoice_id=$1 AND f.state='ready'`,
+    );
+    if (shareTables?.set) linkQueries.push(
+      `SELECT s.token,f.name,
+              CASE WHEN (a.data->'duties'->'SET-1'->'files') ? f.id THEN 'SET-1' ELSE 'SET-2' END AS kind
+         FROM legalflow.set_shares s
+         JOIN legalflow.task_files f ON f.id=s.file_id
+         JOIN legalflow.service_invoice_assignments i ON i.assignment_id=f.assignment_id
+         JOIN legalflow.task_assignments a ON a.id=f.assignment_id
+        WHERE i.invoice_id=$1 AND f.state='ready'`,
+    );
+    const links = linkQueries.length
+      ? await db.query(`${linkQueries.join(" UNION ALL ")} ORDER BY kind,f.name`, [req.params.id])
+      : { rows: [] };
     return {...rows[0],links:links.rows};
   });
   const { data } = invoice;
