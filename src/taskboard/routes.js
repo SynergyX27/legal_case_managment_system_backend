@@ -150,9 +150,10 @@ async function profileAccess(db, u, key, write = false) {
   return row;
 }
 taskboard.use((req, res, next) => {
-  assert(req.user.role!=='owner'||isSuper(req.user),403,'Task Board oversight is restricted to the main owner account. Ask the owner to check your access.');
+  assert(req.user.role!=='owner'||isSuper(req.user)||["crew.create","crew.edit","crew.delete"].some((key)=>can(req.user,key)),403,'Task Board access requires a crew account management permission.');
   assert(req.user.role!=='manager'||can(req.user,'cases.details'),403,'Ask the owner to enable case-detail access before using Task Board.');
-  if(req.user.role==='manager' && req.method!=='GET' && !(req.method==='POST' && /^\/assignments\/[^/]+\/(?:private\/[^/]+\/)?messages\/read$/.test(req.path)))assert(can(req.user,'cases.edit'),403,'Your manager account is read-only. Ask the owner to enable case editing before changing Task Board records.');
+  const crewAccountRoute = (req.path === "/crew" && req.method === "POST") || (/^\/crew\/[^/]+$/.test(req.path) && ["PATCH", "DELETE"].includes(req.method));
+  if(req.user.role==='manager' && req.method!=='GET' && !crewAccountRoute && !(req.method==='POST' && /^\/assignments\/[^/]+\/(?:private\/[^/]+\/)?messages\/read$/.test(req.path)))assert(can(req.user,'cases.edit'),403,'Your manager account is read-only. Ask the owner to enable case editing before changing Task Board records.');
   assert(
     ["owner", "manager", "crew"].includes(req.user.role),
     403,
@@ -342,6 +343,7 @@ taskboard.get("/state", async (req, res) => {
 });
 taskboard.post("/crew", async (req, res) => {
   assert(office(req.user), 403, "Only the office can add crew accounts.");
+  assert(can(req.user, "crew.create"), 403, "Crew creation permission required.");
   const v = profileSchema.parse(req.body);
   assert(
     req.user.role === "owner" || v.managerId === req.user.id,
@@ -383,6 +385,9 @@ taskboard.patch("/crew/:id", async (req, res) => {
   const v = z
     .object({
       name: str.optional(),
+      email: z.string().trim().email().max(254).transform((v) => v.toLowerCase()).optional(),
+      username: z.string().trim().min(3).max(64).regex(/^[a-zA-Z0-9_.-]+$/).transform((v) => v.toLowerCase()).optional(),
+      password: z.string().min(10).max(128).optional(),
       phone: z.string().max(60).optional(),
       area: z.string().max(500).optional(),
       arrangement: z
@@ -402,6 +407,9 @@ taskboard.patch("/crew/:id", async (req, res) => {
     ]);
     const p = await profileAccess(db, req.user, req.params.id);
     const admin = req.user.role === "owner" || p.manager_id === req.user.id;
+    const accountFields = ["name", "email", "username", "password", "status", "managerId", "arrangement"];
+    const changesAccount = accountFields.some((key) => v[key] !== undefined);
+    if (changesAccount) assert(can(req.user, "crew.edit"), 403, "Crew editing permission required.");
     assert(
       admin ||
         Object.keys(v).every((k) =>
@@ -427,6 +435,8 @@ taskboard.patch("/crew/:id", async (req, res) => {
         "Choose an active attendance manager.",
       );
     }
+    if (v.email) assert(!(await db.query("SELECT 1 FROM legalflow.users WHERE lower(email)=lower($1) AND id<>$2", [v.email, p.user_id])).rowCount, 409, "Another account already uses this email address.");
+    if (v.username) assert(!(await db.query("SELECT 1 FROM legalflow.users WHERE lower(username)=lower($1) AND id<>$2", [v.username, p.user_id])).rowCount, 409, "Another account already uses this username.");
     if (v.status === "Inactive")
       assert(
         !(
@@ -438,16 +448,35 @@ taskboard.patch("/crew/:id", async (req, res) => {
         409,
         "This member still has an open clock. Ask them to clock out before deactivating the account.",
       );
-    const { name, phone, status, managerId, ...data } = v;
+    const { name, email, username, password, phone, status, managerId, ...data } = v;
+    const hash = password ? await hashPassword(password) : null;
     await db.query(
-      "UPDATE legalflow.users SET name=COALESCE($2,name),phone=COALESCE($3,phone),status=COALESCE($4,status),updated_at=now() WHERE id=$1",
-      [p.user_id, name ?? null, phone ?? null, status ?? null],
+      "UPDATE legalflow.users SET name=COALESCE($2,name),email=COALESCE($3,email),username=COALESCE($4,username),password_hash=COALESCE($5,password_hash),phone=COALESCE($6,phone),status=COALESCE($7,status),updated_at=now() WHERE id=$1",
+      [p.user_id, name ?? null, email ?? null, username ?? null, hash, phone ?? null, status ?? null],
     );
+    if (password || status === "Inactive") {
+      await db.query("DELETE FROM legalflow.sessions WHERE sess->>'userId'=$1", [p.user_id]);
+      await db.query("DELETE FROM legalflow.mobile_sessions WHERE user_id=$1", [p.user_id]);
+    }
     await db.query(
       "UPDATE legalflow.crew_profiles SET manager_id=COALESCE($2,manager_id),data=data||$3::jsonb,updated_at=now() WHERE user_id=$1",
       [p.user_id, managerId ?? null, JSON.stringify(data)],
     );
     await audit(db, req.user, p.user_id, "Crew profile updated", p.data, data);
+  });
+  res.json({ ok: true });
+});
+taskboard.delete("/crew/:id", async (req, res) => {
+  assert(office(req.user), 403, "Only the office can remove crew accounts.");
+  assert(can(req.user, "crew.delete"), 403, "Crew removal permission required.");
+  await transaction(async (db) => {
+    await db.query("SELECT id FROM legalflow.users WHERE id=$1 FOR UPDATE", [req.params.id]);
+    const profile = await profileAccess(db, req.user, req.params.id, true);
+    assert(!(await db.query("SELECT 1 FROM legalflow.task_time WHERE user_id=$1 AND ended_at IS NULL", [profile.user_id])).rowCount, 409, "This member still has an open clock. Ask them to clock out before removing the account.");
+    await db.query("UPDATE legalflow.users SET status='Inactive',updated_at=now() WHERE id=$1", [profile.user_id]);
+    await db.query("DELETE FROM legalflow.sessions WHERE sess->>'userId'=$1", [profile.user_id]);
+    await db.query("DELETE FROM legalflow.mobile_sessions WHERE user_id=$1", [profile.user_id]);
+    await audit(db, req.user, profile.user_id, "Crew account deactivated", null, { status: "Inactive" });
   });
   res.json({ ok: true });
 });

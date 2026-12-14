@@ -10,6 +10,7 @@ import { hashPassword } from "../services/password.service.js";
 import * as schema from "../validators/schemas.js";
 export async function createUser(req, res) {
   owner(req.user);
+  assert(req.body?.role !== "crew" && !String(req.body?.roleProfile || "").startsWith("crew_"), 422, "Create crew accounts from the Task Board crew directory.");
   const u = await createUserRecord(req.body, req.user);
   res.status(201).json({ id: u.id });
 }
@@ -30,6 +31,8 @@ export async function updateUser(req, res) {
     );
     const old = await findUser(id, db);
     assert(old, 404, "User not found");
+    assert(old.role !== "crew", 403, "Manage crew accounts from the Task Board crew directory.");
+    assert(!(v.roleProfile && String(v.roleProfile).startsWith("crew_") && v.roleProfile !== old.role_profile), 422, "Create crew accounts from the Task Board crew directory.");
     const profile = validateProfile(actor, v, old);
     assert(
       v.updatedAt &&
@@ -207,6 +210,7 @@ export async function deleteUser(req, res) {
     );
     const old = await findUser(id, db);
     assert(old, 404, "User not found");
+    assert(old.role !== "crew", 403, "Remove crew accounts from the Task Board crew directory.");
     assert(
       isSuper(actor) || old.role !== "owner",
       403,

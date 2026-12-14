@@ -11,6 +11,9 @@ export const permissionActions = [
   ["cases.delete", "Delete cases"],
   ["cases.import", "Import cases from Excel"],
   ["team.assign", "Assign own team members"],
+  ["crew.create", "Create crew accounts from Task Board"],
+  ["crew.edit", "Edit crew profiles and login credentials"],
+  ["crew.delete", "Deactivate crew accounts"],
   ["team.assign_managers", "Assign managers and all staff"],
   ["workspaces.manage", "Manage workspaces and customer access"],
   ["users.manage", "Manage ordinary user accounts"],
@@ -53,6 +56,9 @@ export const roleProfiles = [
       "cases.import": true,
       "team.assign": true,
       "team.assign_managers": true,
+      "crew.create": true,
+      "crew.edit": true,
+      "crew.delete": true,
       "workspaces.manage": true,
       "users.manage": true,
       "permissions.manage": true,
@@ -420,6 +426,7 @@ export function eligiblePermission(base, key) {
     ].includes(key)
   )
     return base === "owner";
-  if (key === "team.assign") return ["owner", "manager"].includes(base);
+  if (["team.assign", "crew.create", "crew.edit", "crew.delete"].includes(key))
+    return ["owner", "manager"].includes(base);
   return true;
 }
