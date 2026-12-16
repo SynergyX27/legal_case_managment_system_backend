@@ -8,6 +8,16 @@ const signature=s=>createHmac("sha256",env.SESSION_SECRET).update("drive:"+s).di
 const scope=`($1='owner' OR ($1='manager' AND coalesce(c.manager_id,a.standalone_manager_id)=$2) OR d.user_id=$2 OR EXISTS(SELECT 1 FROM legalflow.field_location_access la WHERE la.member=d.user_id AND la.viewer=$2))`;
 const joins=`FROM legalflow.field_drives d JOIN legalflow.task_assignments a ON a.id=d.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id`;
 export function driveRoutes(router,assignment){
+ router.get("/drive/history",async(req,res)=>{
+  const q=z.object({member:z.string().min(1).max(200),page:z.coerce.number().int().min(1).max(100000).default(1),limit:z.coerce.number().int().min(1).max(100).default(25),search:z.string().trim().max(200).default(""),status:z.enum(["all","live","recorded"]).default("all"),from:z.string().date().optional(),through:z.string().date().optional()}).parse(req.query);
+  const where=`${scope} AND d.user_id=$3 AND ($4='' OR coalesce(a.data->>'title','') ILIKE '%'||$4||'%' OR d.id::text ILIKE '%'||$4||'%')
+   AND ($5='all' OR ($5='live' AND d.ended_at IS NULL AND NOT (d.extended AND d.override_until<=now())) OR ($5='recorded' AND (d.ended_at IS NOT NULL OR (d.extended AND d.override_until<=now()))))
+   AND ($6::date IS NULL OR d.started_at >= $6::date) AND ($7::date IS NULL OR d.started_at < $7::date+interval '1 day')`;
+  const args=[req.user.role,req.user.id,q.member,q.search,q.status,q.from||null,q.through||null];
+  const count=await pool.query(`SELECT count(*)::int AS total ${joins} WHERE ${where}`,args);
+  const rows=await pool.query(`SELECT d.*,CASE WHEN d.extended AND d.override_until<=now() THEN coalesce(d.ended_at,d.override_until) ELSE d.ended_at END AS ended_at,a.data->>'title' AS title ${joins} WHERE ${where} ORDER BY d.started_at DESC,d.id DESC LIMIT $8 OFFSET $9`,[...args,q.limit,(q.page-1)*q.limit]);
+  res.set("Cache-Control","private, no-store").json({rows:rows.rows,total:count.rows[0].total});
+ });
  router.get("/drive/accessible",async(req,res)=>{
   if(req.user.role!=="crew")return res.json({members:[]});
   const {rows}=await pool.query(`SELECT u.id,u.name FROM legalflow.field_location_access la JOIN legalflow.users u ON u.id=la.member WHERE la.viewer=$1 AND u.status='Active' AND u.deleted_at IS NULL ORDER BY u.name`,[req.user.id]);
