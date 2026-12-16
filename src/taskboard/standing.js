@@ -108,7 +108,7 @@ export function standingRoutes(router){
   }
   const count=await pool.query(`SELECT count(*)::int AS total FROM ${source} WHERE ${where}`,args);
   const n=args.length;
-  const result=await pool.query(`SELECT ${columns} FROM ${source} WHERE ${where} ORDER BY ${order} LIMIT ${n+1} OFFSET ${n+2}`,[...args,q.limit,(q.page-1)*q.limit]);
+  const result=await pool.query(`SELECT ${columns} FROM ${source} WHERE ${where} ORDER BY ${order} LIMIT $${n+1} OFFSET $${n+2}`,[...args,q.limit,(q.page-1)*q.limit]);
   res.set("Cache-Control","private, no-store").json({rows:result.rows,total:count.rows[0].total,page:q.page,limit:q.limit});
  });
  router.put("/standing/:member",async(req,res)=>{
