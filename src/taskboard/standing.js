@@ -75,6 +75,42 @@ export function standingRoutes(router){
    return {...value,history,counts};
   });res.set("Cache-Control","private, no-store").json(result);
  });
+ router.get("/performance/:member/profile",async(req,res)=>{
+  await access(pool,req.user,req.params.member,true);
+  const row=(await pool.query("SELECT id,name FROM legalflow.users WHERE id=$1 AND deleted_at IS NULL",[req.params.member])).rows[0];
+  res.set("Cache-Control","private, no-store").json(row);
+ });
+ // Independently paginated records for the full management workspace.
+ router.get("/standing/:member/records/:kind",async(req,res)=>{
+  const kind=z.enum(["assignments","history","violations","attendance"]).parse(req.params.kind);
+  const q=z.object({page:z.coerce.number().int().min(1).max(100000).default(1),limit:z.coerce.number().int().min(1).max(100).default(25),search:z.string().trim().max(200).default(""),status:z.string().max(60).default(""),start:z.string().date().optional(),end:z.string().date().optional()}).parse(req.query);
+  await access(pool,req.user,req.params.member,true);
+  const args=[req.params.member,q.search,q.status,q.start||null,q.end||null];
+  let source,where,columns,order;
+  if(kind==="assignments"){
+   args.push(req.user.role==="owner",req.user.id);
+   source="legalflow.task_assignments a JOIN legalflow.task_crew tc ON tc.assignment_id=a.id LEFT JOIN legalflow.cases c ON c.id=a.case_id";
+   columns="a.id,a.data->>'title' AS title,a.data->>'date' AS date,a.data->>'status' AS status,a.data->>'address' AS address,c.number";
+   where="tc.user_id=$1 AND ($6::boolean OR coalesce(c.manager_id,a.standalone_manager_id)=$7) AND ($2='' OR concat_ws(' ',a.data->>'title',a.data->>'address',c.number,a.id) ILIKE '%'||$2||'%') AND ($3='' OR a.data->>'status'=$3) AND ($4::date IS NULL OR nullif(a.data->>'date','')::date >= $4) AND ($5::date IS NULL OR nullif(a.data->>'date','')::date <= $5)";
+   order="a.data->>'date' DESC NULLS LAST,a.id DESC";
+  }else if(kind==="attendance"){
+   args.push(req.user.role==="owner",req.user.id);
+   source="legalflow.task_time t LEFT JOIN legalflow.task_assignments a ON a.id=t.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id";
+   columns="t.id,t.assignment_id,t.started_at,t.ended_at,t.status,a.data->>'title' AS title";
+   where="t.user_id=$1 AND ($6::boolean OR (t.assignment_id IS NULL AND EXISTS(SELECT 1 FROM legalflow.crew_profiles p WHERE p.user_id=$1 AND p.manager_id=$7)) OR coalesce(c.manager_id,a.standalone_manager_id)=$7) AND ($2='' OR concat_ws(' ',a.data->>'title',t.id) ILIKE '%'||$2||'%') AND ($3='' OR t.status=$3) AND ($4::date IS NULL OR t.started_at >= $4::date) AND ($5::date IS NULL OR t.started_at < $5::date+interval '1 day')";
+   order="t.started_at DESC,t.id DESC";
+  }else{
+   source="legalflow.crew_standing_events e LEFT JOIN legalflow.users u ON u.id=e.actor";
+   columns="e.id,e.kind,e.amount,e.category,e.reason,e.created_at,e.resolved_at,e.resolution,u.name AS actor";
+   where="e.member=$1 AND ($2='' OR concat_ws(' ',e.category,e.reason,u.name) ILIKE '%'||$2||'%') AND ($3='' OR e.kind=$3) AND ($4::date IS NULL OR e.created_at >= $4::date) AND ($5::date IS NULL OR e.created_at < $5::date+interval '1 day')";
+   if(kind==="violations")where+=" AND e.kind='violation'";
+   order="e.created_at DESC,e.id DESC";
+  }
+  const count=await pool.query(`SELECT count(*)::int AS total FROM ${source} WHERE ${where}`,args);
+  const n=args.length;
+  const result=await pool.query(`SELECT ${columns} FROM ${source} WHERE ${where} ORDER BY ${order} LIMIT ${n+1} OFFSET ${n+2}`,[...args,q.limit,(q.page-1)*q.limit]);
+  res.set("Cache-Control","private, no-store").json({rows:result.rows,total:count.rows[0].total,page:q.page,limit:q.limit});
+ });
  router.put("/standing/:member",async(req,res)=>{
   const v=z.object({rank:z.enum(["C1","C2","C3","L1","L2","L3"]).nullable().optional(),recovery:z.number().min(.1).max(1).multipleOf(.1).optional(),inactivityDays:z.number().int().min(1).max(365).optional()}).strict().parse(req.body);
   await transaction(async db=>{await access(db,req.user,req.params.member,true);await standing(db,req.user,req.params.member);
