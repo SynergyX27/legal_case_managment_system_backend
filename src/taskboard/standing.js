@@ -45,7 +45,7 @@ export async function standing(db,user,member){
  }
  const open=(await db.query("SELECT id,category,reason,requirements,created_at FROM legalflow.crew_standing_events WHERE member=$1 AND kind='violation' AND resolved_at IS NULL ORDER BY created_at DESC",[member])).rows;
  const result=standingState(report.kpi.score,Number(s.adjustment)+(Number(legacy?.adjustment)||0),open.length,s.last_activity,s.inactivity_days);
- return {...result,baseScore:report.kpi.score,timeScore:report.efficiency,rank:s.rank,recovery:Number(s.recovery),inactivityDays:s.inactivity_days,violations:open,hours:report.hours,assignmentTotal:report.assignmentTotal,adjustment:Number(s.adjustment)};
+ return {...result,metrics:report.kpi,baseScore:report.kpi.score,timeScore:report.efficiency,rank:s.rank,recovery:Number(s.recovery),inactivityDays:s.inactivity_days,violations:open,hours:report.hours,assignmentTotal:report.assignmentTotal,adjustment:Number(s.adjustment)};
 }
 export async function requireAssignable(db,member){
  const r=await standing(db,{role:"owner"},member);
