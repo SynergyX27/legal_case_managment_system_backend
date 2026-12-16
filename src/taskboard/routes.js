@@ -1,3 +1,4 @@
+import {standingRoutes,requireAssignable,standing} from "./standing.js";
 import {reportRoutes} from "./field-reports.js";
 import {shareRoutes} from "./evidence-sharing.js";
 import {driveRoutes} from "./drives.js";
@@ -566,6 +567,7 @@ async function saveJob(req, key) {
         "Finish active case timers before changing the assigned crew.",
       );
     for (const member of [...new Set(v.crew)]) {
+      if (!old?.crew.includes(member)) await requireAssignable(db, member);
       assert(
         (
           await db.query(
@@ -1088,6 +1090,7 @@ taskboard.get("/chat/events", (req, res) => {
 privateChat(taskboard,assignment,signalChat);
 driveRoutes(taskboard,assignment);
 reportRoutes(taskboard);
+standingRoutes(taskboard);
 shareRoutes(taskboard,assignment,audit);
 taskboard.post("/assignments/:id/messages/read", async (req, res) => {
   const { through } = z.object({
@@ -1161,6 +1164,10 @@ taskboard.post("/assignments/:id/update", async (req, res) => {
       changes.checklist = v.checklist;
     }
     if (v.submit) {
+      if (req.user.role==="crew") {
+        const standingData=await standing(db,req.user,req.user.id);
+        assert(!standingData.violations.length,409,"Resolve your restrictions before submitting work.");
+      }
       assert(
         !["Completed", "Cancelled"].includes(a.data.status),
         409,
@@ -1432,6 +1439,8 @@ taskboard.post("/time/:id/review", async (req, res) => {
       "These hours have already been approved. Refresh the report.",
     );
     if (!t.assignment_id) {
+      const standingData=await standing(db,{role:"owner"},t.user_id);
+      assert(!standingData.violations.length,409,"Resolve crew restrictions before approving day time.");
       const cases = (
         await db.query(
           "SELECT * FROM legalflow.task_time WHERE user_id=$1 AND assignment_id IS NOT NULL AND started_at<$3 AND COALESCE(ended_at,now())>$2 ORDER BY started_at",

@@ -29,17 +29,17 @@ async function validateUser(u,id){const p=(await pool.query(`SELECT p.manager_id
   EXISTS(SELECT 1 FROM legalflow.field_location_access la WHERE la.member=$1 AND la.viewer=$3) AS granted
   FROM legalflow.crew_profiles p WHERE p.user_id=$1`,[id,u.role,u.id])).rows[0];
  assert(p&&(p.financial_access||p.granted),403,"Clock access unavailable.");return {financial:!!p.financial_access};}
-async function summary(member,start,end){
+export async function summary(member,start,end,db=pool){
  const args=[member,start,end];
- const {rows:times}=await pool.query("SELECT * FROM legalflow.task_time WHERE user_id=$1 AND started_at<$3 AND coalesce(ended_at,now())>$2",args);
- const {rows:drives}=await pool.query("SELECT * FROM legalflow.field_drives WHERE user_id=$1 AND started_at<$3 AND coalesce(ended_at,now())>$2",args);
- const {rows:points}=await pool.query("SELECT p.* FROM legalflow.field_positions p JOIN legalflow.field_drives d ON d.id=p.drive_id WHERE d.user_id=$1 AND p.at>=$2 AND p.at<$3 ORDER BY p.drive_id,p.at",args);
- const {rows:sites}=await pool.query(`SELECT data->'onsiteTimes'->($1::text) AS stamps,data->>'minutes' AS minutes,data->>'title' AS title FROM legalflow.task_assignments WHERE (data->'onsiteTimes'->($1::text)->>'arrival')::timestamptz<$3 AND coalesce((data->'onsiteTimes'->($1::text)->>'departure')::timestamptz,now())>$2`,args);
- const {rows:submissions}=await pool.query(`SELECT d.key AS task,d.value->>'submitted' AS submitted,a.data->'onsiteTimes'->($1::text)->>'end' AS finished
+ const {rows:times}=await db.query("SELECT * FROM legalflow.task_time WHERE user_id=$1 AND started_at<$3 AND coalesce(ended_at,now())>$2",args);
+ const {rows:drives}=await db.query("SELECT * FROM legalflow.field_drives WHERE user_id=$1 AND started_at<$3 AND coalesce(ended_at,now())>$2",args);
+ const {rows:points}=await db.query("SELECT p.* FROM legalflow.field_positions p JOIN legalflow.field_drives d ON d.id=p.drive_id WHERE d.user_id=$1 AND p.at>=$2 AND p.at<$3 ORDER BY p.drive_id,p.at",args);
+ const {rows:sites}=await db.query(`SELECT data->'onsiteTimes'->($1::text) AS stamps,data->>'minutes' AS minutes,data->>'title' AS title FROM legalflow.task_assignments WHERE (data->'onsiteTimes'->($1::text)->>'arrival')::timestamptz<$3 AND coalesce((data->'onsiteTimes'->($1::text)->>'departure')::timestamptz,now())>$2`,args);
+ const {rows:submissions}=await db.query(`SELECT d.key AS task,d.value->>'submitted' AS submitted,a.data->'onsiteTimes'->($1::text)->>'end' AS finished
    FROM legalflow.task_assignments a CROSS JOIN LATERAL jsonb_each(coalesce(a.data->'duties','{}')) d
    WHERE d.value->>'member'=$1 AND (d.value->>'submitted')::timestamptz>=$2 AND (d.value->>'submitted')::timestamptz<$3`,args);
  const delays=submissions.filter(s=>s.finished).map(s=>Math.max(0,Date.parse(s.submitted)-Date.parse(s.finished)));
- const {rows:assigned}=await pool.query(`SELECT a.id,a.data FROM legalflow.task_assignments a JOIN legalflow.task_crew tc ON tc.assignment_id=a.id WHERE tc.user_id=$1 AND a.data->>'status'<>'Cancelled' AND NULLIF(a.data->>'date','')::date >= $2::date AND NULLIF(a.data->>'date','')::date < $3::date`,args);
+ const {rows:assigned}=await db.query(`SELECT a.id,a.data FROM legalflow.task_assignments a JOIN legalflow.task_crew tc ON tc.assignment_id=a.id WHERE tc.user_id=$1 AND a.data->>'status'<>'Cancelled' AND NULLIF(a.data->>'date','')::date >= $2::date AND NULLIF(a.data->>'date','')::date < $3::date`,args);
  const reviews=assigned.filter(a=>["Accepted","Changes requested"].includes(a.data.reviewState));
  const quality=reviews.length?Math.round(reviews.filter(a=>a.data.reviewState==="Accepted").length/reviews.length*100):null;
  const editedDuties=assigned.flatMap(a=>Object.values(a.data.duties??{}).filter(d=>d.member===member&&d.lastEditedAt&&a.data.editUntil).map(d=>({editedAt:d.lastEditedAt,deadline:a.data.editUntil,window:Number(a.data.editWindowHours)||4})));
@@ -47,12 +47,12 @@ async function summary(member,start,end){
  const lateEdits=lateEditScores.length?Math.round(lateEditScores.reduce((a,b)=>a+b,0)/lateEditScores.length):null;
  const stamps=assigned.flatMap(a=>["arrival","start","end","departure"].map(k=>a.data.onsiteTimes?.[member]?.[k]));
  const mobile=stamps.length?Math.round(stamps.filter(Boolean).length/stamps.length*100):null;
- const conversations=await pool.query(`SELECT count(*)::int AS prompts,count(*) FILTER(WHERE EXISTS(SELECT 1 FROM legalflow.task_messages reply WHERE reply.assignment_id=m.assignment_id AND reply.member_id=m.member_id AND reply.user_id=$1 AND reply.id>m.id AND reply.sent_at<=m.sent_at+interval '15 minutes' AND NOT EXISTS(SELECT 1 FROM legalflow.task_messages next_msg WHERE next_msg.assignment_id=m.assignment_id AND next_msg.member_id=m.member_id AND next_msg.user_id<>$1 AND next_msg.id>m.id AND next_msg.id<reply.id)))::int AS timely FROM legalflow.task_messages m JOIN legalflow.task_crew tc ON tc.assignment_id=m.assignment_id AND tc.user_id=$1 WHERE m.member_id=$1 AND m.user_id<>$1 AND m.sent_at >= $2 AND m.sent_at < $3`,args);
+ const conversations=await db.query(`SELECT count(*)::int AS prompts,count(*) FILTER(WHERE EXISTS(SELECT 1 FROM legalflow.task_messages reply WHERE reply.assignment_id=m.assignment_id AND reply.member_id=m.member_id AND reply.user_id=$1 AND reply.id>m.id AND reply.sent_at<=m.sent_at+interval '15 minutes' AND NOT EXISTS(SELECT 1 FROM legalflow.task_messages next_msg WHERE next_msg.assignment_id=m.assignment_id AND next_msg.member_id=m.member_id AND next_msg.user_id<>$1 AND next_msg.id>m.id AND next_msg.id<reply.id)))::int AS timely FROM legalflow.task_messages m JOIN legalflow.task_crew tc ON tc.assignment_id=m.assignment_id AND tc.user_id=$1 WHERE m.member_id=$1 AND m.user_id<>$1 AND m.sent_at >= $2 AND m.sent_at < $3`,args);
  const communications=Number(conversations.rows[0].prompts)?Math.round(Number(conversations.rows[0].timely)/Number(conversations.rows[0].prompts)*100):null;
  const submission=delays.length?Math.round(Math.max(0,100-(delays.reduce((a,b)=>a+b,0)/delays.length/60000)/240*100)):null;
  const siteMinutes=sites.filter(s=>s.stamps.departure).reduce((n,s)=>n+Math.max(0,Math.min(Date.parse(end),Date.parse(s.stamps.departure))-Math.max(Date.parse(start),Date.parse(s.stamps.arrival)))/60000,0);
  const hours=partition(Date.parse(start),Date.parse(end),times,drives,sites.map(s=>s.stamps)),distance=miles(points);
- const rates=(await pool.query("SELECT * FROM legalflow.field_rates WHERE member=$1",[member])).rows[0] || null;
+ const rates=(await db.query("SELECT * FROM legalflow.field_rates WHERE member=$1",[member])).rows[0] || null;
  const pay=rates?Number(rates.hourly)*(hours.work+(rates.paid_drive?hours.drive:0)+(rates.paid_break?hours.break:0)):null;
  let planned=0,actual=0;
  for(const s of sites)if(s.stamps.start && s.stamps.end>=start && s.stamps.end<end){planned+=Number(s.minutes)*60;actual+=(Date.parse(s.stamps.end)-Date.parse(s.stamps.start))/1000;}

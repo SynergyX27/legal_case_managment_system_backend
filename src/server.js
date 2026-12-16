@@ -1,3 +1,4 @@
+import {recoverCrewStanding} from "./taskboard/standing.js";
 import { startIncomingEmailWorker } from "./services/incoming-email.service.js";
 import { startEmailWorker } from "./services/email.service.js";
 import { createApp } from "./app.js";
@@ -30,6 +31,15 @@ try {
     "Run Combined_Database_Update.sql (migrations 006 and 007) on the LegalFlow database before starting this backend.",
   );
 }
+let recoveryRunning=false;
+const runRecovery=async()=>{
+ if(recoveryRunning)return;
+ recoveryRunning=true;
+ try{await recoverCrewStanding();}catch(error){console.error("Crew recovery unavailable",error.message);}finally{recoveryRunning=false;}
+};
+const recoveryTimer=setInterval(()=>void runRecovery(),60*60*1000);
+recoveryTimer.unref();
+void runRecovery();
 const incomingWorker = startIncomingEmailWorker();
 const emailWorker = startEmailWorker();
 const server = createApp().listen(env.PORT, "0.0.0.0", () =>
@@ -41,6 +51,7 @@ let shuttingDown = false;
 async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  clearInterval(recoveryTimer);
   const timer = setTimeout(() => process.exit(1), 15000).unref();
   server.close(async () => {
     await incomingWorker.stop();

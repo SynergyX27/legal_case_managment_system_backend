@@ -30,6 +30,10 @@ export async function requireAuth(req, res, next) {
   assert(user?.status === "Active", 401, "Please sign in");
   req.user = user;
   req.publicUser = publicUser(user);
+  // Record actual crew activity at most once per hour. Standing polling alone
+  // must not keep an unattended app active indefinitely.
+  if(user.role==="crew" && !req.path.includes("/standing/") && req.method!=="GET")
+    await pool.query("INSERT INTO legalflow.crew_standing(member) VALUES($1) ON CONFLICT(member) DO UPDATE SET last_activity=now() WHERE legalflow.crew_standing.last_activity<now()-interval '1 hour'",[user.id]);
   next();
 }
 // Shared database counters survive restarts and work across API instances.
