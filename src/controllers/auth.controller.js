@@ -6,7 +6,7 @@ import { findIdentity, findUser, publicUser } from "../models/user.model.js";
 import { userInput, password } from "../validators/schemas.js";
 import { hashPassword, verifyPassword } from "../services/password.service.js";
 import { assert } from "../utils/errors.js";
-import { csrfToken, establishSession } from "../middleware/auth.js";
+import { csrfToken, establishSession, requireMobileForCrew } from "../middleware/auth.js";
 import { audit } from "../models/audit.model.js";
 export async function createUserRecord(input, actor = null) {
   const data = userInput.parse(input);
@@ -133,7 +133,7 @@ export async function createUserRecord(input, actor = null) {
 export async function session(req, res) {
   const user = req.nativeSession ? req.user : req.session.userId ? await findUser(req.session.userId) : null;
   res.json({
-    user: user?.status === "Active" ? publicUser(user) : null,
+    user: user?.status === "Active" && (user.role !== "crew" || req.nativeSession) ? publicUser(user) : null,
     csrfToken: csrfToken(req),
   });
 }
@@ -152,6 +152,7 @@ export async function login(req, res) {
     401,
     "Incorrect username or password",
   );
+  requireMobileForCrew(u);
   await establishSession(req, u);
   await pool.query("UPDATE legalflow.users SET last_login=now() WHERE id=$1", [
     u.id,
