@@ -1,4 +1,5 @@
 import {standingRoutes,requireAssignable,standing} from "./standing.js";
+import {insightRoutes} from "./insights.js";
 import {reportRoutes} from "./field-reports.js";
 import {shareRoutes} from "./evidence-sharing.js";
 import {driveRoutes} from "./drives.js";
@@ -1090,6 +1091,7 @@ taskboard.get("/chat/events", (req, res) => {
 privateChat(taskboard,assignment,signalChat);
 driveRoutes(taskboard,assignment);
 reportRoutes(taskboard);
+insightRoutes(taskboard);
 standingRoutes(taskboard);
 shareRoutes(taskboard,assignment,audit);
 taskboard.post("/assignments/:id/messages/read", async (req, res) => {
