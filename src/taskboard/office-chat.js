@@ -1,0 +1,63 @@
+import {randomUUID} from "node:crypto";
+import {z} from "zod";
+import {pool,transaction} from "../config/database.js";
+import {assert} from "../utils/errors.js";
+import {notify} from "../models/audit.model.js";
+
+// Crew can only use their own office contacts. Crew standing deactivation does
+// not remove access to the office while the login account remains active.
+async function contacts(db,user){
+ assert(user.role==="crew",403,"Crew office inbox access required.");
+ return (await db.query(`SELECT u.id,u.name FROM legalflow.users u
+ JOIN legalflow.crew_profiles p ON p.user_id=$1
+ WHERE u.deleted_at IS NULL AND u.status='Active'
+ AND (u.role='owner' OR (u.role='manager' AND u.id=p.manager_id))
+ ORDER BY CASE WHEN u.id=p.manager_id THEN 0 ELSE 1 END,u.name`,[user.id])).rows;
+}
+async function thread(db,user,officeId){
+ const allowed=await contacts(db,user);
+ assert(allowed.some(c=>c.id===officeId),403,"Office contact unavailable.");
+ const pair=[user.id,officeId].sort().join(":");
+ const id=(await db.query(`INSERT INTO legalflow.conversations(id,pair) VALUES($1,$2)
+ ON CONFLICT(pair) DO UPDATE SET pair=$2 RETURNING id`,[randomUUID(),pair])).rows[0].id;
+ for(const uid of [user.id,officeId]) await db.query(
+  "INSERT INTO legalflow.conversation_members(conversation_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING",[id,uid]);
+ return id;
+}
+export function officeChatRoutes(router){
+ router.get("/office-inbox",async(req,res)=>{
+  const result=await contacts(pool,req.user);
+  for(const contact of result){
+   const pair=[req.user.id,contact.id].sort().join(":");
+   const row=(await pool.query(`SELECT c.id,m.text,m.at FROM legalflow.conversations c
+    LEFT JOIN LATERAL (SELECT text,at FROM legalflow.messages WHERE conversation_id=c.id ORDER BY at DESC,id DESC LIMIT 1) m ON true
+    WHERE c.pair=$1`,[pair])).rows[0];
+   Object.assign(contact,{preview:row?.text??null,at:row?.at??null});
+  }
+  res.set("Cache-Control","private, no-store").json(result);
+ });
+ router.get("/office-inbox/:officeId/messages",async(req,res)=>{
+  const messages=await transaction(async db=>{
+   const id=await thread(db,req.user,req.params.officeId);
+   return (await db.query(`SELECT m.id,m.user_id AS "authorId",u.name AS "authorName",m.text AS body,m.at AS "sentAt"
+   FROM legalflow.messages m JOIN legalflow.users u ON u.id=m.user_id
+   WHERE m.conversation_id=$1 ORDER BY m.at DESC,m.id DESC LIMIT 100`,[id])).rows.reverse();
+  });
+  res.set("Cache-Control","private, no-store").json({messages});
+ });
+ router.post("/office-inbox/:officeId/messages",async(req,res)=>{
+  const {body,clientId}=z.object({body:z.string().trim().min(1).max(4000),clientId:z.string().uuid()}).parse(req.body);
+  await transaction(async db=>{
+   const id=await thread(db,req.user,req.params.officeId);
+   // The client-generated ID makes retries safe.
+   const inserted=await db.query(`INSERT INTO legalflow.messages(id,conversation_id,user_id,text) VALUES($1,$2,$3,$4)
+    ON CONFLICT(id) DO NOTHING RETURNING id`,[clientId,id,req.user.id,body]);
+   if(inserted.rowCount) await notify(db,[req.params.officeId],"message",req.user.name+" sent an office message","/communications");
+   else {
+    const existing=(await db.query("SELECT 1 FROM legalflow.messages WHERE id=$1 AND conversation_id=$2 AND user_id=$3 AND text=$4",[clientId,id,req.user.id,body])).rowCount;
+    assert(existing,409,"Message identifier already used.");
+   }
+  });
+  res.json({ok:true});
+ });
+}

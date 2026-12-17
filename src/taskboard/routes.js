@@ -3,6 +3,7 @@ import {insightRoutes} from "./insights.js";
 import {reportRoutes} from "./field-reports.js";
 import {shareRoutes} from "./evidence-sharing.js";
 import {driveRoutes} from "./drives.js";
+import {officeChatRoutes} from "./office-chat.js";
 import {privateChat} from "./private-chat.js";
 import {propertyTask,assignPropertyTask} from "./property-tasks.js";
 import {isSuper,can} from "../services/access.service.js";
@@ -1089,6 +1090,7 @@ taskboard.get("/chat/events", (req, res) => {
 });
 
 privateChat(taskboard,assignment,signalChat);
+officeChatRoutes(taskboard);
 driveRoutes(taskboard,assignment);
 reportRoutes(taskboard);
 insightRoutes(taskboard);

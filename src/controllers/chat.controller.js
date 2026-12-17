@@ -6,6 +6,13 @@ import { canMessage } from "../services/access.service.js";
 import { findUser } from "../models/user.model.js";
 import { notify } from "../models/audit.model.js";
 import * as schema from "../validators/schemas.js";
+async function checkCrewPair(a,b,db){
+ if(a?.role!=="crew"&&b?.role!=="crew")return;
+ const crew=a.role==="crew"?a:b, office=crew===a?b:a;
+ assert(office && ["owner","manager"].includes(office.role),403,"Crew messaging is limited to the office.");
+ const allowed=(await db.query("SELECT 1 FROM legalflow.crew_profiles WHERE user_id=$1 AND ($2='owner' OR manager_id=$3)",[crew.id,office.role,office.id])).rowCount;
+ assert(allowed,403,"This office contact is unavailable.");
+}
 export async function startChat(req, res) {
   const { otherId } = z.object({ otherId: schema.id }).parse(req.body);
   let id;
@@ -22,6 +29,7 @@ export async function startChat(req, res) {
       403,
       "You may only message your assigned case team or an owner",
     );
+    await checkCrewPair(req.user,other,db);
     const pair = [req.user.id, otherId].sort().join(":");
     id = (
       await db.query(
@@ -65,6 +73,7 @@ async function authorizeConversation(req, db) {
     403,
     "You no longer have access to this conversation",
   );
+  await checkCrewPair(req.user,other,db);
   return other;
 }
 export async function sendMessage(req, res) {
