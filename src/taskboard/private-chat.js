@@ -24,6 +24,16 @@ export function privateChat(router,assignment,signal){
     JOIN legalflow.task_messages m ON m.assignment_id=a.id AND m.member_id=tc.user_id WHERE ${scope} AND m.user_id<>$1 AND m.id>coalesce(r.through,0) GROUP BY a.id`,[req.user.id,req.user.role]);
   res.json(Object.fromEntries(rows.map(row=>[row.id,row.count])));
  });
+ // Explicitly mark all accessible property conversations read.
+ router.post("/chat/read-all",async(req,res)=>{
+  await transaction(async db=>{
+   await db.query(`INSERT INTO legalflow.field_reads(assignment_id,member_id,reader,through)
+    SELECT a.id,tc.user_id,$1,max(m.id) ${joins} JOIN legalflow.task_messages m ON m.assignment_id=a.id AND m.member_id=tc.user_id
+    WHERE ${scope} GROUP BY a.id,tc.user_id
+    ON CONFLICT(assignment_id,member_id,reader) DO UPDATE SET through=greatest(field_reads.through,excluded.through)`,[req.user.id,req.user.role]);
+  });
+  signal(null,req.user.id);res.json({ok:true});
+ });
  router.post("/assignments/:id/chat-access",async(req,res)=>{
   const {member,enable}=z.object({member:z.string().max(200),enable:z.boolean()}).parse(req.body);
   await transaction(async db=>{const a=await assignment(db,req.user,req.params.id,true),lead=a.data.leadId;
