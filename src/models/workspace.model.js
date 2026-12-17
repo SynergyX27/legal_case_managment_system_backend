@@ -32,6 +32,7 @@ export async function workspace(u) {
       ? v
       : {
           id: v.id,
+          avatarVersion: v.avatarVersion,
           name: v.name,
           role: v.role,
           roleProfile: v.roleProfile,

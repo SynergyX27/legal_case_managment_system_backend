@@ -8,7 +8,7 @@ import {notify} from "../models/audit.model.js";
 // not remove access to the office while the login account remains active.
 async function contacts(db,user){
  assert(user.role==="crew",403,"Crew office inbox access required.");
- return (await db.query(`SELECT u.id,u.name FROM legalflow.users u
+ return (await db.query(`SELECT u.id,u.name,u.avatar_version AS "avatarVersion" FROM legalflow.users u
  JOIN legalflow.crew_profiles p ON p.user_id=$1
  WHERE u.deleted_at IS NULL AND u.status='Active'
  AND (u.role='owner' OR (u.role='manager' AND u.id=p.manager_id))
@@ -24,7 +24,41 @@ async function thread(db,user,officeId){
   "INSERT INTO legalflow.conversation_members(conversation_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING",[id,uid]);
  return id;
 }
+async function officeMembers(db,user){
+ assert(["owner","manager"].includes(user.role),403,"Office access required.");
+ return (await db.query(`SELECT u.id,u.name,u.avatar_version AS "avatarVersion",c.id AS conversation,
+  m.text AS preview,m.at FROM legalflow.crew_profiles p JOIN legalflow.users u ON u.id=p.user_id
+  LEFT JOIN legalflow.conversations c ON c.pair=CASE WHEN u.id<$1 THEN u.id||':'||$1 ELSE $1||':'||u.id END
+  LEFT JOIN LATERAL (SELECT text,at FROM legalflow.messages WHERE conversation_id=c.id ORDER BY at DESC,id DESC LIMIT 1) m ON true
+  WHERE ($2='owner' OR p.manager_id=$1) AND u.deleted_at IS NULL AND u.status='Active'
+  ORDER BY m.at DESC NULLS LAST,u.name LIMIT 500`,[user.id,user.role])).rows;
+}
+async function officeThread(db,user,crewId){
+ const crew=(await officeMembers(db,user)).find(c=>c.id===crewId);
+ assert(crew,403,"Crew conversation unavailable.");
+ const pair=[user.id,crewId].sort().join(":");
+ const id=(await db.query("INSERT INTO legalflow.conversations(id,pair) VALUES($1,$2) ON CONFLICT(pair) DO UPDATE SET pair=$2 RETURNING id",[randomUUID(),pair])).rows[0].id;
+ for(const uid of [user.id,crewId])await db.query("INSERT INTO legalflow.conversation_members(conversation_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING",[id,uid]);
+ return id;
+}
 export function officeChatRoutes(router){
+ router.get("/office-crew",async(req,res)=>res.json(await officeMembers(pool,req.user)));
+ router.get("/office-crew/:id/messages",async(req,res)=>{
+  const messages=await transaction(async db=>{
+   const id=await officeThread(db,req.user,req.params.id);
+   return (await db.query(`SELECT m.id,m.user_id AS "authorId",u.name AS "authorName",u.avatar_version AS "avatarVersion",m.text AS body,m.at AS "sentAt"
+    FROM legalflow.messages m JOIN legalflow.users u ON u.id=m.user_id WHERE m.conversation_id=$1 ORDER BY m.at DESC,m.id DESC LIMIT 100`,[id])).rows.reverse();
+  });res.set("Cache-Control","private, no-store").json({messages});
+ });
+ router.post("/office-crew/:id/messages",async(req,res)=>{
+  const {body,clientId}=z.object({body:z.string().trim().min(1).max(4000),clientId:z.string().uuid()}).parse(req.body);
+  await transaction(async db=>{
+   const id=await officeThread(db,req.user,req.params.id);
+   const inserted=await db.query("INSERT INTO legalflow.messages(id,conversation_id,user_id,text) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING RETURNING id",[clientId,id,req.user.id,body]);
+   if(inserted.rowCount)await notify(db,[req.params.id],"message",req.user.name+" sent a message","/communications");
+   else assert((await db.query("SELECT 1 FROM legalflow.messages WHERE id=$1 AND conversation_id=$2 AND user_id=$3 AND text=$4",[clientId,id,req.user.id,body])).rowCount,409,"Message identifier already used.");
+  });res.json({ok:true});
+ });
  router.get("/office-inbox",async(req,res)=>{
   const result=await contacts(pool,req.user);
   for(const contact of result){
@@ -39,7 +73,7 @@ export function officeChatRoutes(router){
  router.get("/office-inbox/:officeId/messages",async(req,res)=>{
   const messages=await transaction(async db=>{
    const id=await thread(db,req.user,req.params.officeId);
-   return (await db.query(`SELECT m.id,m.user_id AS "authorId",u.name AS "authorName",m.text AS body,m.at AS "sentAt"
+   return (await db.query(`SELECT m.id,m.user_id AS "authorId",u.name AS "authorName",u.avatar_version AS "avatarVersion",m.text AS body,m.at AS "sentAt"
    FROM legalflow.messages m JOIN legalflow.users u ON u.id=m.user_id
    WHERE m.conversation_id=$1 ORDER BY m.at DESC,m.id DESC LIMIT 100`,[id])).rows.reverse();
   });

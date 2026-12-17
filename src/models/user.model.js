@@ -2,6 +2,7 @@ import { effectivePermissions } from "../services/access.service.js";
 import { pool } from "../config/database.js";
 export const publicUser = (row) => ({
   id: row.id,
+  avatarVersion: row.avatar_version || undefined,
   name: row.name,
   email: row.email,
   username: row.username,

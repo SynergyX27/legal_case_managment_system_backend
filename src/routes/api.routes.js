@@ -1,3 +1,4 @@
+import * as avatars from "../controllers/avatar.controller.js";
 import {guestEvidence} from "../taskboard/evidence-sharing.js";
 import { taskboard } from "../taskboard/routes.js";
 import * as companyFiles from "../controllers/company-files.controller.js";
@@ -95,8 +96,12 @@ const ipAuth = rateLimit({
 api.post("/auth/login", ipAuth, authThrottle(), auth.login);
 api.post("/auth/register", ipAuth, authThrottle(10), auth.register);
 api.use(requireAuth);
+const avatarUpload=multer({storage:multer.memoryStorage(),limits:{fileSize:5*1024*1024,files:1,fields:0}});
+api.post("/profile/avatar",avatarUpload.single("file"),avatars.uploadAvatar);
+api.delete("/profile/avatar",avatars.removeAvatar);
+api.get("/profile/avatar/:id",avatars.getAvatar);
 api.use((req,res,next)=>{
- if(req.user.role==='crew' && !req.path.startsWith('/taskboard') && !['/auth/logout','/auth/password','/mobile/auth/me','/mobile/auth/logout','/workspace','/notifications/read'].includes(req.path)) return res.status(403).json({error:'Your crew account can access assigned work through Task Board. Ask the case manager for help with other records.'});
+ if(req.user.role==='crew' && !req.path.startsWith('/taskboard') && !['/auth/profile','/auth/logout','/auth/password','/mobile/auth/me','/mobile/auth/logout','/workspace','/notifications/read'].includes(req.path)) return res.status(403).json({error:'Your crew account can access assigned work through Task Board. Ask the case manager for help with other records.'});
  next();
 });
 api.use('/taskboard',taskboard);
