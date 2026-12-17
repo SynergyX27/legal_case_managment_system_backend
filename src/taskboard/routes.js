@@ -232,7 +232,7 @@ taskboard.get("/state", async (req, res) => {
   }
   const people = (
     await pool.query(
-      `SELECT u.id,u.name,u.email,u.phone,u.username,u.status,p.manager_id,p.data FROM legalflow.users u JOIN legalflow.crew_profiles p ON p.user_id=u.id WHERE u.deleted_at IS NULL AND ${u.role === "owner" ? "TRUE" : u.role === "manager" ? "(p.manager_id=$1 OR EXISTS(SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE tc.user_id=u.id AND COALESCE(c.manager_id,a.standalone_manager_id)=$1))" : "u.id=$1"} ORDER BY u.name`,
+      `SELECT u.id,u.name,u.email,u.phone,u.username,u.status,u.avatar_version AS "avatarVersion",p.manager_id,p.data FROM legalflow.users u JOIN legalflow.crew_profiles p ON p.user_id=u.id WHERE u.deleted_at IS NULL AND ${u.role === "owner" ? "TRUE" : u.role === "manager" ? "(p.manager_id=$1 OR EXISTS(SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE tc.user_id=u.id AND COALESCE(c.manager_id,a.standalone_manager_id)=$1))" : "u.id=$1"} ORDER BY u.name`,
       u.role === "owner" ? [] : [u.id],
     )
   ).rows;
