@@ -23,11 +23,14 @@ export function csrf(req, res, next) {
   );
   next();
 }
+import { requireMobileForCrew } from "../services/crew-login-policy.js";
+export { requireMobileForCrew } from "../services/crew-login-policy.js";
 export async function requireAuth(req, res, next) {
   const user = req.nativeSession
     ? req.user
     : await findUser(req.session.userId || "");
   assert(user?.status === "Active", 401, "Please sign in");
+  requireMobileForCrew(user, req.nativeSession);
   req.user = user;
   req.publicUser = publicUser(user);
   // Record actual crew activity at most once per hour. Standing polling alone
