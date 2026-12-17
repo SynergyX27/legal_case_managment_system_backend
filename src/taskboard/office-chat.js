@@ -42,7 +42,46 @@ async function officeThread(db,user,crewId){
  return id;
 }
 export function officeChatRoutes(router){
- router.get("/office-crew",async(req,res)=>res.json(await officeMembers(pool,req.user)));
+ // Office inbox reads are shared by web and mobile through conversation_members.
+ router.get("/office-unread",async(req,res)=>{
+  const u=req.user;
+  let pairs;
+  if(u.role==="crew") pairs=(await contacts(pool,u)).map(p=>[u.id,p.id]);
+  else pairs=(await officeMembers(pool,u)).map(p=>[u.id,p.id]);
+  const keys=pairs.map(pair=>pair.sort().join(":"));
+  const row=(await pool.query(`SELECT count(m.id)::int AS count FROM legalflow.conversations c
+   JOIN legalflow.conversation_members cm ON cm.conversation_id=c.id AND cm.user_id=$1
+   LEFT JOIN legalflow.messages last ON last.id=cm.last_read_id AND last.conversation_id=c.id
+   JOIN legalflow.messages m ON m.conversation_id=c.id AND m.user_id<>$1
+   WHERE c.pair=ANY($2::text[]) AND (last.id IS NULL OR (m.at,m.id)>(last.at,last.id))`,[u.id,keys])).rows[0];
+  res.set("Cache-Control","private, no-store").json({count:row.count});
+ });
+ async function markOfficeRead(req,res){
+  const {lastMessageId}=z.object({lastMessageId:z.string().uuid()}).parse(req.body);
+  await transaction(async db=>{
+   const id=req.user.role==="crew"?await thread(db,req.user,req.params.id):await officeThread(db,req.user,req.params.id);
+   const updated=await db.query(`UPDATE legalflow.conversation_members cm SET last_read_id=m.id
+    FROM legalflow.messages m WHERE cm.conversation_id=$1 AND cm.user_id=$2 AND m.id=$3 AND m.conversation_id=$1
+    AND (cm.last_read_id IS NULL OR NOT EXISTS(SELECT 1 FROM legalflow.messages old WHERE old.id=cm.last_read_id AND (old.at,old.id)>(m.at,m.id)))`,[id,req.user.id,lastMessageId]);
+   assert(updated.rowCount,422,"Message not found or already read.");
+  });
+  res.json({ok:true});
+ }
+ router.post("/office-inbox/:id/read",markOfficeRead);
+ router.post("/office-crew/:id/read",markOfficeRead);
+ router.get("/office-crew",async(req,res)=>{
+  const rows=await officeMembers(pool,req.user);
+  for(const p of rows){
+   const key=[req.user.id,p.id].sort().join(":");
+   const r=(await pool.query(`SELECT count(m.id)::int AS count FROM legalflow.conversations c
+    JOIN legalflow.conversation_members cm ON cm.conversation_id=c.id AND cm.user_id=$1
+    LEFT JOIN legalflow.messages last ON last.id=cm.last_read_id
+    JOIN legalflow.messages m ON m.conversation_id=c.id AND m.user_id<>$1
+    WHERE c.pair=$2 AND (last.id IS NULL OR (m.at,m.id)>(last.at,last.id))`,[req.user.id,key])).rows[0];
+   p.unread=r.count;
+  }
+  res.set("Cache-Control","private, no-store").json(rows);
+ });
  router.get("/office-crew/:id/messages",async(req,res)=>{
   const messages=await transaction(async db=>{
    const id=await officeThread(db,req.user,req.params.id);
