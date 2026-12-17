@@ -405,6 +405,10 @@ export function userError(err, req, status) {
         "Use the normal LegalFlow website or app. If that still fails, contact your administrator.",
       ],
     );
+  if (/Please download and sign in to the relmm mobile app/i.test(raw))
+    return result("CREW_MOBILE_REQUIRED", "Mobile app required", raw, [
+      "Download the relmm mobile app and sign in with your crew credentials.",
+    ]);
   if (/Incorrect username|Current password/.test(raw))
     return result("LOGIN_DETAILS", "Check your sign-in details", raw, [
       "Re-enter the username and password carefully. If you have forgotten the password, contact your administrator.",
