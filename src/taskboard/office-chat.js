@@ -8,7 +8,7 @@ import {notify} from "../models/audit.model.js";
 // not remove access to the office while the login account remains active.
 async function contacts(db,user){
  assert(user.role==="crew",403,"Crew office inbox access required.");
- return (await db.query(`SELECT u.id,u.name,u.avatar_version AS "avatarVersion" FROM legalflow.users u
+ return (await db.query(`SELECT u.id,u.name,u.avatar_version AS "avatarVersion",u.role,(u.id=p.manager_id) AS "isAttendanceManager" FROM legalflow.users u
  JOIN legalflow.crew_profiles p ON p.user_id=$1
  WHERE u.deleted_at IS NULL AND u.status='Active'
  AND (u.role='owner' OR (u.role='manager' AND u.id=p.manager_id))
