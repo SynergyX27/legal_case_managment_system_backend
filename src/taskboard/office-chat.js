@@ -102,10 +102,16 @@ export function officeChatRoutes(router){
   const result=await contacts(pool,req.user);
   for(const contact of result){
    const pair=[req.user.id,contact.id].sort().join(":");
-   const row=(await pool.query(`SELECT c.id,m.text,m.at FROM legalflow.conversations c
+   const row=(await pool.query(`SELECT c.id,m.text,m.at,
+     (SELECT count(*)::int FROM legalflow.messages unread
+      WHERE unread.conversation_id=c.id AND unread.user_id<>$2
+      AND (last.id IS NULL OR (unread.at,unread.id)>(last.at,last.id))) AS unread
+    FROM legalflow.conversations c
+    LEFT JOIN legalflow.conversation_members cm ON cm.conversation_id=c.id AND cm.user_id=$2
+    LEFT JOIN legalflow.messages last ON last.id=cm.last_read_id AND last.conversation_id=c.id
     LEFT JOIN LATERAL (SELECT text,at FROM legalflow.messages WHERE conversation_id=c.id ORDER BY at DESC,id DESC LIMIT 1) m ON true
-    WHERE c.pair=$1`,[pair])).rows[0];
-   Object.assign(contact,{preview:row?.text??null,at:row?.at??null});
+    WHERE c.pair=$1`,[pair,req.user.id])).rows[0];
+   Object.assign(contact,{preview:row?.text??null,at:row?.at??null,unread:row?.unread??0});
   }
   res.set("Cache-Control","private, no-store").json(result);
  });
