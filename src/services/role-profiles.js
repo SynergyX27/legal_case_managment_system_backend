@@ -1,4 +1,6 @@
 export const permissionActions = [
+  ["taskboard.view", "View assigned services"],
+  ["taskboard.view_all", "View services from all cases"],
   ["cases.view", "View assigned cases"],
   ["cases.view_all", "View all company cases"],
   ["cases.details", "View full legal case details"],
@@ -426,6 +428,7 @@ export function eligiblePermission(base, key) {
     ].includes(key)
   )
     return base === "owner";
+  if (["taskboard.view", "taskboard.view_all"].includes(key)) return ["owner", "manager"].includes(base);
   if (["team.assign", "crew.create", "crew.edit", "crew.delete"].includes(key))
     return ["owner", "manager"].includes(base);
   return true;
