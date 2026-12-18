@@ -7,7 +7,7 @@ export function access(u, c, members = [], write = false) {
   assert(
     write
       ? manages(u, c)
-      : manages(u, c) || (u.role === "crew" && members.includes(u.id)),
+      : manages(u, c) || (["crew", "manager"].includes(u.role) && members.includes(u.id)),
     403,
     "This assignment is not assigned to your account. Ask its case manager to check the crew assignment.",
   );
