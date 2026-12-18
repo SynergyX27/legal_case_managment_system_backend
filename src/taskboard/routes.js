@@ -1,3 +1,4 @@
+import { findUser } from "../models/user.model.js";
 import {standingRoutes,requireAssignable,standing} from "./standing.js";
 import {insightRoutes} from "./insights.js";
 import {reportRoutes} from "./field-reports.js";
@@ -195,7 +196,7 @@ taskboard.get("/case-search", async (req, res) => {
 });
 function assignmentScope(user) {
   if (user.role === "owner") return ["TRUE", []];
-  if (user.role === "manager") return ["COALESCE(c.manager_id,a.standalone_manager_id)=$1", [user.id]];
+  if (user.role === "manager") return ["(COALESCE(c.manager_id,a.standalone_manager_id)=$1 OR EXISTS(SELECT 1 FROM legalflow.task_crew tc WHERE tc.assignment_id=a.id AND tc.user_id=$1))", [user.id]];
   return ["EXISTS(SELECT 1 FROM legalflow.task_crew tc WHERE tc.assignment_id=a.id AND tc.user_id=$1)", [user.id]];
 }
 taskboard.get("/state", async (req, res) => {
@@ -229,6 +230,17 @@ taskboard.get("/state", async (req, res) => {
       [...values, missingCaseIds],
     );
     cases.push(...linked.rows);
+    if (u.role === "manager") {
+      const assigned = await pool.query(
+        `SELECT DISTINCT c.id,c.number,c.manager_id,
+          jsonb_build_object('residentAddress',c.data->>'residentAddress','address',c.data->>'address',
+          'city',c.data->>'city','state',c.data->>'state','zip',c.data->>'zip',
+          'county',c.data->>'county','serviceDate',c.data->>'serviceDate','serviceTime',c.data->>'serviceTime') AS data
+          FROM legalflow.cases c JOIN legalflow.task_assignments a ON a.case_id=c.id
+          JOIN legalflow.task_crew tc ON tc.assignment_id=a.id
+          WHERE tc.user_id=$1 AND c.id=ANY($2::text[])`, [u.id, missingCaseIds]);
+      cases.push(...assigned.rows);
+    }
   }
   const people = (
     await pool.query(
@@ -281,11 +293,16 @@ taskboard.get("/state", async (req, res) => {
   const managers = office(u)
     ? (
         await pool.query(
-          "SELECT id,name FROM legalflow.users WHERE role IN ('owner','manager') AND status='Active' AND deleted_at IS NULL",
+          "SELECT id,name,role FROM legalflow.users WHERE role IN ('owner','manager') AND status='Active' AND deleted_at IS NULL",
         )
       ).rows
     : [];
+  const assignableOffice = office(u) ? (await Promise.all(managers.map(async m => {
+    const account = await findUser(m.id);
+    return account && can(account, "cases.details") ? m : null;
+  }))).filter(Boolean) : [];
   res.json({
+    assignableOffice,
     jobs: jobs.map(({ data: { onsiteTimes, duties, chatGrants, ...jobData }, ...j }) => ({
       ...jobData,
       duties: office(u) || jobData.leadId===u.id ? duties : Object.fromEntries(Object.entries(duties??{}).filter(([,d])=>d.member===u.id)),
@@ -569,17 +586,15 @@ async function saveJob(req, key) {
         "Finish active case timers before changing the assigned crew.",
       );
     for (const member of [...new Set(v.crew)]) {
-      if (!old?.crew.includes(member)) await requireAssignable(db, member);
-      assert(
-        (
-          await db.query(
-            "SELECT 1 FROM legalflow.users u JOIN legalflow.crew_profiles p ON p.user_id=u.id WHERE u.id=$1 AND u.status='Active' AND u.deleted_at IS NULL",
-            [member],
-          )
-        ).rowCount,
-        422,
-        "Select active crew accounts.",
-      );
+      const account = await findUser(member, db);
+      assert(account?.status === "Active", 422, "Select an active crew or office account.");
+      if (account.role === "crew") {
+        const profile = (await db.query("SELECT 1 FROM legalflow.crew_profiles WHERE user_id=$1", [member])).rowCount;
+        assert(profile, 422, "Crew profile not found.");
+        if (!old?.crew.includes(member)) await requireAssignable(db, member);
+      } else {
+        assert(["owner", "manager"].includes(account.role) && can(account, "cases.details"), 422, "Office assignees need Task Board access.");
+      }
     }
     assert(
       !v.crew.length || v.crew.includes(v.leadId),
@@ -769,8 +784,15 @@ taskboard.post(["/assignments/from-cases", "/assignments/from-cases/preview"], a
        AND ($3::text[] IS NULL OR u.id=ANY($3::text[])) ORDER BY u.name,u.id`,
       [req.user.role === "owner", req.user.id, selected],
     )).rows;
+    const officeAccounts = async (selected = null) => {
+      const rows = (await db.query("SELECT id,name FROM legalflow.users WHERE role IN ('owner','manager') AND status='Active' AND deleted_at IS NULL AND ($1::text[] IS NULL OR id=ANY($1)) ORDER BY name", [selected])).rows;
+      return (await Promise.all(rows.map(async row => {
+        const account = await findUser(row.id, db);
+        return account && can(account, "cases.details") ? row : null;
+      }))).filter(Boolean);
+    };
     if (preview) return {
-      crew: await activeCrew(),
+      crew: [...await activeCrew(), ...await officeAccounts()],
       cases: cases.map(c => ({
         id: c.id, number: c.number,
         address: [c.data.residentAddress?.trim() || c.data.address?.trim(), c.data.city, c.data.state, c.data.zip].filter(Boolean).join(", "),
@@ -784,7 +806,7 @@ taskboard.post(["/assignments/from-cases", "/assignments/from-cases/preview"], a
     const overrides = new Map(details?.overrides.map(row => [row.caseId, row]));
     if (details) {
       assert(!crew.length ? !details.leadId : crew.includes(details.leadId), 422, "Choose a lead from the assigned crew.");
-      assert(!crew.length || (await activeCrew(crew)).length === crew.length, 422, "Select active crew available to you.");
+      assert(!crew.length || (await activeCrew(crew)).length + (await officeAccounts(crew)).length === crew.length, 422, "Select active crew available to you.");
       assert([...overrides.keys()].every(key => ids.includes(key)), 422, "An override must belong to a selected case.");
     }
     const assignments = [];
