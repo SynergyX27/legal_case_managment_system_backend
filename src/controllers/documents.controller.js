@@ -122,6 +122,12 @@ export async function upload(req, res) {
     422,
     "Supported files: PDF, images, MP4/MOV, MP3/WAV/M4A/AAC/OGG audio, Word, Excel, TXT and CSV",
   );
+  const collectionId = caseId
+    ? req.body.collectionId ||
+      (["image", "video"].includes(kindPlaceholder(mime))
+        ? "other-visuals"
+        : "general-docs")
+    : null;
   const storageStatus = await dropbox.connectionStatus();
   assert(
     storageStatus.connected,
@@ -143,6 +149,7 @@ export async function upload(req, res) {
     assert(
       existing.uploaded_by === req.user.id &&
         existing.case_id === caseId &&
+        (existing.collection_id || null) === collectionId &&
         (existing.company_folder_id || null) === companyFolderId &&
         (!existing.upload_hash || existing.upload_hash === uploadHash),
       409,
@@ -157,12 +164,6 @@ export async function upload(req, res) {
       await collectionAccess(req.user, existing.collection_id, pool);
     if (existing.state === "ready") return res.json(documentView(existing));
   }
-  const collectionId = caseId
-    ? req.body.collectionId ||
-      (["image", "video"].includes(kindPlaceholder(mime))
-        ? "other-visuals"
-        : "general-docs")
-    : null;
   if (collectionId)
     assert(
       (
