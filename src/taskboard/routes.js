@@ -255,8 +255,25 @@ taskboard.get("/state", async (req, res) => {
   const jobIds = jobs.map((j) => j.id);
   const times = (
     await pool.query(
-      `SELECT t.* FROM legalflow.task_time t WHERE ${u.role === "owner" ? "TRUE" : u.role === "crew" ? "t.user_id=$1" : "(t.assignment_id=ANY($2::text[]) OR EXISTS(SELECT 1 FROM legalflow.crew_profiles p WHERE p.user_id=t.user_id AND p.manager_id=$1))"} ORDER BY t.started_at DESC LIMIT 3000`,
-      u.role === "owner" ? [] : u.role === "crew" ? [u.id] : [u.id, jobIds],
+      `SELECT t.*, CASE WHEN t.assignment_id IS NOT NULL THEN
+          COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id)
+        ELSE d.approver END AS "attendance_approver"
+       FROM legalflow.task_time t
+       LEFT JOIN legalflow.task_assignments a ON a.id=t.assignment_id
+       LEFT JOIN legalflow.cases c ON c.id=a.case_id
+       LEFT JOIN LATERAL (
+         SELECT CASE WHEN count(*) > 0 AND count(DISTINCT COALESCE(s.data->>'attendanceManagerId',sc.manager_id,s.standalone_manager_id))=1
+           AND count(COALESCE(s.data->>'attendanceManagerId',sc.manager_id,s.standalone_manager_id))=count(*)
+           THEN min(COALESCE(s.data->>'attendanceManagerId',sc.manager_id,s.standalone_manager_id)) END AS approver
+         FROM legalflow.task_time ct JOIN legalflow.task_assignments s ON s.id=ct.assignment_id
+         LEFT JOIN legalflow.cases sc ON sc.id=s.case_id
+         WHERE ct.user_id=t.user_id AND ct.started_at<COALESCE(t.ended_at,now())
+           AND COALESCE(ct.ended_at,now())>t.started_at
+       ) d ON t.assignment_id IS NULL
+       WHERE ${u.role === "owner" ? "TRUE" : u.role === "crew" ? "t.user_id=$1" :
+         "COALESCE(CASE WHEN t.assignment_id IS NOT NULL THEN COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) ELSE d.approver END,'')=$1"}
+       ORDER BY t.started_at DESC LIMIT 3000`,
+      u.role === "owner" ? [] : [u.id],
     )
   ).rows;
   const updates = (
@@ -1435,10 +1452,10 @@ taskboard.post("/time/:id/review", async (req, res) => {
     ).rows[0];
     if (t.assignment_id) {
       const service = (await db.query("SELECT COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) AS approver FROM legalflow.task_assignments a LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE a.id=$1", [t.assignment_id])).rows[0];
-      assert(req.user.role === "owner" || (req.user.role === "manager" && service?.approver === req.user.id), 403, "Only the service attendance manager or owner can approve these hours.");
+      assert(req.user.role === "manager" && service?.approver === req.user.id, 403, "Only the assigned service attendance manager can approve these hours.");
     } else {
       const approvers = (await db.query("SELECT DISTINCT COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) AS approver FROM legalflow.task_time t JOIN legalflow.task_assignments a ON a.id=t.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE t.user_id=$1 AND t.started_at<$3 AND COALESCE(t.ended_at,now())>$2", [t.user_id,t.started_at,t.ended_at || new Date()])).rows;
-      assert(req.user.role === "owner" || (req.user.role === "manager" && approvers.length > 0 && approvers.every(a => a.approver === req.user.id)), 403, "Day attendance with multiple or no service approvers must be reviewed by the owner.");
+      assert(req.user.role === "manager" && approvers.length > 0 && approvers.every(a => a.approver === req.user.id), 403, "Only the responsible attendance manager can approve this day. Days with multiple or no service managers need separate review.");
     }
     assert(
       t.ended_at,
