@@ -905,6 +905,13 @@ taskboard.get("/assignments/:id/service-invoice-preview", async (req, res) => {
         ORDER BY t.id`, [a.id, a.case_id],
     );
     assert(services.some(service => service.id === a.id), 422, "Complete this service before creating its invoice.");
+    for (const service of services) {
+      const lead=service.data.leadId;
+      assert(lead,422,"Assign a service lead before invoicing.");
+      const required=await db.query("SELECT DISTINCT service_phase FROM legalflow.task_files WHERE assignment_id=$1 AND uploaded_by=$2 AND state='ready' AND service_phase IS NOT NULL",[service.id,lead]);
+      const phases=new Set(required.rows.map(r=>r.service_phase));
+      assert(phases.has("before") && phases.has("after"),422,"The assigned lead must upload before and after service photos before invoicing " + service.data.title + ".");
+    }
     const fileRows = await db.query(
       "SELECT assignment_id,work_item_id::text AS item,photo_phase FROM legalflow.task_files WHERE assignment_id=ANY($1::text[]) AND state='ready' AND work_item_id IS NOT NULL",
       [services.map(service => service.id)],
@@ -956,6 +963,13 @@ taskboard.post("/assignments/:id/service-invoice", async (req, res) => {
         ORDER BY t.id FOR UPDATE OF t`, [a.id, a.case_id],
     );
     assert(services.some(service => service.id === a.id), 422, "Complete this service before creating its invoice.");
+    for (const service of services) {
+      const lead=service.data.leadId;
+      assert(lead,422,"Assign a service lead before invoicing.");
+      const required=await db.query("SELECT DISTINCT service_phase FROM legalflow.task_files WHERE assignment_id=$1 AND uploaded_by=$2 AND state='ready' AND service_phase IS NOT NULL",[service.id,lead]);
+      const phases=new Set(required.rows.map(r=>r.service_phase));
+      assert(phases.has("before") && phases.has("after"),422,"The assigned lead must upload before and after service photos before invoicing " + service.data.title + ".");
+    }
     const fileRows = await db.query(
       "SELECT assignment_id,work_item_id::text AS item,photo_phase FROM legalflow.task_files WHERE assignment_id=ANY($1::text[]) AND state='ready' AND work_item_id IS NOT NULL",
       [services.map(service => service.id)],
@@ -1188,6 +1202,14 @@ taskboard.post("/assignments/:id/update", async (req, res) => {
       changes.checklist = v.checklist;
     }
     if (v.submit) {
+      assert(req.user.role === "crew" && a.data.leadId === req.user.id && a.crew.includes(req.user.id), 403,
+        "Only the assigned service lead can submit work for review.");
+      assert(a.data.reviewState !== "Pending review",409,"This service is already awaiting review.");
+      const photos = await db.query(
+        "SELECT service_phase FROM legalflow.task_files WHERE assignment_id=$1 AND uploaded_by=$2 AND state='ready' AND service_phase IS NOT NULL",
+        [a.id, a.data.leadId]);
+      const phases = new Set(photos.rows.map(p=>p.service_phase));
+      assert(phases.has("before") && phases.has("after"),422,"The assignment lead must upload both service photos before submitting.");
       if (req.user.role==="crew") {
         const standingData=await standing(db,req.user,req.user.id);
         assert(!standingData.violations.length,409,"Resolve your restrictions before submitting work.");
@@ -1382,6 +1404,10 @@ taskboard.post("/clock", async (req, res) => {
         "Resume your working day before starting case work.",
       );
       if (!day) await create(null);
+      if (a.data.leadId === req.user.id) {
+        const before = await db.query("SELECT 1 FROM legalflow.task_files WHERE assignment_id=$1 AND uploaded_by=$2 AND service_phase='before' AND state='ready' LIMIT 1",[a.id,req.user.id]);
+        assert(before.rowCount,422,"Upload the service before photo before starting the assignment timer.");
+      }
       await create(a.id);
     }
     if (["break", "resume"].includes(v.action)) {
@@ -1414,6 +1440,11 @@ taskboard.post("/clock", async (req, res) => {
     }
     if (v.action === "case-finish") {
       assert(job, 409, "No case timer is running.");
+      const a=await assignment(db,req.user,job.assignment_id);
+      if(a.data.leadId===req.user.id) {
+        const after=await db.query("SELECT 1 FROM legalflow.task_files WHERE assignment_id=$1 AND uploaded_by=$2 AND service_phase='after' AND state='ready' LIMIT 1",[a.id,req.user.id]);
+        assert(after.rowCount,422,"Upload the service after photo before finishing the assignment timer.");
+      }
       await close(job);
     }
     if (v.action === "day-finish") {
@@ -1423,7 +1454,14 @@ taskboard.post("/clock", async (req, res) => {
         409,
         "A case timer is still running. Confirm Finish case and clock out to close both clocks.",
       );
-      if (job) await close(job);
+      if (job) {
+        const a=await assignment(db,req.user,job.assignment_id);
+        if(a.data.leadId===req.user.id) {
+          const after=await db.query("SELECT 1 FROM legalflow.task_files WHERE assignment_id=$1 AND uploaded_by=$2 AND service_phase='after' AND state='ready' LIMIT 1",[a.id,req.user.id]);
+          assert(after.rowCount,422,"Upload the service after photo before clocking out.");
+        }
+        await close(job);
+      }
       await close(day);
     }
     await audit(db, req.user, req.user.id, "Clock: " + v.action, null, {
@@ -1650,8 +1688,10 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
     .object({
       assignmentId: str.optional(), profileId: str.optional(),
       dutyKind: propertyTask.optional(), lockCount: z.coerce.number().int().min(0).max(9999).optional(),
+      servicePhase: z.enum(["before","after"]).optional(),
       workItemId: z.string().uuid().optional(), phase: z.enum(["before", "after"]).optional(),
-    }).refine(x => x.workItemId || x.phase ? !!(x.assignmentId && x.workItemId && x.phase) : true)
+    }).refine(x => !x.servicePhase || (x.assignmentId && !x.workItemId && !x.phase && !x.dutyKind), "Choose only one photo category.")
+    .refine(x => x.workItemId || x.phase ? !!(x.assignmentId && x.workItemId && x.phase) : true)
     .refine(
       (x) => !!x.assignmentId !== !!x.profileId,
       "Choose an assignment or crew profile.",
@@ -1675,15 +1715,24 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
     caseId = null,
     complete = false;
   if (v.dutyKind) assert(v.assignmentId && !v.workItemId && (v.dutyKind!=="LOC" || v.lockCount!=null),422,"Choose an assignment and enter a lock count for LOC.");
-  if (v.workItemId || v.dutyKind) assert(mime.startsWith("image/"), 422, "Before and after evidence must be photos.");
+  if (v.workItemId || v.dutyKind || v.servicePhase) assert(mime.startsWith("image/"), 422, "Before and after evidence must be photos.");
   const hash = createHash("sha256")
     .update(v.dutyKind ? req.user.id+":"+v.dutyKind+":" : "")
+    .update(v.servicePhase ? req.user.id + ":service:" + v.servicePhase + ":" : "")
     .update(v.workItemId ? v.workItemId + ":" + v.phase + ":" : "")
     .update(req.file.buffer).digest("hex");
   await transaction(async (db) => {
     if (v.assignmentId) {
       const a = await assignment(db, req.user, v.assignmentId);
       caseId = a.case_id;
+      if(v.servicePhase) {
+        assert(req.user.role==="crew" && a.data.leadId===req.user.id && a.crew.includes(req.user.id),403,"Only the assigned lead can upload required service photos.");
+        assert(!["Completed","Cancelled"].includes(a.data.status),409,"This service is closed.");
+        if(v.servicePhase==="after") {
+          const started=await db.query("SELECT 1 FROM legalflow.task_time WHERE assignment_id=$1 AND user_id=$2 LIMIT 1",[a.id,req.user.id]);
+          assert(started.rowCount,422,"Start the assignment before uploading the after photo.");
+        }
+      }
       if(v.dutyKind){
         assert(a.data.duties?.[v.dutyKind]?.member===req.user.id && !isEditLocked(a.data) && a.data.status!=="Cancelled",403,"This task is unavailable.");
 
@@ -1712,7 +1761,7 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
       "/" +
       req.file.originalname.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 180);
     await db.query(
-      "INSERT INTO legalflow.task_files(id,assignment_id,profile_id,name,mime,bytes,dropbox_path,upload_hash,uploaded_by,work_item_id,photo_phase) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+      "INSERT INTO legalflow.task_files(id,assignment_id,profile_id,name,mime,bytes,dropbox_path,upload_hash,uploaded_by,work_item_id,photo_phase,service_phase) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
       [
         key,
         v.assignmentId || null,
@@ -1725,6 +1774,7 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
         req.user.id,
         v.workItemId ?? null,
         v.phase ?? null,
+        v.servicePhase ?? null,
       ],
     );
   });
@@ -1836,7 +1886,7 @@ taskboard.get("/files", async (req, res) => {
     ).rows[0].total;
     const rows = (
       await db.query(
-        `SELECT id,assignment_id,profile_id,name,mime,bytes,at,work_item_id,photo_phase FROM legalflow.task_files WHERE ${column}=$1 AND state='ready' ORDER BY at DESC,id DESC LIMIT 60 OFFSET $2`,
+        `SELECT id,assignment_id,profile_id,name,mime,bytes,at,work_item_id,photo_phase,service_phase,uploaded_by FROM legalflow.task_files WHERE ${column}=$1 AND state='ready' ORDER BY at DESC,id DESC LIMIT 60 OFFSET $2`,
         [key, v.offset],
       )
     ).rows;
