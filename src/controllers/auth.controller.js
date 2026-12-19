@@ -26,7 +26,7 @@ export async function createUserRecord(input, actor = null) {
     await db.query(
       "SELECT pg_advisory_xact_lock(hashtext('legalflow-user-access'))",
     );
-    if (data.role === "staff") {
+    if (data.role === "staff" && data.managerId) {
       assert(data.managerId, 422, "Assign this staff member to a manager");
       assert(
         (
@@ -92,7 +92,7 @@ export async function createUserRecord(input, actor = null) {
         clientId,
         data.phone,
         data.title,
-        data.role === "staff" ? data.managerId : null,
+        data.role === "staff" ? data.managerId || null : null,
       ],
     );
     await db.query(

@@ -24,6 +24,7 @@ export async function preview(req, res) {
     .object({
       clientId: z.string().optional(),
       staffId: z.string().optional(),
+      managerId: z.string().optional(),
       status: z.string().optional(),
       custom: z.record(z.any()).optional(),
     })
@@ -154,12 +155,7 @@ export async function bulkUpdate(req, res) {
           403,
           "Only the owner can change primary staff and manager assignments",
         );
-        const staff = (
-          await db.query("SELECT manager_id FROM legalflow.users WHERE id=$1", [
-            v.patch.staffId,
-          ])
-        ).rows[0];
-        team = { staffId: v.patch.staffId, managerId: staff?.manager_id || "" };
+        team = { staffId: v.patch.staffId };
       }
       await saveCase(db, user, {
         ...old.data,

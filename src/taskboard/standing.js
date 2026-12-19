@@ -8,7 +8,7 @@ import {summary} from "./field-reports.js";
 export {standingState} from "./standing-policy.js";
 async function access(db,user,member,write=false){
  const p=(await db.query("SELECT p.manager_id,u.status FROM legalflow.crew_profiles p JOIN legalflow.users u ON u.id=p.user_id WHERE p.user_id=$1 AND u.deleted_at IS NULL",[member])).rows[0];
- assert(p && (user.role==="owner" || user.role==="manager"&&p.manager_id===user.id || !write&&user.role==="crew"&&user.id===member),403,"Crew standing access unavailable.");
+ assert(p && (user.role==="owner" || user.role==="manager"&&(p.manager_id===user.id || !!(await db.query("SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE tc.user_id=$1 AND COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id)=$2 LIMIT 1",[member,user.id])).rowCount) || !write&&user.role==="crew"&&user.id===member),403,"Crew standing access unavailable.");
  return p;
 }
 async function event(db,member,kind,amount,reason,actor=null,category=null,requirements=[]){
@@ -20,7 +20,7 @@ async function event(db,member,kind,amount,reason,actor=null,category=null,requi
 async function notify(db,member,message){
  await db.query("INSERT INTO legalflow.notifications(id,user_id,kind,text,link) VALUES($1,$2,'crew-standing',$3,'/task-board')",[randomUUID(),member,message]);
  await db.query("INSERT INTO legalflow.crew_standing_events(id,member,kind,reason) VALUES($1,$2,'notice',$3)",[randomUUID(),member,message]);
- const manager=(await db.query("SELECT manager_id FROM legalflow.crew_profiles WHERE user_id=$1",[member])).rows[0]?.manager_id;
+ const manager=(await db.query("SELECT COALESCE((SELECT COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE tc.user_id=$1 ORDER BY a.updated_at DESC LIMIT 1),p.manager_id) AS manager_id FROM legalflow.crew_profiles p WHERE p.user_id=$1",[member])).rows[0]?.manager_id;
  if(!manager||manager===member)return;
  const pair=[member,manager].sort().join(":");
  const conversation=(await db.query("INSERT INTO legalflow.conversations(id,pair) VALUES($1,$2) ON CONFLICT(pair) DO UPDATE SET pair=excluded.pair RETURNING id",[randomUUID(),pair])).rows[0].id;

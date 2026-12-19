@@ -159,33 +159,12 @@ export function prepareImport(
         ["id", "name", "username", "email"],
         "staff member",
       );
-      assert(
-        user.role !== "manager" || staff.manager_id === user.id,
-        403,
-        "Choose staff assigned to your team",
+      const manager = user.role === "manager" ? user : resolve(
+        raw.managerId || defaults.managerId || staff.manager_id,
+        users.filter(u => u.role === "manager" && u.status === "Active"),
+        ["id", "name", "username", "email"], "manager",
       );
-      const manager = users.find(
-        (u) =>
-          u.id === staff.manager_id &&
-          u.role === "manager" &&
-          u.status === "Active",
-      );
-      assert(
-        manager,
-        422,
-        "Assign an active manager to this staff member in People & access",
-      );
-      if (raw.managerId)
-        assert(
-          resolve(
-            raw.managerId,
-            users,
-            ["id", "name", "username", "email"],
-            "manager",
-          ).id === manager.id,
-          422,
-          "The manager must match the staff member’s team",
-        );
+      assert(user.role !== "manager" || manager.id === user.id, 403, "Select yourself as case manager");
       const record = Object.fromEntries(
         Object.entries(raw)
           .filter(([k]) => k !== "rowNumber")

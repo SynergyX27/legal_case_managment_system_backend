@@ -53,8 +53,8 @@ export async function updateUser(req, res) {
       "Another account already uses this email address",
     );
     const managerId =
-      v.role === "staff" ? (v.managerId ?? old.manager_id ?? "") : null;
-    if (v.role === "staff") {
+      v.role === "staff" ? (v.managerId ?? old.manager_id) || null : null;
+    if (v.role === "staff" && managerId) {
       assert(managerId, 422, "Assign this staff member to a manager");
       assert(
         (
@@ -171,14 +171,6 @@ export async function updateUser(req, res) {
           "UPDATE legalflow.clients SET data=data || CASE WHEN lower(data->>'email')=lower($2) THEN jsonb_build_object('email',$3::text,'phone',$4::text) ELSE '{}'::jsonb END WHERE id=$1",
           [old.client_id, old.email, email, phone],
         );
-    }
-    if (v.role === "staff" && managerId !== old.manager_id) {
-      // Move existing cases with the staff member, preserving the required team relationship.
-      await db.query(
-        "UPDATE legalflow.cases SET manager_id=$2,data=jsonb_set(data,'{managerId}',to_jsonb($2::text)),updated_at=now() WHERE staff_id=$1",
-        [id, managerId],
-      );
-      await audit(db, req.user, "staff.manager-assigned", id);
     }
     if (hash || old.role !== v.role || old.status !== v.status)
       await db.query("DELETE FROM legalflow.mobile_sessions WHERE user_id=$1", [

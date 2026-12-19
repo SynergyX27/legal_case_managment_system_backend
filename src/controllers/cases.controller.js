@@ -43,7 +43,7 @@ export async function saveCase(db, user, input, metadata = {}) {
   if (old) await accessibleCase(req.user, v.id, db, { write: true });
   if (!old && req.user.role === "staff") {
     v.staffId = req.user.id;
-    v.managerId = req.user.manager_id || "";
+    // A staff creator remains assigned; the case manager is selected independently.
   }
   if (old) {
     assert(

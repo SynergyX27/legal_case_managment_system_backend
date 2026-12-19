@@ -48,7 +48,7 @@ const profileSchema = z.object({
     .max(60)
     .regex(/^[a-zA-Z0-9._-]+$/),
   password: z.string().min(10).max(128),
-  managerId: str,
+  managerId: str.optional(),
   arrangement: z.enum(["Individual", "Own crew lead", "Office crew lead"]),
   area: z.string().max(500),
 });
@@ -62,6 +62,7 @@ const editDeadline = (hours) => new Date(Date.now() + hours * 3600000).toISOStri
 const jobSchema = z.object({
   editWindowHours: z.number().refine(hours => editWindowHours.includes(hours), "Choose an assignment edit window.").optional(),
   caseId: str.nullable(),
+  attendanceManagerId: str.optional(),
   location: z.object({
     clientId: str,
     community: str,
@@ -147,7 +148,10 @@ async function profileAccess(db, u, key, write = false) {
   ).rows[0];
   assert(row, 404, "Crew profile not found.");
   assert(
-    u.role === "owner" || row.manager_id === u.id || (!write && key === u.id),
+    u.role === "owner" || (u.role === "manager" && !!(await db.query(
+      "SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE tc.user_id=$1 AND COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id)=$2 LIMIT 1",
+      [key,u.id],
+    )).rowCount) || (!write && key === u.id),
     403,
     "Only this crew member’s attendance manager or the owner can manage this profile.",
   );
@@ -157,7 +161,7 @@ taskboard.use((req, res, next) => {
   assert(req.user.role!=='owner'||isSuper(req.user)||["crew.create","crew.edit","crew.delete"].some((key)=>can(req.user,key)),403,'Task Board access requires a crew account management permission.');
   assert(req.user.role!=='manager'||can(req.user,'cases.details'),403,'Ask the owner to enable case-detail access before using Task Board.');
   const crewAccountRoute = (req.path === "/crew" && req.method === "POST") || (/^\/crew\/[^/]+$/.test(req.path) && ["PATCH", "DELETE"].includes(req.method));
-  if(req.user.role==='manager' && req.method!=='GET' && !crewAccountRoute && !(req.method==='POST' && /^\/assignments\/[^/]+\/(?:private\/[^/]+\/)?messages\/read$/.test(req.path)))assert(can(req.user,'cases.edit'),403,'Your manager account is read-only. Ask the owner to enable case editing before changing Task Board records.');
+  if(req.user.role==='manager' && req.method!=='GET' && !(req.method==='POST' && /^\/time\/[^/]+\/review$/.test(req.path)) && !crewAccountRoute && !(req.method==='POST' && /^\/assignments\/[^/]+\/(?:private\/[^/]+\/)?messages\/read$/.test(req.path)))assert(can(req.user,'cases.edit'),403,'Your manager account is read-only. Ask the owner to enable case editing before changing Task Board records.');
   assert(
     ["owner", "manager", "crew"].includes(req.user.role),
     403,
@@ -178,7 +182,7 @@ taskboard.get("/case-search", async (req, res) => {
   const parameter = "$" + (values.length + 1);
   const clientParameter = "$" + (values.length + 2);
   const { rows } = await pool.query(
-    `SELECT c.id, c.client_id AS "clientId", c.number, c.data->>'tenant' AS tenant,
+    `SELECT c.id, c.manager_id AS "managerId", c.client_id AS "clientId", c.number, c.data->>'tenant' AS tenant,
             coalesce(nullif(btrim(c.data->>'residentAddress'), ''), nullif(btrim(c.data->>'address'), ''), '') AS address, c.data->>'ref' AS ref,
             c.data->>'serviceDate' AS date, c.data->>'serviceTime' AS time
        FROM legalflow.cases c
@@ -196,7 +200,7 @@ taskboard.get("/case-search", async (req, res) => {
 });
 function assignmentScope(user) {
   if (user.role === "owner") return ["TRUE", []];
-  if (user.role === "manager") return ["(COALESCE(c.manager_id,a.standalone_manager_id)=$1 OR EXISTS(SELECT 1 FROM legalflow.task_crew tc WHERE tc.assignment_id=a.id AND tc.user_id=$1))", [user.id]];
+  if (user.role === "manager") return ["(COALESCE(c.manager_id,a.standalone_manager_id)=$1 OR a.data->>'attendanceManagerId'=$1 OR EXISTS(SELECT 1 FROM legalflow.task_crew tc WHERE tc.assignment_id=a.id AND tc.user_id=$1))", [user.id]];
   return ["EXISTS(SELECT 1 FROM legalflow.task_crew tc WHERE tc.assignment_id=a.id AND tc.user_id=$1)", [user.id]];
 }
 taskboard.get("/state", async (req, res) => {
@@ -244,7 +248,7 @@ taskboard.get("/state", async (req, res) => {
   }
   const people = (
     await pool.query(
-      `SELECT u.id,u.name,u.email,u.phone,u.username,u.status,u.avatar_version AS "avatarVersion",p.manager_id,p.data FROM legalflow.users u JOIN legalflow.crew_profiles p ON p.user_id=u.id WHERE u.deleted_at IS NULL AND ${u.role === "owner" ? "TRUE" : u.role === "manager" ? "(p.manager_id=$1 OR EXISTS(SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE tc.user_id=u.id AND COALESCE(c.manager_id,a.standalone_manager_id)=$1))" : "u.id=$1"} ORDER BY u.name`,
+      `SELECT u.id,u.name,u.email,u.phone,u.username,u.status,u.avatar_version AS "avatarVersion",p.manager_id,p.data FROM legalflow.users u JOIN legalflow.crew_profiles p ON p.user_id=u.id WHERE u.deleted_at IS NULL AND ${u.role === "owner" ? "TRUE" : u.role === "manager" ? "(p.manager_id=$1 OR EXISTS(SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE tc.user_id=u.id AND (COALESCE(c.manager_id,a.standalone_manager_id)=$1 OR a.data->>'attendanceManagerId'=$1)))" : "u.id=$1"} ORDER BY u.name`,
       u.role === "owner" ? [] : [u.id],
     )
   ).rows;
@@ -315,6 +319,7 @@ taskboard.get("/state", async (req, res) => {
       id: j.id,
       caseId: j.case_id,
       managerId: j.standalone_manager_id,
+      attendanceManagerId: jobData.attendanceManagerId || j.standalone_manager_id || cases.find(c => c.id === j.case_id)?.manager_id,
       serviceInvoiceId: office(u) && ["invoices.view", "invoices.create", "invoices.edit", "invoices.delete"].some(permission => can(u, permission)) ? j.service_invoice_id : undefined,
       version: j.version,
       crew: office(u)||jobData.leadId===u.id?j.crew:[u.id],
@@ -365,24 +370,11 @@ taskboard.post("/crew", async (req, res) => {
   assert(office(req.user), 403, "Only the office can add crew accounts.");
   assert(can(req.user, "crew.create"), 403, "Crew creation permission required.");
   const v = profileSchema.parse(req.body);
-  assert(
-    req.user.role === "owner" || v.managerId === req.user.id,
-    403,
-    "Choose yourself as the attendance manager, or ask the owner to assign another manager.",
-  );
+
   const hash = await hashPassword(v.password);
   const key = id();
   await transaction(async (db) => {
-    assert(
-      (
-        await db.query(
-          "SELECT 1 FROM legalflow.users WHERE id=$1 AND role IN ('owner','manager') AND status='Active'",
-          [v.managerId],
-        )
-      ).rowCount,
-      422,
-      "Select an active attendance manager.",
-    );
+
     await db.query(
       "INSERT INTO legalflow.users(id,name,email,username,password_hash,role,phone,status) VALUES($1,$2,$3,$4,$5,'crew',$6,'Active')",
       [key, v.name, v.email, v.username, hash, v.phone],
@@ -391,7 +383,7 @@ taskboard.post("/crew", async (req, res) => {
       "INSERT INTO legalflow.crew_profiles(user_id,manager_id,data) VALUES($1,$2,$3)",
       [
         key,
-        v.managerId,
+        v.managerId ?? null,
         { arrangement: v.arrangement, area: v.area, onboarding: {} },
       ],
     );
@@ -426,7 +418,7 @@ taskboard.patch("/crew/:id", async (req, res) => {
       req.params.id,
     ]);
     const p = await profileAccess(db, req.user, req.params.id);
-    const admin = req.user.role === "owner" || p.manager_id === req.user.id;
+    const admin = req.user.role === "owner" || req.user.role === "manager";
     const accountFields = ["name", "email", "username", "password", "status", "managerId", "arrangement"];
     const changesAccount = accountFields.some((key) => v[key] !== undefined);
     if (changesAccount) assert(can(req.user, "crew.edit"), 403, "Crew editing permission required.");
@@ -438,23 +430,7 @@ taskboard.patch("/crew/:id", async (req, res) => {
       403,
       "Only office reviewers can change account status, manager or performance.",
     );
-    if (v.managerId) {
-      assert(
-        req.user.role === "owner",
-        403,
-        "Ask the owner to change the attendance manager.",
-      );
-      assert(
-        (
-          await db.query(
-            "SELECT 1 FROM legalflow.users WHERE id=$1 AND role IN ('owner','manager') AND status='Active'",
-            [v.managerId],
-          )
-        ).rowCount,
-        422,
-        "Choose an active attendance manager.",
-      );
-    }
+    if (v.managerId) assert(v.managerId === p.manager_id, 422, "Select the attendance manager on the service.");
     if (v.email) assert(!(await db.query("SELECT 1 FROM legalflow.users WHERE lower(email)=lower($1) AND id<>$2", [v.email, p.user_id])).rowCount, 409, "Another account already uses this email address.");
     if (v.username) assert(!(await db.query("SELECT 1 FROM legalflow.users WHERE lower(username)=lower($1) AND id<>$2", [v.username, p.user_id])).rowCount, 409, "Another account already uses this username.");
     if (v.status === "Inactive")
@@ -620,7 +596,11 @@ async function saveJob(req, key) {
       assert(v.workItems === undefined || (await db.query("SELECT $1::jsonb = $2::jsonb AS same", [JSON.stringify(v.workItems), JSON.stringify(old.data.workItems ?? [])])).rows[0].same, 409,
         "Work items are locked after the service is invoiced.");
     }
+    const attendanceManagerId = v.attendanceManagerId || c.manager_id;
+    const approver = await db.query("SELECT 1 FROM legalflow.users WHERE id=$1 AND role IN ('owner','manager') AND status='Active' AND deleted_at IS NULL", [attendanceManagerId]);
+    assert(approver.rowCount, 422, "Select an active attendance manager for this service.");
     const { caseId, crew, version, ...data } = v;
+    data.attendanceManagerId = attendanceManagerId;
     if (data.status === "Completed" && old?.data.status !== "Completed") {
       data.editUntil = editDeadline(data.editWindowHours ?? old?.data.editWindowHours ?? defaultEditWindowHours);
     } else if (old?.data.status === "Completed" && data.status !== "Completed") {
@@ -821,6 +801,7 @@ taskboard.post(["/assignments/from-cases", "/assignments/from-cases/preview"], a
       const caseDate = date.safeParse(c.data.serviceDate).data;
       assert(!details || override || caseDate, 422, "Choose a date for case " + c.number + ".");
       const data = {
+        attendanceManagerId: c.manager_id,
         title: details?.title ?? (c.data.type || c.data.title || "Case service"),
         date: override?.date ?? caseDate ?? fallbackDate,
         time: override?.time ?? (time.safeParse(c.data.serviceTime).data || "09:00"),
@@ -1452,8 +1433,13 @@ taskboard.post("/time/:id/review", async (req, res) => {
         [t.id],
       )
     ).rows[0];
-    if (t.assignment_id) await assignment(db, req.user, t.assignment_id, true);
-    else await profileAccess(db, req.user, t.user_id, true);
+    if (t.assignment_id) {
+      const service = (await db.query("SELECT COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) AS approver FROM legalflow.task_assignments a LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE a.id=$1", [t.assignment_id])).rows[0];
+      assert(req.user.role === "owner" || (req.user.role === "manager" && service?.approver === req.user.id), 403, "Only the service attendance manager or owner can approve these hours.");
+    } else {
+      const approvers = (await db.query("SELECT DISTINCT COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) AS approver FROM legalflow.task_time t JOIN legalflow.task_assignments a ON a.id=t.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE t.user_id=$1 AND t.started_at<$3 AND COALESCE(t.ended_at,now())>$2", [t.user_id,t.started_at,t.ended_at || new Date()])).rows;
+      assert(req.user.role === "owner" || (req.user.role === "manager" && approvers.length > 0 && approvers.every(a => a.approver === req.user.id)), 403, "Day attendance with multiple or no service approvers must be reviewed by the owner.");
+    }
     assert(
       t.ended_at,
       409,
