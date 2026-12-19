@@ -1767,7 +1767,7 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
               : "other",
           path,
           req.user.id,
-          v.dutyKind ? v.dutyKind.toLowerCase() : null,
+          v.dutyKind ? v.dutyKind.toLowerCase() : (mime.startsWith("image/") || mime.startsWith("video/") ? "other-visuals" : "general-docs"),
         ],
       );
       await activity(

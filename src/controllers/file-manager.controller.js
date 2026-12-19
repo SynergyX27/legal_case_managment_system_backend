@@ -1,3 +1,4 @@
+import { caseFileAccess, collectionInCase } from "../services/crew-case-files.js";
 import {
   collectionAccess,
   fileEditAccess,
@@ -34,11 +35,11 @@ export async function folders(req, res) {
   res.json({ folders: rows.slice(0, 30), hasMore: rows.length > 30 });
 }
 export async function collections(req, res) {
-  const c = await accessibleCase(req.user, req.params.id);
+  const c = await caseFileAccess(req.user, req.params.id, pool);
   const rows = (
     await pool.query(
-      "SELECT f.*,(SELECT count(*)::int FROM legalflow.documents d WHERE d.case_id=$1 AND d.collection_id=f.id AND d.state='ready' AND ($2::boolean OR d.approval='approved')) AS files,(SELECT count(*)::int FROM legalflow.documents d WHERE d.case_id=$1 AND d.collection_id=f.id AND d.state='ready' AND d.approval='pending' AND $2::boolean) AS pending FROM legalflow.file_collections f ORDER BY f.section,f.position,f.name",
-      [c.id, req.user.role !== "customer"],
+      "SELECT f.*,(SELECT count(*)::int FROM legalflow.documents d WHERE d.case_id=$1 AND d.collection_id=f.id AND d.state='ready' AND ($2::boolean OR d.approval='approved' OR d.uploaded_by=$3)) AS files,(SELECT count(*)::int FROM legalflow.documents d WHERE d.case_id=$1 AND d.collection_id=f.id AND d.state='ready' AND d.approval='pending' AND ($2::boolean OR d.uploaded_by=$3)) AS pending FROM legalflow.file_collections f WHERE f.case_id IS NULL OR f.case_id=$1 ORDER BY f.section,f.position,f.name",
+      [c.id, !["customer","crew"].includes(req.user.role), req.user.role === "crew" ? req.user.id : ""],
     )
   ).rows;
   res.json({
@@ -50,14 +51,14 @@ export async function collections(req, res) {
     },
     collections: rows.filter(
       (f) =>
-        !req.user.role_profile ||
+        req.user.role === "crew" || !req.user.role_profile ||
         can(req.user, "files.legal") ||
         f.section === "visuals",
     ),
   });
 }
 export async function files(req, res) {
-  await accessibleCase(req.user, req.params.id);
+  await caseFileAccess(req.user, req.params.id, pool);
   const v = page
     .extend({
       kind: z
@@ -69,17 +70,18 @@ export async function files(req, res) {
     .parse(req.query);
   const rows = (
     await pool.query(
-      "SELECT d.*,u.name AS uploader FROM legalflow.documents d JOIN legalflow.users u ON u.id=d.uploaded_by WHERE d.case_id=$1 AND d.state='ready' AND ($2='' OR d.collection_id=$2) AND ($3::boolean OR d.approval='approved') AND strpos(lower(d.name),lower($4))>0 AND ($5='' OR d.approval=$5) AND ($7='' OR d.kind=$7) AND ($8::boolean OR EXISTS (SELECT 1 FROM legalflow.file_collections f WHERE f.id=d.collection_id AND f.section='visuals')) ORDER BY d.created_at DESC,d.id LIMIT $9 OFFSET $6",
+      "SELECT d.*,u.name AS uploader FROM legalflow.documents d JOIN legalflow.users u ON u.id=d.uploaded_by WHERE d.case_id=$1 AND d.state='ready' AND ($2='' OR d.collection_id=$2) AND ($3::boolean OR d.approval='approved' OR d.uploaded_by=$10) AND strpos(lower(d.name),lower($4))>0 AND ($5='' OR d.approval=$5) AND ($7='' OR d.kind=$7) AND ($8::boolean OR EXISTS (SELECT 1 FROM legalflow.file_collections f WHERE f.id=d.collection_id AND f.section='visuals')) ORDER BY d.created_at DESC,d.id LIMIT $9 OFFSET $6",
       [
         req.params.id,
         v.collectionId,
-        req.user.role !== "customer",
+        !["customer","crew"].includes(req.user.role),
         v.q,
         v.approval,
         v.offset,
         v.kind,
-        !req.user.role_profile || can(req.user, "files.legal"),
+        req.user.role === "crew" || !req.user.role_profile || can(req.user, "files.legal"),
         v.pageSize + 1,
+        req.user.role === "crew" ? req.user.id : "",
       ],
     )
   ).rows;
@@ -101,6 +103,10 @@ export async function saveCollection(req, res) {
       ? randomUUID()
       : z.string().min(1).max(150).parse(req.params.id);
   await transaction(async (db) => {
+    if (req.params.id !== "new") {
+      const existing = (await db.query("SELECT case_id FROM legalflow.file_collections WHERE id=$1",[id])).rows[0];
+      assert(!existing?.case_id,403,"Case collections cannot be changed globally");
+    }
     await db.query(
       "INSERT INTO legalflow.file_collections(id,name,section) VALUES($1,$2,$3) ON CONFLICT(id) DO UPDATE SET name=$2,section=$3,updated_at=now()",
       [id, v.name, v.section],
@@ -119,6 +125,7 @@ export async function removeCollection(req, res) {
       )
     ).rows[0];
     assert(f, 404, "Collection not found");
+    assert(!f.case_id,403,"Case collections cannot be deleted globally");
     assert(
       !f.code && !["general-docs", "other-visuals"].includes(f.id),
       409,
@@ -197,6 +204,7 @@ export async function updateFiles(req, res) {
         409,
         "A file changed. Refresh the folder before trying again",
       );
+      if (v.action === "move") await collectionInCase(db,v.collectionId,d.case_id);
       await collectionAccess(req.user, d.collection_id, db);
       if (v.action === "move")
         await collectionAccess(req.user, v.collectionId, db);
@@ -283,4 +291,27 @@ export async function reviewQueue(req, res) {
     })),
     hasMore: v.offset + rows.length < Number(rows[0]?.total_groups || 0),
   });
+}
+
+export async function crewFolders(req,res) {
+  const v=page.parse(req.query);
+  assert(req.user.role==="crew",403,"Crew access required");
+  const rows=(await pool.query(`SELECT c.id,c.number,c.data->>'residentName' AS tenant,c.data->>'residentAddress' AS address
+   FROM legalflow.cases c WHERE EXISTS (SELECT 1 FROM legalflow.task_assignments a
+   JOIN legalflow.task_crew tc ON tc.assignment_id=a.id WHERE a.case_id=c.id AND tc.user_id=$1
+   AND a.data->>'status' IS DISTINCT FROM 'Cancelled')
+   AND strpos(lower(concat_ws(' ',c.number,c.data->>'residentName',c.data->>'residentAddress')),lower($2))>0
+   ORDER BY c.created_at DESC,c.id LIMIT 31 OFFSET $3`,[req.user.id,v.q,v.offset])).rows;
+  res.json({folders:rows.slice(0,30),hasMore:rows.length>30});
+}
+export async function crewCollection(req,res) {
+  const v=z.object({name:z.string().trim().min(1).max(100),section:z.enum(["docs","visuals"])}).parse(req.body);
+  assert(req.user.role==="crew",403,"Crew access required");
+  const id=randomUUID();
+  await transaction(async db=>{
+    await caseFileAccess(req.user,req.params.id,db);
+    await db.query("INSERT INTO legalflow.file_collections(id,name,section,case_id,position) VALUES($1,$2,$3,$4,100)",[id,v.name,v.section,req.params.id]);
+    await audit(db,req.user,"file.collection.created",id);
+  });
+  res.status(201).json({ok:true,id});
 }

@@ -101,11 +101,13 @@ api.post("/profile/avatar",avatarUpload.single("file"),avatars.uploadAvatar);
 api.delete("/profile/avatar",avatars.removeAvatar);
 api.get("/profile/avatar/:id",avatars.getAvatar);
 api.use((req,res,next)=>{
- if(req.user.role==='crew' && !req.path.startsWith('/taskboard') && !['/auth/profile','/auth/logout','/auth/password','/mobile/auth/me','/mobile/auth/logout','/workspace','/notifications/read'].includes(req.path)) return res.status(403).json({error:'Your crew account can access assigned work through Task Board. Ask the case manager for help with other records.'});
+ if(req.user.role==='crew' && !(/^\/file-manager\/cases\/[^/]+\/(collections|files)$/.test(req.path) && req.method==='GET') && !(req.path==='/file-manager/folders' && req.method==='GET') && !(/^\/crew-case-files\/[^/]+\/collections$/.test(req.path) && req.method==='POST') && !(req.path==='/documents' && req.method==='POST') && !(/^\/documents\/[^/]+\/(content|thumbnail)$/.test(req.path) && req.method==='GET') && !req.path.startsWith('/taskboard') && !['/auth/profile','/auth/logout','/auth/password','/mobile/auth/me','/mobile/auth/logout','/workspace','/notifications/read'].includes(req.path)) return res.status(403).json({error:'Your crew account can access assigned work through Task Board. Ask the case manager for help with other records.'});
  next();
 });
 api.use('/taskboard',taskboard);
-api.use(permissionPolicy);
+api.get("/file-manager/folders",(req,res,next)=>req.user.role==="crew" ? fileManager.crewFolders(req,res).catch(next) : next());
+api.post("/crew-case-files/:id/collections",fileManager.crewCollection);
+api.use((req,res,next)=>req.user.role==="crew" ? next() : permissionPolicy(req,res,next));
 api.get("/mobile/auth/me", (req, res) => res.json({ user: req.publicUser }));
 api.post("/mobile/auth/logout", mobile.logout);
 api.post("/mobile/integrations/dropbox/connect", mobile.dropboxConnect);
@@ -254,7 +256,10 @@ api.get("/file-manager/cases/:id/files", fileManager.files);
 api.put("/file-manager/collections/:id", fileManager.saveCollection);
 api.delete("/file-manager/collections/:id", fileManager.removeCollection);
 api.patch("/file-manager/files", fileManager.updateFiles);
-api.post("/documents", uploadLimit, upload.single("file"), d.upload);
+api.post("/documents", uploadLimit, upload.single("file"), (req,res,next)=>{
+  if(req.user.role==="crew" && !req.body.caseId) return res.status(403).json({error:"Choose an assigned case"});
+  next();
+}, d.upload);
 api.get("/documents/:id/content", d.content);
 api.get("/documents/:id/thumbnail", d.thumbnail);
 api.delete("/documents/:id", d.remove);

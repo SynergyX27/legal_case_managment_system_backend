@@ -1,7 +1,7 @@
 import { can } from "./access.service.js";
 import { assert } from "../utils/errors.js";
 export async function collectionAccess(u, id, db) {
-  if (!u.role_profile || u.role === "customer" || can(u, "files.legal")) return;
+  if (u.role === "crew" || !u.role_profile || u.role === "customer" || can(u, "files.legal")) return;
   const f = (
     await db.query(
       "SELECT section FROM legalflow.file_collections WHERE id=$1",

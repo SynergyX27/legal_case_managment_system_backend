@@ -1,3 +1,4 @@
+import { caseFileAccess, collectionInCase } from "../services/crew-case-files.js";
 import { createThumbnailCache } from "../services/thumbnail-cache.js";
 import {
   collectionAccess,
@@ -28,7 +29,7 @@ export async function authorizeDocument(u, id, write = false, db = pool) {
     await db.query("SELECT * FROM legalflow.documents WHERE id=$1", [id])
   ).rows[0];
   assert(d, 404, "Document not found");
-  if (d.case_id) await accessibleCase(u, d.case_id, db, { write });
+  if (d.case_id) await caseFileAccess(u, d.case_id, db, { write });
   else {
     owner(u);
     permit(u, "company.manage");
@@ -39,6 +40,7 @@ export async function authorizeDocument(u, id, write = false, db = pool) {
     "Document not found",
   );
   if (d.case_id) {
+    if (u.role === "crew") assert(!write && (d.approval === "approved" || d.uploaded_by === u.id),404,"Document not found");
     await collectionAccess(u, d.collection_id, db);
     if (write) fileEditAccess(u, d);
   }
@@ -74,7 +76,7 @@ const allowed = new Set([
   "text/csv",
 ]);
 async function accessibleUpload(user, caseId, db) {
-  if (caseId) await accessibleCase(user, caseId, db, { write: true });
+  if (caseId) await caseFileAccess(user, caseId, db, { write: true });
   else owner(user);
 }
 export async function upload(req, res) {
@@ -94,7 +96,7 @@ export async function upload(req, res) {
     422,
     "A case file cannot be placed in a company folder",
   );
-  if (caseId) await accessibleCase(req.user, caseId, pool, { write: true });
+  if (caseId) await caseFileAccess(req.user, caseId, pool, { write: true });
   else {
     owner(req.user);
     permit(req.user, "company.manage");
@@ -164,6 +166,7 @@ export async function upload(req, res) {
       await collectionAccess(req.user, existing.collection_id, pool);
     if (existing.state === "ready") return res.json(documentView(existing));
   }
+  if (collectionId) await collectionInCase(pool, collectionId, caseId);
   if (collectionId)
     assert(
       (
@@ -178,6 +181,7 @@ export async function upload(req, res) {
   if (caseId) await collectionAccess(req.user, collectionId, pool);
   let replacement = null;
   if (req.body.replaceId) {
+    assert(req.user.role !== "crew",403,"Crew cannot replace case files");
     permit(req.user, "files.edit");
     replacement = await authorizeDocument(req.user, req.body.replaceId, true);
     assert(
