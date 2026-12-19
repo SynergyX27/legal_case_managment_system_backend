@@ -1669,7 +1669,7 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
       caseId = a.case_id;
       if(v.dutyKind){
         assert(a.data.duties?.[v.dutyKind]?.member===req.user.id && !isEditLocked(a.data) && a.data.status!=="Cancelled",403,"This task is unavailable.");
-        if(["VAL","LOC"].includes(v.dutyKind))caseId=null;
+
       }
       if (v.workItemId) assert(a.data.workItems?.some(item => item.id === v.workItemId), 422, "Choose an item on this assignment.");
     } else await profileAccess(db, req.user, v.profileId);
@@ -1736,7 +1736,7 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
     else await profileAccess(db, req.user, v.profileId);
     if (caseId) {
       await db.query(
-        "INSERT INTO legalflow.documents(id,case_id,name,mime,bytes,kind,dropbox_path,uploaded_by,state,approval) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'ready','pending')",
+        "INSERT INTO legalflow.documents(id,case_id,name,mime,bytes,kind,dropbox_path,uploaded_by,state,approval,collection_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'ready','pending',$9)",
         [
           key,
           caseId,
@@ -1750,6 +1750,7 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
               : "other",
           path,
           req.user.id,
+          v.dutyKind ? v.dutyKind.toLowerCase() : null,
         ],
       );
       await activity(
