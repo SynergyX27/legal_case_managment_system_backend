@@ -23,14 +23,6 @@ export async function validateAssignments(c, u, db) {
     422,
     "Every case requires a responsible staff member and manager",
   );
-  const staff = (
-    await db.query("SELECT * FROM legalflow.users WHERE id=$1", [c.staffId])
-  ).rows[0];
-  assert(
-    staff?.manager_id === c.managerId,
-    422,
-    "Select the manager assigned to this staff member in People & access",
-  );
   assert(
     (
       await db.query(
