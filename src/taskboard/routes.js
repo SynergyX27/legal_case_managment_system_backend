@@ -6,6 +6,7 @@ import {shareRoutes} from "./evidence-sharing.js";
 import {driveRoutes} from "./drives.js";
 import {officeChatRoutes} from "./office-chat.js";
 import {privateChat} from "./private-chat.js";
+import {syncReviewAlerts} from "../services/file-review-alerts.service.js";
 import {propertyTask,assignPropertyTask} from "./property-tasks.js";
 import {isSuper,can} from "../services/access.service.js";
 import { env } from "../config/env.js";
@@ -99,6 +100,7 @@ const jobSchema = z.object({
     .refine(items => new Set(items.map(item => item.id)).size === items.length, {
       message: "Work item IDs must be unique.",
     }).optional(),
+  dutyMembers: z.record(propertyTask, z.string().nullable()).optional(),
   version: z.number().int().optional(),
 });
 const scope = (u, alias = "c") =>
@@ -603,7 +605,7 @@ async function saveJob(req, key) {
       v.date = c.data.serviceDate;
       v.time = c.data.serviceTime || "09:00";
     }
-    if(old) assert(Object.values(old.data.duties ?? {}).every(d=>d.submitted || v.crew.includes(d.member)),409,"Reassign outstanding property tasks before removing a crew member.");
+    if(old && !v.dutyMembers) assert(Object.values(old.data.duties ?? {}).every(d=>d.submitted || v.crew.includes(d.member)),409,"Reassign outstanding property tasks before removing a crew member.");
     if (old && v.workItems) {
       const used = await db.query("SELECT DISTINCT work_item_id::text AS id FROM legalflow.task_files WHERE assignment_id=$1 AND work_item_id IS NOT NULL AND state<>'deleted'", [old.id]);
       assert(used.rows.every(item => v.workItems.some(next => next.id === item.id)), 409,
@@ -616,7 +618,19 @@ async function saveJob(req, key) {
     const attendanceManagerId = v.attendanceManagerId || c.manager_id;
     const approver = await db.query("SELECT 1 FROM legalflow.users WHERE id=$1 AND role IN ('owner','manager') AND status='Active' AND deleted_at IS NULL", [attendanceManagerId]);
     assert(approver.rowCount, 422, "Select an active attendance manager for this service.");
-    const { caseId, crew, version, ...data } = v;
+    const { caseId, crew, version, dutyMembers, ...data } = v;
+    if (dutyMembers) {
+      let duties = {...old?.data.duties};
+      const previous = {...duties};
+      for (const [kind, member] of Object.entries(dutyMembers)) {
+        if ((duties[kind]?.member ?? null) !== member) delete duties[kind];
+      }
+      for (const [kind, member] of Object.entries(dutyMembers)) {
+        if ((previous[kind]?.member ?? null) === member) continue;
+        duties = assignPropertyTask({duties}, crew, kind, duties[kind]?.member ?? null, member);
+      }
+      data.duties = duties;
+    }
     data.attendanceManagerId = attendanceManagerId;
     if (data.status === "Completed" && old?.data.status !== "Completed") {
       data.editUntil = editDeadline(data.editWindowHours ?? old?.data.editWindowHours ?? defaultEditWindowHours);
@@ -743,8 +757,24 @@ taskboard.post("/assignments/:id/duty", async (req,res) => {
     assert(office(req.user),403,"Only office users can assign property tasks.");
     assert(!isEditLocked(job.data) && job.data.status!=="Cancelled",409,"Assignment closed.");
     const duties=assignPropertyTask(job.data,job.crew,v.kind,v.expected,v.member);
-    await db.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,'{duties}',$2::jsonb),updated_at=now() WHERE id=$1",[job.id,JSON.stringify(duties)]);
+    await db.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,'{duties}',$2::jsonb),version=version+1,updated_at=now() WHERE id=$1",[job.id,JSON.stringify(duties)]);
     await audit(db,req.user,job.id,"Assign "+v.kind,job.data.duties?.[v.kind] ?? null,duties[v.kind] ?? null);
+  });
+  res.json({ok:true});
+});
+taskboard.post("/assignments/:id/duty/:kind/submit", async (req,res)=>{
+  const kind=propertyTask.parse(req.params.kind);
+  await transaction(async db=>{
+    const job=await assignment(db,req.user,req.params.id);
+    const duty=job.data.duties?.[kind];
+    assert(req.user.role==="crew" && duty?.member===req.user.id,403,"Only the assigned crew member can submit this duty.");
+    assert(!isEditLocked(job.data) && job.data.status!=="Cancelled",409,"Assignment closed.");
+    assert(duty.files?.length,422,"Upload at least one photo before submitting.");
+    const files=await db.query("SELECT id FROM legalflow.task_files WHERE id=ANY($1::text[]) AND assignment_id=$2 AND uploaded_by=$3 AND state='ready'",[duty.files,job.id,req.user.id]);
+    assert(files.rowCount===new Set(duty.files).size,422,"Some duty photos are unavailable.");
+    const next={...duty,submitted:new Date().toISOString()};
+    await db.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,$2::text[],$3::jsonb),version=version+1,updated_at=now() WHERE id=$1",[job.id,["duties",kind],JSON.stringify(next)]);
+    await audit(db,req.user,job.id,"Submit "+kind,duty,next);
   });
   res.json({ok:true});
 });
@@ -863,7 +893,7 @@ taskboard.post("/assignments/duties/bulk", async (req,res) => {
    assert(!isEditLocked(job.data)&&job.data.status!=="Cancelled",409,"One of the selected assignments is closed.");
    let duties=job.data.duties??{};
    for(const itemDuty of item.duties) duties=assignPropertyTask({...job.data,duties},job.crew,itemDuty.kind,itemDuty.expected,itemDuty.member);
-   await db.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,'{duties}',$2::jsonb),updated_at=now() WHERE id=$1",[job.id,JSON.stringify(duties)]);
+   await db.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,'{duties}',$2::jsonb),version=version+1,updated_at=now() WHERE id=$1",[job.id,JSON.stringify(duties)]);
    await audit(db,req.user,job.id,"Bulk property duty assignments",job.data.duties??{},duties);
   }
  });
@@ -1205,6 +1235,8 @@ taskboard.post("/assignments/:id/update", async (req, res) => {
       assert(req.user.role === "crew" && a.data.leadId === req.user.id && a.crew.includes(req.user.id), 403,
         "Only the assigned service lead can submit work for review.");
       assert(a.data.reviewState !== "Pending review",409,"This service is already awaiting review.");
+      const pendingDuties = Object.entries(a.data.duties ?? {}).filter(([,d]) => d.member && (!d.submitted || !d.files?.length)).map(([kind])=>kind);
+      assert(!pendingDuties.length,409,"Waiting for assigned crew to submit: "+pendingDuties.join(", ")+".");
       const photos = await db.query(
         "SELECT service_phase FROM legalflow.task_files WHERE assignment_id=$1 AND uploaded_by=$2 AND state='ready' AND service_phase IS NOT NULL",
         [a.id, a.data.leadId]);
@@ -1725,6 +1757,7 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
     if (v.assignmentId) {
       const a = await assignment(db, req.user, v.assignmentId);
       caseId = a.case_id;
+      if(req.user.role==="crew") assert(v.dutyKind || v.servicePhase || (v.workItemId && a.data.leadId===req.user.id),403,"Upload photos to your assigned property duty or required lead photo slot.");
       if(v.servicePhase) {
         assert(req.user.role==="crew" && a.data.leadId===req.user.id && a.crew.includes(req.user.id),403,"Only the assigned lead can upload required service photos.");
         assert(!["Completed","Cancelled"].includes(a.data.status),409,"This service is closed.");
@@ -1737,6 +1770,7 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
         assert(a.data.duties?.[v.dutyKind]?.member===req.user.id && !isEditLocked(a.data) && a.data.status!=="Cancelled",403,"This task is unavailable.");
 
       }
+      if (v.workItemId && req.user.role==="crew") assert(a.data.leadId===req.user.id,403,"Only the lead can upload work item photos.");
       if (v.workItemId) assert(a.data.workItems?.some(item => item.id === v.workItemId), 422, "Choose an item on this assignment.");
     } else await profileAccess(db, req.user, v.profileId);
     await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
@@ -1795,9 +1829,9 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
         const duty=job.data.duties?.[v.dutyKind];
         assert(duty?.member===req.user.id && !isEditLocked(job.data) && job.data.status!=="Cancelled",409,"This task changed during upload.");
         const submittedAt=new Date().toISOString();
-        const next={...duty,submitted:duty.submitted ?? submittedAt,...(duty.submitted?{lastEditedAt:submittedAt}:{}),files:[...(duty.files || []),key],...(v.dutyKind==="LOC"?{lockCount:v.lockCount}:{})};
+        const next={...duty,submitted:undefined,...(duty.submitted?{lastEditedAt:submittedAt}:{}),files:[...(duty.files || []),key],...(v.dutyKind==="LOC"?{lockCount:v.lockCount}:{})};
         await db.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,$2::text[],$3::jsonb),updated_at=now() WHERE id=$1",[job.id,["duties",v.dutyKind],JSON.stringify(next)]);
-        await audit(db,req.user,job.id,"Submit "+v.dutyKind,duty,next);
+        await audit(db,req.user,job.id,"Upload "+v.dutyKind,duty,next);
       }
     }
     else await profileAccess(db, req.user, v.profileId);
@@ -1820,6 +1854,7 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
           v.dutyKind ? v.dutyKind.toLowerCase() : (mime.startsWith("image/") || mime.startsWith("video/") ? "other-visuals" : "general-docs"),
         ],
       );
+      await syncReviewAlerts(db,[{caseId,collectionId:v.dutyKind ? v.dutyKind.toLowerCase() : (mime.startsWith("image/") || mime.startsWith("video/") ? "other-visuals" : "general-docs")}],{bump:true});
       await activity(
         db,
         req.user,
@@ -1886,7 +1921,7 @@ taskboard.get("/files", async (req, res) => {
     ).rows[0].total;
     const rows = (
       await db.query(
-        `SELECT id,assignment_id,profile_id,name,mime,bytes,at,work_item_id,photo_phase,service_phase,uploaded_by FROM legalflow.task_files WHERE ${column}=$1 AND state='ready' ORDER BY at DESC,id DESC LIMIT 60 OFFSET $2`,
+        `SELECT id,assignment_id,profile_id,name,mime,bytes,at,work_item_id,photo_phase,service_phase,uploaded_by,(SELECT name FROM legalflow.users WHERE id=uploaded_by) AS uploader_name FROM legalflow.task_files WHERE ${column}=$1 AND state='ready' ORDER BY at DESC,id DESC LIMIT 60 OFFSET $2`,
         [key, v.offset],
       )
     ).rows;
