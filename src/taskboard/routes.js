@@ -297,7 +297,7 @@ taskboard.get("/state", async (req, res) => {
   const managers = office(u)
     ? (
         await pool.query(
-          "SELECT id,name,role FROM legalflow.users WHERE role IN ('owner','manager') AND status='Active' AND deleted_at IS NULL",
+          "SELECT id,name,role,avatar_version AS \"avatarVersion\" FROM legalflow.users WHERE role IN ('owner','manager') AND status='Active' AND deleted_at IS NULL",
         )
       ).rows
     : [];
