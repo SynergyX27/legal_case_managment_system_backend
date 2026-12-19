@@ -569,7 +569,7 @@ async function saveJob(req, key) {
         assert(profile, 422, "Crew profile not found.");
         if (!old?.crew.includes(member)) await requireAssignable(db, member);
       } else {
-        assert(["owner", "manager"].includes(account.role) && can(account, "cases.details"), 422, "Office assignees need Task Board access.");
+        assert(old?.crew.includes(member) && ["owner", "manager"].includes(account.role) && can(account, "cases.details"), 422, "Select crew members for service work. Assign attendance managers separately.");
       }
     }
     assert(
