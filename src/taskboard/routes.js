@@ -139,7 +139,7 @@ async function assignment(db, u, key, write = false) {
       [key],
     )
   ).rows.map((x) => x.user_id);
-  access(u, row, members, write);
+  if (!( !write && u.role==="manager" && row.data.attendanceManagerId===u.id && u.status==="Active")) access(u, row, members, write);
   return { ...row, crew: members };
 }
 async function profileAccess(db, u, key, write = false) {
@@ -243,8 +243,8 @@ taskboard.get("/state", async (req, res) => {
           'city',c.data->>'city','state',c.data->>'state','zip',c.data->>'zip',
           'county',c.data->>'county','serviceDate',c.data->>'serviceDate','serviceTime',c.data->>'serviceTime') AS data
           FROM legalflow.cases c JOIN legalflow.task_assignments a ON a.case_id=c.id
-          JOIN legalflow.task_crew tc ON tc.assignment_id=a.id
-          WHERE tc.user_id=$1 AND c.id=ANY($2::text[])`, [u.id, missingCaseIds]);
+          LEFT JOIN legalflow.task_crew tc ON tc.assignment_id=a.id
+          WHERE (tc.user_id=$1 OR a.data->>'attendanceManagerId'=$1) AND c.id=ANY($2::text[])`, [u.id, missingCaseIds]);
       cases.push(...assigned.rows);
     }
   }
@@ -257,7 +257,8 @@ taskboard.get("/state", async (req, res) => {
   const jobIds = jobs.map((j) => j.id);
   const times = (
     await pool.query(
-      `SELECT t.*, CASE WHEN t.assignment_id IS NOT NULL THEN
+      `SELECT t.*, a.case_id AS attendance_case_id,a.data->>'title' AS attendance_service_title,
+          c.number AS attendance_case_number, CASE WHEN t.assignment_id IS NOT NULL THEN
           COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id)
         ELSE d.approver END AS "attendance_approver"
        FROM legalflow.task_time t
@@ -1343,6 +1344,7 @@ taskboard.post("/clock", async (req, res) => {
       extendDrive:z.boolean().optional(),
       breakMinutes:z.union([z.literal(15),z.literal(30),z.literal(45),z.literal(60)]).optional(),
       confirm: z.boolean().optional(),
+      serviceOnly: z.boolean().optional(),
     })
     .parse(req.body);
   assert(
@@ -1386,8 +1388,8 @@ taskboard.post("/clock", async (req, res) => {
           end: now,
         });
       await db.query(
-        "UPDATE legalflow.task_time SET ended_at=$2,breaks=$3,break_started_at=NULL,status='Pending' WHERE id=$1",
-        [t.id, now, JSON.stringify(breaks)],
+        "UPDATE legalflow.task_time SET ended_at=$2,breaks=$3,break_started_at=NULL,status=$4 WHERE id=$1",
+        [t.id, now, JSON.stringify(breaks), t.assignment_id ? "Draft" : "Pending"],
       );
     };
     if(v.action==="day-finish" && v.extendDrive){
@@ -1435,7 +1437,7 @@ taskboard.post("/clock", async (req, res) => {
         409,
         "Resume your working day before starting case work.",
       );
-      if (!day) await create(null);
+      if (!day && !v.serviceOnly) await create(null);
       if (a.data.leadId === req.user.id) {
         const before = await db.query("SELECT 1 FROM legalflow.task_files WHERE assignment_id=$1 AND uploaded_by=$2 AND service_phase='before' AND state='ready' LIMIT 1",[a.id,req.user.id]);
         assert(before.rowCount,422,"Upload the service before photo before starting the assignment timer.");
@@ -1473,10 +1475,6 @@ taskboard.post("/clock", async (req, res) => {
     if (v.action === "case-finish") {
       assert(job, 409, "No case timer is running.");
       const a=await assignment(db,req.user,job.assignment_id);
-      if(a.data.leadId===req.user.id) {
-        const after=await db.query("SELECT 1 FROM legalflow.task_files WHERE assignment_id=$1 AND uploaded_by=$2 AND service_phase='after' AND state='ready' LIMIT 1",[a.id,req.user.id]);
-        assert(after.rowCount,422,"Upload the service after photo before finishing the assignment timer.");
-      }
       await close(job);
     }
     if (v.action === "day-finish") {
@@ -1502,6 +1500,20 @@ taskboard.post("/clock", async (req, res) => {
     });
   });
   res.json({ ok: true });
+});
+taskboard.post("/time/:id/submit", async (req,res)=>{
+  assert(req.user.role==="crew",403,"Only the crew member can submit their service time.");
+  await transaction(async db=>{
+    const t=(await db.query("SELECT * FROM legalflow.task_time WHERE id=$1 FOR UPDATE",[req.params.id])).rows[0];
+    assert(t && t.user_id===req.user.id && t.assignment_id,404,"Service time not found.");
+    assert(t.ended_at && t.status==="Draft",409,"Only stopped draft service time can be submitted.");
+    const service=(await db.query("SELECT a.data->>'title' AS title,COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) AS approver FROM legalflow.task_assignments a LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE a.id=$1",[t.assignment_id])).rows[0];
+    assert(service?.approver,422,"Ask the office to assign an attendance manager first.");
+    await db.query("UPDATE legalflow.task_time SET status='Pending',submitted_at=now() WHERE id=$1",[t.id]);
+    await notify(db,[service.approver],"attendance_submission","Service attendance submitted: "+(service.title||"Service"),"/task-board");
+    await audit(db,req.user,t.id,"Attendance submitted",t,{status:"Pending"});
+  });
+  res.json({ok:true});
 });
 taskboard.post("/time/:id/review", async (req, res) => {
   await transaction(async (db) => {
@@ -1532,6 +1544,7 @@ taskboard.post("/time/:id/review", async (req, res) => {
       409,
       "This clock is still running. Ask the member to clock out first.",
     );
+    assert(t.status==="Pending",409,"The crew member must submit this record before approval.");
     assert(
       t.status !== "Approved",
       409,
