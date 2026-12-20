@@ -929,7 +929,7 @@ taskboard.get("/assignments/:id/service-invoice-preview", async (req, res) => {
     );
     if (prior.rowCount) return { alreadyInvoiced: true, invoice: prior.rows[0], lines: [], totalCents: 0, services: [] };
     const { rows: services } = await db.query(
-      `SELECT t.id,t.data FROM legalflow.task_assignments t
+      `SELECT t.id,t.data,t.version FROM legalflow.task_assignments t
         WHERE (t.id=$1 OR ($2::text IS NOT NULL AND t.case_id=$2))
           AND t.data->>'status'='Completed'
           AND NOT EXISTS (SELECT 1 FROM legalflow.service_invoice_assignments ia WHERE ia.assignment_id=t.id)
@@ -951,7 +951,13 @@ taskboard.get("/assignments/:id/service-invoice-preview", async (req, res) => {
     const lines = [], serviceRows = [];
     for (const service of services.sort((x,y) => x.data.date.localeCompare(y.data.date) || x.data.time.localeCompare(y.data.time))) {
       const items = service.data.workItems || [];
-      serviceRows.push({ id: service.id, title: service.data.title, date: service.data.date, itemCount: items.length });
+      serviceRows.push({ id: service.id, title: service.data.title, date: service.data.date, version: service.version, itemCount: items.length, charge: service.data.invoiceCharge || null });
+      if (!items.length && service.data.invoiceCharge) {
+        const charge = service.data.invoiceCharge;
+        lines.push({ assignmentId: service.id, workItemId: "service-charge", service: service.data.title,
+          date: service.data.date, area: "Service charge", description: charge.description,
+          priceCents: charge.priceCents, beforePhoto: true, afterPhoto: true });
+      }
       for (const item of items) lines.push({
         assignmentId: service.id, workItemId: item.id, service: service.data.title, date: service.data.date,
         area: item.kind === "unit" ? "Unit " + item.unit : item.kind === "grounds" ? "Grounds" : "Other",
@@ -974,6 +980,37 @@ taskboard.get("/assignments/:id/service-invoice-preview", async (req, res) => {
   res.set("Cache-Control", "private, no-store").json(preview);
 });
 
+taskboard.post("/assignments/:id/service-invoice-pricing", async (req, res) => {
+  assert(office(req.user) && can(req.user, "invoices.create"), 403, "Invoice creation permission is required.");
+  const input = z.object({
+    version: z.number().int(),
+    prices: z.array(z.object({ id: z.string().uuid(), priceCents: z.number().int().min(0).max(100000000) })).max(50),
+    charge: z.object({ description: z.string().trim().min(1).max(500), priceCents: z.number().int().min(1).max(100000000) }).optional(),
+  }).parse(req.body);
+  await transaction(async db => {
+    const initial = (await db.query("SELECT case_id FROM legalflow.task_assignments WHERE id=$1", [req.params.id])).rows[0];
+    assert(initial, 404, "Assignment not found.");
+    await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["service-invoice:" + (initial.case_id || req.params.id)]);
+    const a = await assignment(db, req.user, req.params.id);
+    assert(a.data.status === "Completed", 422, "Complete the service before pricing its invoice.");
+    assert(!(await db.query("SELECT 1 FROM legalflow.service_invoice_assignments WHERE assignment_id=$1", [a.id])).rowCount,
+      409, "This service has already been invoiced.");
+    assert(Number(a.version) === input.version, 409, "This service changed. Close and reopen the invoice review.");
+    const items = a.data.workItems || [];
+    assert(new Set(input.prices.map(p => p.id)).size === input.prices.length &&
+      input.prices.every(p => items.some(item => item.id === p.id)), 422, "Choose existing work items.");
+    assert(items.length ? !input.charge : !!input.charge && input.prices.length === 0, 422,
+      "Enter a service charge only when there are no work items.");
+    const update = items.length
+      ? { workItems: items.map(item => ({ ...item, priceCents: input.prices.find(p => p.id === item.id)?.priceCents ?? item.priceCents })) }
+      : { invoiceCharge: input.charge };
+    await db.query("UPDATE legalflow.task_assignments SET data=data||$2::jsonb,version=version+1,updated_at=now() WHERE id=$1",
+      [a.id, JSON.stringify(update)]);
+    await audit(db, req.user, a.id, "Service invoice pricing updated", items.length ? { workItems: items } : { charge: a.data.invoiceCharge }, update);
+  });
+  res.json({ saved: true });
+});
+
 taskboard.post("/assignments/:id/service-invoice", async (req, res) => {
   assert(office(req.user) && can(req.user, "invoices.create"), 403, "Invoice creation permission is required.");
   const invoice = await transaction(async db => {
@@ -987,7 +1024,7 @@ taskboard.post("/assignments/:id/service-invoice", async (req, res) => {
     );
     if (prior.rowCount) return prior.rows[0];
     const { rows: services } = await db.query(
-      `SELECT t.id,t.data FROM legalflow.task_assignments t
+      `SELECT t.id,t.data,t.version FROM legalflow.task_assignments t
         WHERE (t.id=$1 OR ($2::text IS NOT NULL AND t.case_id=$2))
           AND t.data->>'status'='Completed'
           AND NOT EXISTS (SELECT 1 FROM legalflow.service_invoice_assignments ia WHERE ia.assignment_id=t.id)
@@ -1008,8 +1045,14 @@ taskboard.post("/assignments/:id/service-invoice", async (req, res) => {
     const evidence = new Set(fileRows.rows.map(f => [f.assignment_id, f.item, f.photo_phase].join(":")));
     const lines = [];
     for (const service of services.sort((x,y) => x.data.date.localeCompare(y.data.date) || x.data.time.localeCompare(y.data.time))) {
-      assert(service.data.workItems?.length, 422, "Add priced work items to " + service.data.title + ".");
-      for (const item of service.data.workItems) {
+      if (!service.data.workItems?.length) {
+        const charge = service.data.invoiceCharge;
+        assert(charge && Number.isSafeInteger(charge.priceCents) && charge.priceCents > 0, 422,
+          "Enter a service price for " + service.data.title + ".");
+        lines.push({ service: service.data.title, date: service.data.date, area: "Service charge",
+          description: charge.description, priceCents: charge.priceCents });
+      }
+      for (const item of service.data.workItems || []) {
         assert(evidence.has([service.id,item.id,"before"].join(":")) && evidence.has([service.id,item.id,"after"].join(":")),
           422, "Add before and after photos for every work item in " + service.data.title + ".");
         lines.push({
