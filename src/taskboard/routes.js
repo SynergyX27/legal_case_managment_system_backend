@@ -1062,8 +1062,7 @@ taskboard.post("/assignments/:id/service-invoice", async (req, res) => {
           description: charge.description, priceCents: charge.priceCents });
       }
       for (const item of service.data.workItems || []) {
-        assert(evidence.has([service.id,item.id,"before"].join(":")) && evidence.has([service.id,item.id,"after"].join(":")),
-          422, "Add before and after photos for every work item in " + service.data.title + ".");
+
         lines.push({
           service: service.data.title, date: service.data.date,
           area: item.kind === "unit" ? "Unit " + item.unit : item.kind === "grounds" ? "Grounds" : "Other",
