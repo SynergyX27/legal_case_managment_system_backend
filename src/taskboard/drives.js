@@ -67,7 +67,11 @@ export function driveRoutes(router,assignment){
    await db.query("SELECT id FROM legalflow.users WHERE id=$1 FOR UPDATE",[req.user.id]);const job=await assignment(db,req.user,destination);
    assert(!["Completed","Cancelled"].includes(job.data.status),409,"Destination is closed.");
    const timers=(await db.query("SELECT * FROM legalflow.task_time WHERE user_id=$1 AND ended_at IS NULL",[req.user.id])).rows;
-   assert(timers.length===1 && !timers[0].assignment_id && !timers[0].break_started_at,409,"Clock in and end any break or work timer before driving.");
+   if (!timers.length) {
+    const shift=(await db.query("INSERT INTO legalflow.task_time(id,user_id,started_at) VALUES($1,$2,now()) RETURNING *",[randomUUID(),req.user.id])).rows[0];
+    timers.push(shift);
+   }
+   assert(timers.length===1 && !timers[0].assignment_id && !timers[0].break_started_at,409,"End your break or service timer before driving.");
    const old=(await db.query("SELECT * FROM legalflow.field_drives WHERE user_id=$1 AND ended_at IS NULL",[req.user.id])).rows[0];
    if(old){assert(old.assignment_id===destination,409,"End your current drive first.");return old;}
    return (await db.query("INSERT INTO legalflow.field_drives(id,user_id,shift_id,assignment_id,planned_seconds,planned_meters) VALUES($1,$2,$3,$4,$5,$6) RETURNING *",[randomUUID(),req.user.id,timers[0].id,destination,quote?.seconds??null,quote?.meters??null])).rows[0];
