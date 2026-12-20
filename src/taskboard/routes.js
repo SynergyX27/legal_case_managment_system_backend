@@ -961,7 +961,7 @@ taskboard.get("/assignments/:id/service-invoice-preview", async (req, res) => {
       for (const item of items) lines.push({
         assignmentId: service.id, workItemId: item.id, service: service.data.title, date: service.data.date,
         area: item.kind === "unit" ? "Unit " + item.unit : item.kind === "grounds" ? "Grounds" : "Other",
-        description: item.description, priceCents: Number(item.priceCents) || 0,
+        kind: item.kind, unit: item.unit || "", description: item.description, priceCents: Number(item.priceCents) || 0,
         beforePhoto: evidence.has([service.id,item.id,"before"].join(":")),
         afterPhoto: evidence.has([service.id,item.id,"after"].join(":")),
       });
@@ -986,12 +986,17 @@ taskboard.post("/assignments/:id/service-invoice-pricing", async (req, res) => {
     version: z.number().int(),
     prices: z.array(z.object({ id: z.string().uuid(), priceCents: z.number().int().min(0).max(100000000) })).max(50),
     charge: z.object({ description: z.string().trim().min(1).max(500), priceCents: z.number().int().min(1).max(100000000) }).optional(),
+    additions: z.array(z.object({
+      id: z.string().uuid(), kind: z.enum(["unit", "grounds", "other"]),
+      unit: z.string().trim().max(100), description: z.string().trim().min(1).max(500),
+      priceCents: z.number().int().min(0).max(100000000),
+    }).refine(item => item.kind !== "unit" || !!item.unit, "Enter a unit number.")).max(50).optional(),
   }).parse(req.body);
   await transaction(async db => {
     const initial = (await db.query("SELECT case_id FROM legalflow.task_assignments WHERE id=$1", [req.params.id])).rows[0];
     assert(initial, 404, "Assignment not found.");
     await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["service-invoice:" + (initial.case_id || req.params.id)]);
-    const a = await assignment(db, req.user, req.params.id);
+    const a = await assignment(db, req.user, req.params.id, true);
     assert(a.data.status === "Completed", 422, "Complete the service before pricing its invoice.");
     assert(!(await db.query("SELECT 1 FROM legalflow.service_invoice_assignments WHERE assignment_id=$1", [a.id])).rowCount,
       409, "This service has already been invoiced.");
@@ -999,11 +1004,15 @@ taskboard.post("/assignments/:id/service-invoice-pricing", async (req, res) => {
     const items = a.data.workItems || [];
     assert(new Set(input.prices.map(p => p.id)).size === input.prices.length &&
       input.prices.every(p => items.some(item => item.id === p.id)), 422, "Choose existing work items.");
-    assert(items.length ? !input.charge : !!input.charge && input.prices.length === 0, 422,
-      "Enter a service charge only when there are no work items.");
-    const update = items.length
-      ? { workItems: items.map(item => ({ ...item, priceCents: input.prices.find(p => p.id === item.id)?.priceCents ?? item.priceCents })) }
-      : { invoiceCharge: input.charge };
+    const additions = input.additions || [];
+    assert(items.length + additions.length <= 50 && new Set([...items, ...additions].map(i => i.id)).size === items.length + additions.length,
+      422, "Work item IDs must be unique and the limit is 50.");
+    assert(!input.charge || (!items.length && !additions.length && !input.prices.length), 422,
+      "A single charge cannot be combined with work items.");
+    assert(items.length || additions.length || input.charge, 422, "Enter at least one work item.");
+    const updatedItems = items.map(item => ({ ...item, priceCents: input.prices.find(p => p.id === item.id)?.priceCents ?? item.priceCents }));
+    const update = input.charge ? { invoiceCharge: input.charge } :
+      { workItems: [...updatedItems, ...additions], invoiceCharge: null };
     await db.query("UPDATE legalflow.task_assignments SET data=data||$2::jsonb,version=version+1,updated_at=now() WHERE id=$1",
       [a.id, JSON.stringify(update)]);
     await audit(db, req.user, a.id, "Service invoice pricing updated", items.length ? { workItems: items } : { charge: a.data.invoiceCharge }, update);
