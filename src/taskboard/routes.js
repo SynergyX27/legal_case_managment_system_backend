@@ -1776,7 +1776,8 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
         assert(!["Completed","Cancelled"].includes(a.data.status),409,"This service is closed.");
         if(v.servicePhase==="after") {
           const started=await db.query("SELECT 1 FROM legalflow.task_time WHERE assignment_id=$1 AND user_id=$2 LIMIT 1",[a.id,req.user.id]);
-          assert(started.rowCount,422,"Start the assignment before uploading the after photo.");
+          const onsite = a.data.onsiteTimes?.[req.user.id];
+          assert(started.rowCount || onsite?.start || onsite?.end,422,"Record site Start or start the service timer before uploading the after photo.");
         }
       }
       if(v.dutyKind){
@@ -1849,6 +1850,15 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
     }
     else await profileAccess(db, req.user, v.profileId);
     if (caseId) {
+      // Older installations may lack the default collection referenced by task uploads.
+      // Ensure the system collection exists before linking the case document.
+      const collectionId = v.dutyKind ? v.dutyKind.toLowerCase() :
+        (mime.startsWith("image/") || mime.startsWith("video/") ? "other-visuals" : "general-docs");
+      await db.query(
+        "INSERT INTO legalflow.file_collections(id,name,section,position) VALUES($1,$2,$3,99) ON CONFLICT(id) DO NOTHING",
+        [collectionId, v.dutyKind || (collectionId === "other-visuals" ? "Other visuals" : "Other documents"),
+          collectionId === "general-docs" ? "docs" : "visuals"],
+      );
       await db.query(
         "INSERT INTO legalflow.documents(id,case_id,name,mime,bytes,kind,dropbox_path,uploaded_by,state,approval,collection_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'ready','pending',$9)",
         [
