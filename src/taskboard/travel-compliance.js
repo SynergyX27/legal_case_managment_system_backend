@@ -142,8 +142,14 @@ export function travelComplianceRoutes(router,assignment){
  });
  router.post("/travel-eta/:id/incident",async(req,res)=>{
   const v=z.object({reason:z.string().trim().min(3).max(2000)}).parse(req.body);
-  const r=await pool.query("UPDATE legalflow.travel_etas SET incident=$3,incident_at=now() WHERE id=$1 AND member=$2 RETURNING id",[z.string().uuid().parse(req.params.id),req.user.id,v.reason]);
-  assert(r.rowCount,404,"ETA not found.");res.json({ok:true});
+  const etaId=z.string().uuid().parse(req.params.id);
+  await transaction(async db=>{
+   const r=await db.query("UPDATE legalflow.travel_etas SET incident=$3,incident_at=now() WHERE id=$1 AND member=$2 RETURNING id,assignment_id",[etaId,req.user.id,v.reason]);
+   assert(r.rowCount,404,"ETA not found.");
+   const report=(await db.query("INSERT INTO legalflow.travel_incident_reports(id,eta_id,member,reason) VALUES($1,$2,$3,$4) RETURNING *",[randomUUID(),etaId,req.user.id,v.reason])).rows[0];
+   await notify(db,await office(db,req.user.id),"travel_incident",req.user.name+" submitted a travel incident report.","/task-board?"+new URLSearchParams({assignment:r.rows[0].assignment_id,tab:"Travel",eta:etaId}));
+   res.json({ok:true,report});
+  });
  });
  router.get("/travel-eta/:id/gps",async(req,res)=>{
   const id=z.string().uuid().parse(req.params.id);
@@ -157,12 +163,14 @@ export function travelComplianceRoutes(router,assignment){
  router.get("/assignment-travel/:assignment",async(req,res)=>{
   assert(["owner","manager"].includes(req.user.role),403,"Office access required.");
   const job=await transaction(db=>assignment(db,req.user,req.params.assignment));
-  const rows=(await pool.query(`SELECT e.*,u.name AS member_name FROM legalflow.travel_etas e
+  const rows=(await pool.query(`SELECT e.*,u.name AS member_name,coalesce((SELECT json_agg(r ORDER BY r.submitted_at DESC)
+    FROM legalflow.travel_incident_reports r WHERE r.eta_id=e.id),'[]'::json) AS reports FROM legalflow.travel_etas e
    JOIN legalflow.users u ON u.id=e.member WHERE e.assignment_id=$1 ORDER BY e.sent_at DESC LIMIT 100`,[job.id])).rows;
   res.json(rows);
  });
  router.get("/travel-eta/:member",async(req,res)=>{
   await authorize(req.user,req.params.member);
-  res.json((await pool.query("SELECT e.*,a.data->>'title' AS title FROM legalflow.travel_etas e JOIN legalflow.task_assignments a ON a.id=e.assignment_id WHERE member=$1 ORDER BY sent_at DESC LIMIT 100",[req.params.member])).rows);
+  res.json((await pool.query(`SELECT e.*,a.data->>'title' AS title,coalesce((SELECT json_agg(r ORDER BY r.submitted_at DESC)
+   FROM legalflow.travel_incident_reports r WHERE r.eta_id=e.id),'[]'::json) AS reports FROM legalflow.travel_etas e JOIN legalflow.task_assignments a ON a.id=e.assignment_id WHERE member=$1 ORDER BY sent_at DESC LIMIT 100`,[req.params.member])).rows);
  });
 }
