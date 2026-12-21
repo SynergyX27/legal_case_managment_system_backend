@@ -1,4 +1,3 @@
-import {sendAvailabilityReminders} from "./taskboard/availability.js";
 import {recoverCrewStanding} from "./taskboard/standing.js";
 import { startIncomingEmailWorker } from "./services/incoming-email.service.js";
 import { startEmailWorker } from "./services/email.service.js";
@@ -47,10 +46,6 @@ const runRecovery=async()=>{
 const recoveryTimer=setInterval(()=>void runRecovery(),60*60*1000);
 recoveryTimer.unref();
 void runRecovery();
-const runAvailability=()=>void sendAvailabilityReminders().catch(e=>console.error("Availability reminders",e.message));
-const availabilityTimer=setInterval(runAvailability,60000);
-availabilityTimer.unref();
-runAvailability();
 const incomingWorker = startIncomingEmailWorker();
 const emailWorker = startEmailWorker();
 const server = createApp().listen(env.PORT, "0.0.0.0", () =>
@@ -63,7 +58,6 @@ async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(recoveryTimer);
-  clearInterval(availabilityTimer);
   const timer = setTimeout(() => process.exit(1), 15000).unref();
   server.close(async () => {
     await incomingWorker.stop();
