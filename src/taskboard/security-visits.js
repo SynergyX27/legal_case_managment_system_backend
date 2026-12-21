@@ -55,10 +55,11 @@ export async function processSiteVisits(db,member,points){
 export function visitRoutes(router){
  router.get("/security/visits",async(req,res)=>{
   assert(isSuper(req.user),403,"Owner access required.");
-  const page=z.coerce.number().int().min(1).max(100000).parse(req.query.page||1);
+  const {page,search}=z.object({page:z.coerce.number().int().min(1).max(100000).default(1),search:z.string().trim().max(200).default("")}).parse(req.query);
   const rows=(await pool.query(`SELECT v.*,u.name AS member_name,a.data->>'title' AS title FROM legalflow.security_visits v
    JOIN legalflow.users u ON u.id=v.member JOIN legalflow.task_assignments a ON a.id=v.assignment_id
-   ORDER BY v.entered_at DESC LIMIT 51 OFFSET $1`,[(page-1)*50])).rows;
+   WHERE concat_ws(' ',u.name,a.data->>'title') ILIKE '%'||$2||'%'
+   ORDER BY v.entered_at DESC,v.id LIMIT 51 OFFSET $1`,[(page-1)*50,search])).rows;
   res.set("Cache-Control","private, no-store").json({rows:rows.slice(0,50),hasNext:rows.length>50});
  });
 }

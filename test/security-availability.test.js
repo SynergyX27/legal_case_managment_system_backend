@@ -11,6 +11,7 @@ test("availability access and audited approval",async()=>{
  try{
  await migrate();
  await pool.query("INSERT INTO legalflow.users(id,name,email,username,password_hash,role,status) VALUES ('c','Crew','c@test.invalid','c','x','crew','Active'),('o','Owner','o@test.invalid','o','x','owner','Active'),('m','Manager','m@test.invalid','m','x','manager','Active')");
+ await pool.query("INSERT INTO legalflow.crew_profiles(user_id,manager_id,data) VALUES('c','m','{}')");
  const app=express(),router=express.Router();app.use(express.json());app.use((req,res,next)=>{const id=req.headers["x-user"]||"c";req.user={id,name:id,role:id==="o"?"owner":id==="m"?"manager":"crew"};next();});securityComplianceRoutes(router);app.use(router);app.use((e,req,res,next)=>res.status(e.status||500).json({error:e.message}));
  server=app.listen(0,"127.0.0.1");await new Promise(r=>server.once("listening",r));
  async function call(path,user="c",body){const r=await fetch("http://127.0.0.1:"+server.address().port+path,{method:body?"POST":"GET",headers:{"content-type":"application/json","x-user":user},body:body?JSON.stringify(body):undefined});return {status:r.status,data:await r.json()};}
@@ -23,5 +24,11 @@ test("availability access and audited approval",async()=>{
  const decision=await call("/security/availability-requests/"+rows[0].id+"/decision","o",{approve:true,reason:"Approved test"});assert.equal(decision.status,200,JSON.stringify(decision));
  assert.equal((await call("/work-access")).data.blocked,false);
  assert.equal((await call("/security/availability-requests","o")).data.rows[0].decided_name,"Owner");
+ const gap=(await pool.query("INSERT INTO legalflow.gps_gap_reports(id,member,gap_start,gap_end) VALUES(gen_random_uuid(),'c',now()-interval '1 hour',now()) RETURNING id")).rows[0];
+ const queue=await call("/security/gps-gaps?status=pending","m");assert.equal(queue.data.counts.pending,1);
+ assert.equal((await call("/security/gps-gaps/"+gap.id+"/complete","c",{reason:"Reviewed GPS issue"})).status,403);
+ assert.equal((await call("/security/gps-gaps/"+gap.id+"/complete","m",{reason:"GPS was unavailable indoors"})).status,200);
+ assert.equal((await call("/work-access")).data.gaps.length,0);
+ const done=await call("/security/gps-gaps?status=completed","o");assert.equal(done.data.rows[0].completed_name,"Manager");
  }finally{if(server)await new Promise(r=>server.close(r));await pool.end();await socket.stop();await db.close();}
 });

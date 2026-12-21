@@ -34,10 +34,12 @@ export function securityComplianceRoutes(router){
  });
  router.get("/security/availability-requests",async(req,res)=>{
   assert(["owner","manager"].includes(req.user.role),403,"Office access required.");
-  const page=z.coerce.number().int().min(1).max(100000).parse(req.query.page||1);
-  const rows=(await pool.query(`SELECT r.*,u.name AS member_name,d.name AS decided_name FROM legalflow.availability_requests r
+  const {page,search,status}=z.object({page:z.coerce.number().int().min(1).max(100000).default(1),search:z.string().trim().max(200).default(""),status:z.enum(["all","Pending","Approved","Rejected"]).default("all")}).parse(req.query);
+  const rows=(await pool.query(`SELECT r.*,to_char(r.day,'YYYY-MM-DD') AS day,u.name AS member_name,d.name AS decided_name FROM legalflow.availability_requests r
    JOIN legalflow.users u ON u.id=r.member LEFT JOIN legalflow.users d ON d.id=r.decided_by
-   ORDER BY r.created_at DESC,r.id LIMIT 51 OFFSET $1`,[(page-1)*50])).rows;
+   WHERE ($1='owner' OR EXISTS(SELECT 1 FROM legalflow.crew_profiles p WHERE p.user_id=r.member AND p.manager_id=$2))
+   AND ($3='all' OR r.status=$3) AND (u.name ILIKE '%'||$4||'%' OR u.id ILIKE '%'||$4||'%')
+   ORDER BY r.created_at DESC,r.id LIMIT 51 OFFSET $5`,[req.user.role,req.user.id,status,search,(page-1)*50])).rows;
   res.set("Cache-Control","private, no-store").json({rows:rows.slice(0,50),hasNext:rows.length>50});
  });
  router.post("/security/availability-requests/:id/decision",async(req,res)=>{
