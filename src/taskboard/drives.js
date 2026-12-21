@@ -90,6 +90,19 @@ export function driveRoutes(router,assignment){
   });res.json({ok:true});
  });
  router.get("/drive",async(req,res)=>{res.json((await pool.query(`SELECT d.*,CASE WHEN d.extended AND d.override_until<=now() THEN coalesce(d.ended_at,d.override_until) ELSE d.ended_at END AS ended_at,a.data->>'title' AS title ${joins} WHERE ${scope} ORDER BY d.started_at DESC LIMIT 200`,[req.user.role,req.user.id])).rows);});
+ router.get("/assignment-live-drive/:assignment",async(req,res)=>{
+  assert(["owner","manager"].includes(req.user.role)||req.user.role==="crew",403,"Location access required.");
+  const id=z.string().min(1).max(200).parse(req.params.assignment);
+  const {rows}=await pool.query(`SELECT d.id,d.user_id,u.name,d.started_at,a.data->>'title' AS title
+   ${joins} JOIN legalflow.users u ON u.id=d.user_id WHERE ${scope} AND d.assignment_id=$3
+   AND d.ended_at IS NULL AND (NOT d.extended OR d.override_until>now()) ORDER BY d.started_at DESC`,
+   [req.user.role,req.user.id,id]);
+  const drives=await Promise.all(rows.map(async d=>{
+   const points=(await pool.query("SELECT at,lat,lng FROM (SELECT at,lat,lng FROM legalflow.field_positions WHERE drive_id=$1 ORDER BY at DESC LIMIT 1000) p ORDER BY at",[d.id])).rows;
+   return {...d,points};
+  }));
+  res.set("Cache-Control","private, no-store").json(drives);
+ });
  router.get("/drive/:id/visits",async(req,res)=>{
   const key=z.string().uuid().parse(req.params.id);
   const {rows}=await pool.query(`SELECT DISTINCT ON(site.assignment_id) site.assignment_id,sitejob.data->>'title' AS title,p.at
