@@ -1,3 +1,4 @@
+import {locationRoutes,servicePoint,geocodeAddress} from "./service-locations.js";
 import { findUser } from "../models/user.model.js";
 import {availabilityRoutes} from "./availability.js";
 import {standingRoutes,requireAssignable,standing} from "./standing.js";
