@@ -1,8 +1,10 @@
 import { findUser } from "../models/user.model.js";
+import {availabilityRoutes} from "./availability.js";
 import {standingRoutes,requireAssignable,standing} from "./standing.js";
 import {insightRoutes} from "./insights.js";
 import {reportRoutes} from "./field-reports.js";
 import {shareRoutes} from "./evidence-sharing.js";
+import {travelComplianceRoutes,recordArrival} from "./travel-compliance.js";
 import {driveRoutes} from "./drives.js";
 import {officeChatRoutes} from "./office-chat.js";
 import {privateChat} from "./private-chat.js";
@@ -739,6 +741,7 @@ taskboard.post("/assignments/:id/onsite-time", async (req, res) => {
     assert(index === 0 || current[onsiteActions[index - 1]], 409,
       "Record " + onsiteActions[index - 1] + " first.");
     if(position && ["arrival","departure"].includes(action))await db.query("INSERT INTO legalflow.field_site_points(assignment_id,user_id,action,lat,lng,accuracy) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",[job.id,req.user.id,action,position.lat,position.lng,position.accuracy]);
+    if(action==="arrival")await recordArrival(db,req.user.id,job.id);
     if(action==="arrival")await db.query("UPDATE legalflow.field_drives SET ended_at=now() WHERE user_id=$1 AND assignment_id=$2 AND ended_at IS NULL",[req.user.id,job.id]);
     const next = { ...current, [action]: new Date().toISOString() };
     await db.query(
@@ -1208,9 +1211,11 @@ taskboard.get("/chat/events", (req, res) => {
 privateChat(taskboard,assignment,signalChat);
 officeChatRoutes(taskboard);
 driveRoutes(taskboard,assignment);
+travelComplianceRoutes(taskboard,assignment);
 reportRoutes(taskboard);
 insightRoutes(taskboard);
 standingRoutes(taskboard);
+availabilityRoutes(taskboard);
 shareRoutes(taskboard,assignment,audit);
 taskboard.post("/assignments/:id/messages/read", async (req, res) => {
   const { through } = z.object({

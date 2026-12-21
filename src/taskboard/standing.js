@@ -1,3 +1,4 @@
+import {escalateTravel} from "./travel-compliance.js";
 import {standingState} from "./standing-policy.js";
 import {randomUUID} from "node:crypto";
 import {z} from "zod";
@@ -48,23 +49,11 @@ export async function standing(db,user,member){
  return {...result,metrics:report.kpi,baseScore:report.kpi.score,timeScore:report.efficiency,rank:s.rank,recovery:Number(s.recovery),inactivityDays:s.inactivity_days,violations:open,hours:report.hours,assignmentTotal:report.assignmentTotal,adjustment:Number(s.adjustment)};
 }
 export async function requireAssignable(db,member){
+ await escalateTravel(db,member);
  const r=await standing(db,{role:"owner"},member);
  assert(r.status!=="Deactivated" && r.status!=="Restricted",409,"Resolve this crew member’s KPI or restrictions before assigning new work.");
 }
 export function standingRoutes(router){
- router.get("/availability",async(req,res)=>{
-  assert(req.user.role==="crew",403,"Crew access required.");
-  const range=z.object({start:z.string().date(),end:z.string().date()}).parse(req.query);
-  assert(range.end>=range.start && Date.parse(range.end)-Date.parse(range.start)<=366*86400000,422,"Choose a range up to one year.");
-  const {rows}=await pool.query("SELECT to_char(day,'YYYY-MM-DD') AS day,start_time::text AS start,end_time::text AS end,off FROM legalflow.crew_availability WHERE member=$1 AND day BETWEEN $2 AND $3 ORDER BY day",[req.user.id,range.start,range.end]);
-  res.json(rows);
- });
- router.put("/availability",async(req,res)=>{
-  assert(req.user.role==="crew",403,"Crew access required.");
-  const v=z.object({day:z.string().date(),off:z.boolean(),start:z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),end:z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional()}).refine(x=>x.off||x.start&&x.end&&x.end>x.start,"Enter a valid time range.").parse(req.body);
-  await pool.query("INSERT INTO legalflow.crew_availability(member,day,start_time,end_time,off) VALUES($1,$2,$3,$4,$5) ON CONFLICT(member,day) DO UPDATE SET start_time=excluded.start_time,end_time=excluded.end_time,off=excluded.off",[req.user.id,v.day,v.off?null:v.start,v.off?null:v.end,v.off]);
-  res.json({ok:true});
- });
  router.get("/standing/:member",async(req,res)=>{
   const result=await transaction(async db=>{
    await access(db,req.user,req.params.member);
@@ -152,7 +141,7 @@ export function standingRoutes(router){
 export async function recoverCrewStanding(){
  const {rows}=await pool.query("SELECT p.user_id FROM legalflow.crew_profiles p JOIN legalflow.users u ON u.id=p.user_id WHERE u.deleted_at IS NULL");
  for(const row of rows){
-  try{await transaction(db=>standing(db,{role:"owner"},row.user_id));}
+  try{await transaction(async db=>{await escalateTravel(db,row.user_id);await standing(db,{role:"owner"},row.user_id);});}
   catch(error){console.error("Crew standing recovery failed",row.user_id,error.message);}
  }
 }

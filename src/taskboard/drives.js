@@ -7,6 +7,11 @@ const point=z.object({lat:z.number().min(-90).max(90),lng:z.number().min(-180).m
 const signature=s=>createHmac("sha256",env.SESSION_SECRET).update("drive:"+s).digest("hex");
 const scope=`($1='owner' OR ($1='manager' AND coalesce(c.manager_id,a.standalone_manager_id)=$2) OR d.user_id=$2 OR EXISTS(SELECT 1 FROM legalflow.field_location_access la WHERE la.member=d.user_id AND la.viewer=$2))`;
 const joins=`FROM legalflow.field_drives d JOIN legalflow.task_assignments a ON a.id=d.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id`;
+export function verifyQuote(member,destination,quote){
+ const {signature:sig}=quote;
+ const payload={member:quote.member,destination:quote.destination,seconds:quote.seconds,meters:quote.meters,lat:quote.lat,lng:quote.lng,until:quote.until};
+ assert(quote.member===member && quote.destination===destination && quote.until>Date.now() && /^[0-9a-f]{64}$/.test(sig) && timingSafeEqual(Buffer.from(sig),Buffer.from(signature(JSON.stringify(payload)))),409,"Refresh the route estimate.");
+}
 export function driveRoutes(router,assignment){
  router.get("/drive/history",async(req,res)=>{
   const q=z.object({member:z.string().min(1).max(200),page:z.coerce.number().int().min(1).max(100000).default(1),limit:z.coerce.number().int().min(1).max(100).default(25),search:z.string().trim().max(200).default(""),status:z.enum(["all","live","recorded"]).default("all"),from:z.string().date().optional(),through:z.string().date().optional()}).parse(req.query);
@@ -56,13 +61,13 @@ export function driveRoutes(router,assignment){
   assert(address && env.GOOGLE_MAPS_API_KEY,422,"A service address and server Google Maps configuration are required.");
   const result=await fetch("https://routes.googleapis.com/directions/v2:computeRoutes",{method:"POST",signal:AbortSignal.timeout(10000),headers:{"Content-Type":"application/json","X-Goog-Api-Key":env.GOOGLE_MAPS_API_KEY,"X-Goog-FieldMask":"routes.duration,routes.distanceMeters"},body:JSON.stringify({origin:{location:{latLng:{latitude:v.lat,longitude:v.lng}}},destination:{address},travelMode:"DRIVE"})});
   assert(result.ok,502,"Driving estimate unavailable.");const route=(await result.json()).routes?.[0];assert(route,422,"No route found.");
-  const quote={member:req.user.id,destination:v.destination,seconds:Math.ceil(parseFloat(route.duration)),meters:route.distanceMeters || 0,until:Date.now()+1800000};
+  const quote={member:req.user.id,destination:v.destination,seconds:Math.ceil(parseFloat(route.duration)),meters:route.distanceMeters || 0,lat:v.lat,lng:v.lng,until:Date.now()+1800000};
   res.json({...quote,signature:signature(JSON.stringify(quote))});
  });
  router.post("/drive",async(req,res)=>{
   assert(req.user.role==="crew",403,"Crew access required.");
-  const {destination,quote}=z.object({destination:z.string().min(1).max(200),quote:z.object({member:z.string(),destination:z.string(),seconds:z.number().int().nonnegative(),meters:z.number().int().nonnegative(),until:z.number(),signature:z.string().regex(/^[0-9a-f]{64}$/)}).optional()}).parse(req.body);
-  if(quote){const {signature:sig,...payload}=quote;assert(quote.member===req.user.id && quote.destination===destination && quote.until>Date.now() && timingSafeEqual(Buffer.from(sig),Buffer.from(signature(JSON.stringify(payload)))),409,"Refresh the route estimate.");}
+  const {destination,quote}=z.object({destination:z.string().min(1).max(200),quote:z.object({member:z.string(),destination:z.string(),seconds:z.number().int().nonnegative(),meters:z.number().int().nonnegative(),until:z.number(),signature:z.string().regex(/^[0-9a-f]{64}$/),lat: z.number().optional(),lng:z.number().optional()}).optional()}).parse(req.body);
+  if(quote)verifyQuote(req.user.id,destination,quote);
   const drive=await transaction(async db=>{
    await db.query("SELECT id FROM legalflow.users WHERE id=$1 FOR UPDATE",[req.user.id]);const job=await assignment(db,req.user,destination);
    assert(!["Completed","Cancelled"].includes(job.data.status),409,"Destination is closed.");

@@ -1,0 +1,157 @@
+import {randomUUID} from "node:crypto";
+import {z} from "zod";
+import {pool,transaction} from "../config/database.js";
+import {assert} from "../utils/errors.js";
+import {notify} from "../models/audit.model.js";
+
+import {latePoints} from "./travel-rules.js";
+export {latePoints};
+export async function policy(db,member){
+ return (await db.query("SELECT * FROM legalflow.travel_policies WHERE member=$1",[member])).rows[0]||
+ {member,mode:"warning",grace_minutes:5,missing_points:3,late_max:5,require_incident:false,restriction_hours:72};
+}
+async function office(db,member){
+ return (await db.query(`SELECT DISTINCT u.id FROM legalflow.users u LEFT JOIN legalflow.crew_profiles p ON p.user_id=$1
+ WHERE u.deleted_at IS NULL AND u.status='Active' AND (u.role='owner' OR (u.role='manager' AND u.id=p.manager_id))`,[member])).rows.map(r=>r.id);
+}
+async function message(db,member,text){
+ for(const recipient of await office(db,member)){
+  const pair=[member,recipient].sort().join(":");
+  const id=(await db.query("INSERT INTO legalflow.conversations(id,pair) VALUES($1,$2) ON CONFLICT(pair) DO UPDATE SET pair=excluded.pair RETURNING id",[randomUUID(),pair])).rows[0].id;
+  for(const uid of [member,recipient])await db.query("INSERT INTO legalflow.conversation_members(conversation_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING",[id,uid]);
+  await db.query("INSERT INTO legalflow.messages(id,conversation_id,user_id,text) VALUES($1,$2,$3,$4)",[randomUUID(),id,member,"[Automatic travel notice] "+text]);
+  await notify(db,[recipient],"travel",text,"/task-board");
+ }
+}
+// Called once on arrival. Preserve the calculated result for manager review.
+export async function recordArrival(db,member,assignment){
+ const p=await policy(db,member);
+ const eta=(await db.query("SELECT * FROM legalflow.travel_etas WHERE member=$1 AND assignment_id=$2 AND arrived_at IS NULL ORDER BY sent_at DESC LIMIT 1 FOR UPDATE",[member,assignment])).rows[0];
+ if(p.mode==="off")return;
+ if(!eta){
+  const key=(await db.query("SELECT id FROM legalflow.task_time WHERE user_id=$1 AND assignment_id IS NULL AND ended_at IS NULL",[member])).rows[0];
+  if(key){
+   const added=await db.query("INSERT INTO legalflow.travel_alerts(id,member,assignment_id,shift_id,kind) VALUES($1,$2,$3,$4,'missing-eta') ON CONFLICT DO NOTHING RETURNING id",[randomUUID(),member,assignment,key.id]);
+   if(added.rowCount){
+    if(p.mode==="enforce"){
+     await db.query("UPDATE legalflow.task_time SET ended_at=now(),status='Pending' WHERE id=$1",[key.id]);
+     await db.query("INSERT INTO legalflow.crew_standing(member) VALUES($1) ON CONFLICT DO NOTHING",[member]);
+     await db.query("UPDATE legalflow.crew_standing SET adjustment=adjustment-$2 WHERE member=$1",[member,p.missing_points]);
+     await db.query("INSERT INTO legalflow.crew_standing_events(id,member,kind,amount,reason,category) VALUES($1,$2,'adjustment',$3,'Missing ETA: workday clock closed','Missing ETA')",[randomUUID(),member,-p.missing_points]);
+    }
+    await message(db,member,`Missing ETA detected. ${p.mode==="enforce"?"Workday clock closed and "+p.missing_points+" points deducted.":"Warning only."}`);
+   }
+  }
+  return;
+ }
+ const now=new Date(),seconds=(+now-+new Date(eta.expected_at))/1000,points=latePoints(seconds,p.grace_minutes,p.late_max);
+ await db.query("UPDATE legalflow.travel_etas SET arrived_at=$2,result=$3 WHERE id=$1",[eta.id,now,JSON.stringify({lateSeconds:Math.max(0,seconds),suggestedPoints:points,mode:p.mode})]);
+ if(points)await message(db,member,`Arrival was ${Math.ceil(seconds/60)} minutes after the ETA. Suggested deduction: ${points} points. Review the GPS and any incident report.`);
+}
+export async function escalateTravel(db,member){
+ const p=await policy(db,member);
+ if(p.mode!=="enforce")return;
+ const overdue=(await db.query(`SELECT * FROM legalflow.travel_etas WHERE member=$1 AND arrived_at IS NOT NULL
+ AND (result->>'suggestedPoints')::int>0 AND incident IS NULL AND reviewed_at IS NULL AND restriction_event IS NULL
+ AND arrived_at < now()-$2*interval '1 hour' FOR UPDATE`,[member,p.restriction_hours||72])).rows;
+ for(const e of overdue){
+  const id=randomUUID();
+  await db.query("INSERT INTO legalflow.crew_standing_events(id,member,kind,reason,category,requirements) VALUES($1,$2,'violation','Overdue travel incident report','Travel report overdue',$3::jsonb)",[id,member,JSON.stringify(["Submit incident report"])]);
+  await db.query("UPDATE legalflow.travel_etas SET restriction_event=$2 WHERE id=$1",[e.id,id]);
+  await notify(db,[member],"travel_restriction","Travel report overdue. Contact your manager to clear the restriction.","/task-board");
+ }
+}
+export function travelComplianceRoutes(router,assignment){
+ router.get("/shift-gps",async(req,res)=>{
+  assert(req.user.role==="crew",403,"Crew access required.");
+  const row=(await pool.query("SELECT id FROM legalflow.task_time WHERE user_id=$1 AND assignment_id IS NULL AND ended_at IS NULL AND break_started_at IS NULL",[req.user.id])).rows[0];
+  res.json({shiftId:row?.id||null});
+ });
+ router.post("/shift-gps/:id/points",async(req,res)=>{
+  assert(req.user.role==="crew",403,"Crew access required.");
+  const points=z.array(z.object({at:z.string().datetime(),lat:z.number().min(-90).max(90),lng:z.number().min(-180).max(180),accuracy:z.number().nonnegative().nullable()})).min(1).max(200).parse(req.body);
+  await transaction(async db=>{
+   const shift=(await db.query("SELECT * FROM legalflow.task_time WHERE id=$1 AND user_id=$2 AND assignment_id IS NULL AND ended_at IS NULL FOR UPDATE",[req.params.id,req.user.id])).rows[0];
+   assert(shift,409,"Workday clock has ended.");
+   if(shift.break_started_at)return;
+   await db.query(`INSERT INTO legalflow.shift_positions(shift_id,at,lat,lng,accuracy)
+    SELECT $1,p.at,p.lat,p.lng,p.accuracy FROM jsonb_to_recordset($2::jsonb) AS p(at timestamptz,lat float8,lng float8,accuracy float8)
+    WHERE p.at >= $3 AND p.at <= now()+interval '10 seconds' ON CONFLICT DO NOTHING`,[shift.id,JSON.stringify(points),shift.started_at]);
+   const returns=(await db.query(`SELECT DISTINCT s.assignment_id,a.data->>'title' AS title
+    FROM legalflow.field_site_points s JOIN legalflow.task_assignments a ON a.id=s.assignment_id
+    JOIN legalflow.shift_positions p ON p.shift_id=$1 AND p.at>s.at+interval '15 minutes'
+    WHERE s.user_id=$2 AND s.action='departure' AND s.at >= (SELECT started_at FROM legalflow.task_time WHERE id=$1) AND coalesce(s.accuracy,100)<=100 AND coalesce(p.accuracy,100)<=100
+    AND abs(p.lat-s.lat)<0.0007 AND abs(p.lng-s.lng)*cos(radians(p.lat))<0.0007`,[shift.id,req.user.id])).rows;
+   for(const r of returns){
+    const alert=await db.query("INSERT INTO legalflow.travel_alerts(id,member,assignment_id,shift_id,kind) VALUES($1,$2,$3,$4,'return') ON CONFLICT DO NOTHING RETURNING id",[randomUUID(),req.user.id,r.assignment_id,shift.id]);
+    if(alert.rowCount)await message(db,req.user.id,`Possible return to ${r.title||"a previous site"} detected. Check the GPS history before taking action.`);
+   }
+  });res.json({ok:true});
+ });
+ router.post("/travel-eta/:id/review",async(req,res)=>{
+  const v=z.object({reason:z.string().trim().min(3).max(2000),deduction:z.number().int().min(0).max(5)}).parse(req.body);
+  await transaction(async db=>{
+   const e=(await db.query("SELECT * FROM legalflow.travel_etas WHERE id=$1 FOR UPDATE",[z.string().uuid().parse(req.params.id)])).rows[0];
+   assert(e,404,"ETA not found.");await authorize(req.user,e.member);
+   assert(!e.reviewed_at,409,"This ETA has already been reviewed.");
+   const p=await policy(db,e.member);
+   assert(p.mode==="enforce"&&e.result?.suggestedPoints>0,409,"Only an enforced, late arrival can be deducted.");
+   assert(v.deduction<=e.result.suggestedPoints,422,"Deduction exceeds the suggested points.");
+   await db.query("UPDATE legalflow.travel_etas SET reviewed_by=$2,review_reason=$3,reviewed_at=now() WHERE id=$1",[e.id,req.user.id,v.reason]);
+   if(v.deduction){
+    await db.query("INSERT INTO legalflow.crew_standing(member) VALUES($1) ON CONFLICT DO NOTHING",[e.member]);
+    await db.query("UPDATE legalflow.crew_standing SET adjustment=adjustment-$2 WHERE member=$1",[e.member,v.deduction]);
+    await db.query("INSERT INTO legalflow.crew_standing_events(id,member,kind,amount,reason,actor,category) VALUES($1,$2,'adjustment',$3,$4,$5,'Late arrival')",[randomUUID(),e.member,-v.deduction,v.reason,req.user.id]);
+   }
+   await notify(db,[e.member],"travel_review","Travel review: "+v.reason,"/task-board");
+  });res.json({ok:true});
+ });
+ router.get("/travel-policy/:member",async(req,res)=>{
+  await authorize(req.user,req.params.member);res.json(await policy(pool,req.params.member));
+ });
+ async function authorize(user,member){
+  const p=(await pool.query("SELECT manager_id FROM legalflow.crew_profiles WHERE user_id=$1",[member])).rows[0];
+  assert(p&&(user.role==="owner"||user.role==="manager"&&p.manager_id===user.id),403,"Crew management access required.");
+ }
+ router.put("/travel-policy/:member",async(req,res)=>{
+  await authorize(req.user,req.params.member);
+  const v=z.object({mode:z.enum(["off","warning","enforce"]),graceMinutes:z.number().int().min(0).max(60),missingPoints:z.number().int().min(1).max(5),lateMax:z.number().int().min(2).max(5),restrictionHours:z.number().int().min(1).max(720).default(72)}).parse(req.body);
+  await pool.query(`INSERT INTO legalflow.travel_policies(member,mode,grace_minutes,missing_points,late_max,updated_by,restriction_hours) VALUES($1,$2,$3,$4,$5,$6,$7)
+   ON CONFLICT(member) DO UPDATE SET mode=excluded.mode,grace_minutes=excluded.grace_minutes,missing_points=excluded.missing_points,late_max=excluded.late_max,restriction_hours=excluded.restriction_hours,updated_by=excluded.updated_by,updated_at=now()`,[req.params.member,v.mode,v.graceMinutes,v.missingPoints,v.lateMax,req.user.id,v.restrictionHours]);
+  res.json(await policy(pool,req.params.member));
+ });
+ router.post("/travel-eta",async(req,res)=>{
+  assert(req.user.role==="crew",403,"Crew access required.");
+  const v=z.object({destination:z.string().min(1).max(200),quote:z.object({member:z.string(),destination:z.string(),lat:z.number().min(-90).max(90),lng:z.number().min(-180).max(180),seconds:z.number().int().nonnegative(),meters:z.number().int().nonnegative(),until:z.number(),signature:z.string()})}).parse(req.body);
+  // Verify the same signed quote used by the drive endpoint.
+  const {verifyQuote}=await import("./drives.js");verifyQuote(req.user.id,v.destination,v.quote);
+  const job=await transaction(db=>assignment(db,req.user,v.destination));
+  assert(!["Completed","Cancelled"].includes(job.data.status),409,"Service is closed.");
+  const result=await transaction(async db=>{
+   const recent=(await db.query("SELECT id FROM legalflow.travel_etas WHERE member=$1 AND assignment_id=$2 AND arrived_at IS NULL AND sent_at>now()-interval '1 minute' ORDER BY sent_at DESC LIMIT 1",[req.user.id,v.destination])).rows[0];
+   if(recent)return (await db.query("UPDATE legalflow.travel_etas SET expected_at=now()+$2*interval '1 second',planned_seconds=$2,origin_lat=$3,origin_lng=$4 WHERE id=$1 RETURNING *",[recent.id,v.quote.seconds,v.quote.lat,v.quote.lng])).rows[0];
+   const id=randomUUID();
+   const row=(await db.query("INSERT INTO legalflow.travel_etas(id,member,assignment_id,expected_at,planned_seconds,origin_lat,origin_lng) VALUES($1,$2,$3,now()+$4*interval '1 second',$4,$5,$6) RETURNING *",[id,req.user.id,v.destination,v.quote.seconds,v.quote.lat,v.quote.lng])).rows[0];
+   await message(db,req.user.id,`${req.user.name} expects to arrive at ${job.data.title||"the next service"} at ${row.expected_at.toISOString()}.`);
+   return row;
+  });res.json(result);
+ });
+ router.post("/travel-eta/:id/incident",async(req,res)=>{
+  const v=z.object({reason:z.string().trim().min(3).max(2000)}).parse(req.body);
+  const r=await pool.query("UPDATE legalflow.travel_etas SET incident=$3,incident_at=now() WHERE id=$1 AND member=$2 RETURNING id",[z.string().uuid().parse(req.params.id),req.user.id,v.reason]);
+  assert(r.rowCount,404,"ETA not found.");res.json({ok:true});
+ });
+ router.get("/travel-eta/:id/gps",async(req,res)=>{
+  const id=z.string().uuid().parse(req.params.id);
+  const e=(await pool.query("SELECT * FROM legalflow.travel_etas WHERE id=$1",[id])).rows[0];
+  assert(e,404,"ETA not found.");await authorize(req.user,e.member);
+  const points=(await pool.query(`SELECT p.at,p.lat,p.lng,p.accuracy FROM legalflow.shift_positions p
+   JOIN legalflow.task_time t ON t.id=p.shift_id WHERE t.user_id=$1 AND p.at BETWEEN $2 AND coalesce($3::timestamptz,now())
+   ORDER BY p.at LIMIT 5000`,[e.member,e.sent_at,e.arrived_at])).rows;
+  res.set("Cache-Control","private, no-store").json({points,plannedSeconds:e.planned_seconds,actualSeconds:e.arrived_at?Math.max(0,(+new Date(e.arrived_at)-+new Date(e.sent_at))/1000):null});
+ });
+ router.get("/travel-eta/:member",async(req,res)=>{
+  await authorize(req.user,req.params.member);
+  res.json((await pool.query("SELECT e.*,a.data->>'title' AS title FROM legalflow.travel_etas e JOIN legalflow.task_assignments a ON a.id=e.assignment_id WHERE member=$1 ORDER BY sent_at DESC LIMIT 100",[req.params.member])).rows);
+ });
+}
