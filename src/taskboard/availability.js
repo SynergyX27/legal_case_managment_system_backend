@@ -26,6 +26,12 @@ export function availabilityRoutes(router){
    [req.user.id,v.day,v.off?null:v.start,v.off?null:v.end,v.off,v.timezone,v.reminder||null]);
   res.json({ok:true});
  });
+ router.delete("/availability/:day",async(req,res)=>{
+  assert(req.user.role==="crew",403,"Crew access required.");
+  const day=z.string().date().parse(req.params.day);
+  await pool.query("DELETE FROM legalflow.crew_availability WHERE member=$1 AND day=$2",[req.user.id,day]);
+  res.json({ok:true});
+ });
  router.post("/availability/:day/confirm",async(req,res)=>{
   assert(req.user.role==="crew",403,"Crew access required.");
   const day=z.string().date().parse(req.params.day);

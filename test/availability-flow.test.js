@@ -34,6 +34,11 @@ test("daily availability save, confirm, notification and office visibility",asyn
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM legalflow.notifications WHERE user_id='manager' AND kind='crew_availability'")).rows[0].n,1);
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM legalflow.notifications WHERE user_id='owner' AND kind='crew_availability'")).rows[0].n,1);
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM legalflow.notifications WHERE user_id='inactive' AND kind='crew_availability'")).rows[0].n,0);
+  assert.equal((await call('/availability','PUT',{day:'2026-12-23',off:true,timezone:'UTC'})).status,200);
+  assert.equal((await call('/availability/2026-12-23','DELETE')).status,200);
+  assert.equal((await call('/availability?start=2026-12-23&end=2026-12-23')).data.length,0);
+  assert.ok((await call('/availability?start='+day+'&end='+day)).data[0].confirmed_at);
+  assert.equal((await call('/availability/'+day,'DELETE',undefined,'manager')).status,403);
   assert.equal((await call('/availability','PUT',{day,start:'09:00',end:'17:00',off:false,timezone:'UTC'},'manager')).status,403);
  }finally{if(server)await new Promise(r=>server.close(r));await pool.end();await socket.stop();await db.close();}
 });
