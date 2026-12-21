@@ -23,6 +23,12 @@ try {
 }
 await pool.query("SELECT 1 FROM legalflow.mobile_sessions LIMIT 1");
 try {
+  await pool.query("SELECT timezone,confirmed_at,reminder_at,reminded_at FROM legalflow.crew_availability LIMIT 1");
+} catch {
+  throw new Error("Daily availability requires migration 034. Back up the database and run npm run migrate before starting this API.");
+}
+
+try {
   await pool.query("SELECT attachments FROM legalflow.email_outbox LIMIT 1");
   await pool.query("SELECT last_value FROM legalflow.case_ref_numbers");
   await pool.query("SELECT 1 FROM legalflow.workspaces LIMIT 1");
