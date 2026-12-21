@@ -1,5 +1,8 @@
+import {syncGaps} from "./gps-gaps.js";
 import {locationRoutes,servicePoint,geocodeAddress} from "./service-locations.js";
 import { findUser } from "../models/user.model.js";
+import {visitRoutes} from "./security-visits.js";
+import {securityComplianceRoutes,workAccess} from "./security-compliance.js";
 import {availabilityRoutes} from "./availability.js";
 import {standingRoutes,requireAssignable,standing} from "./standing.js";
 import {insightRoutes} from "./insights.js";
@@ -739,6 +742,11 @@ taskboard.post("/assignments/:id/onsite-time", async (req, res) => {
       "SELECT status FROM legalflow.users WHERE id=$1 FOR UPDATE", [req.user.id],
     )).rows[0];
     assert(worker?.status === "Active", 403, "This crew account has been deactivated.");
+    if(action==="start"||action==="arrival"){
+      const access=await workAccess(db,req.user.id);
+      assert(!access.blocked,409,"Availability approval is required before starting work.");
+      assert(!(await syncGaps(db,req.user.id)).length,409,"Submit the missing GPS report before starting work.");
+    }
     const job = await assignment(db, req.user, req.params.id);
     assert(job.crew.includes(req.user.id), 403, "You are not assigned to this service.");
     const onsiteTimes = job.data.onsiteTimes ?? {};
@@ -1226,6 +1234,8 @@ reportRoutes(taskboard);
 insightRoutes(taskboard);
 standingRoutes(taskboard);
 availabilityRoutes(taskboard);
+securityComplianceRoutes(taskboard);
+visitRoutes(taskboard);
 shareRoutes(taskboard,assignment,audit);
 taskboard.post("/assignments/:id/messages/read", async (req, res) => {
   const { through } = z.object({
@@ -1430,6 +1440,10 @@ taskboard.post("/clock", async (req, res) => {
       403,
       "This crew account has been deactivated. Contact the office.",
     );
+    if(v.action==="day-start"||v.action==="case-start"||v.action==="resume"){
+      assert(!(await workAccess(db,req.user.id)).blocked,409,"Availability approval is required before starting work.");
+      assert(!(await syncGaps(db,req.user.id)).length,409,"Submit the missing GPS report before starting work.");
+    }
     const now = (
       await db.query("SELECT clock_timestamp() AS t")
     ).rows[0].t.toISOString();

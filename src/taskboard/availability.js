@@ -1,3 +1,4 @@
+import {availabilityInput,workAccess} from "./security-compliance.js";
 import {randomUUID} from "node:crypto";
 import {z} from "zod";
 import {pool,transaction} from "../config/database.js";
@@ -18,13 +19,14 @@ export function availabilityRoutes(router){
  });
  router.put("/availability",async(req,res)=>{
   assert(req.user.role==="crew",403,"Crew access required.");
-  const v=z.object({day:z.string().date(),off:z.boolean(),start:time.optional(),end:time.optional(),timezone:zone})
-   .refine(x=>x.off||x.start&&x.end&&x.end>x.start,"Choose an end time after the start time.").parse(req.body);
+  const v=availabilityInput.parse(req.body);
   await transaction(async db=>{
-   await db.query(`INSERT INTO legalflow.crew_availability(member,day,start_time,end_time,off,timezone)
-   VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(member,day) DO UPDATE SET start_time=excluded.start_time,end_time=excluded.end_time,
-   off=excluded.off,timezone=excluded.timezone,reminder_at=NULL,reminded_at=NULL,confirmed_at=NULL`,
-   [req.user.id,v.day,v.off?null:v.start,v.off?null:v.end,v.off,v.timezone]);
+   const previous=(await db.query("SELECT off,start_time,end_time FROM legalflow.crew_availability WHERE member=$1 AND day=$2 FOR UPDATE",[req.user.id,v.day])).rows[0];
+   assert(!previous,409,"Use an availability change request to change a saved day.");
+   await db.query(`INSERT INTO legalflow.crew_availability(member,day,start_time,end_time,off,timezone,gps_lat,gps_lng,gps_at)
+   VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()) ON CONFLICT(member,day) DO UPDATE SET start_time=excluded.start_time,end_time=excluded.end_time,
+   off=excluded.off,timezone=excluded.timezone,gps_lat=excluded.gps_lat,gps_lng=excluded.gps_lng,gps_at=now(),reminder_at=NULL,reminded_at=NULL,confirmed_at=NULL`,
+   [req.user.id,v.day,v.off?null:v.start,v.off?null:v.end,v.off,v.timezone,v.position.lat,v.position.lng]);
    const recipients=(await db.query(`SELECT u.id FROM legalflow.users u
     WHERE u.status='Active' AND u.deleted_at IS NULL AND
     (u.role='owner' OR (u.role='manager' AND u.id=(SELECT manager_id FROM legalflow.crew_profiles WHERE user_id=$1)))`,[req.user.id])).rows.map(r=>r.id);
@@ -36,6 +38,7 @@ export function availabilityRoutes(router){
  router.delete("/availability/:day",async(req,res)=>{
   assert(req.user.role==="crew",403,"Crew access required.");
   const day=z.string().date().parse(req.params.day);
+  assert(false,409,"Use an availability change request to change a saved day.");
   await pool.query("DELETE FROM legalflow.crew_availability WHERE member=$1 AND day=$2",[req.user.id,day]);
   res.json({ok:true});
  });

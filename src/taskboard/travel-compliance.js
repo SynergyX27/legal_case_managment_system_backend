@@ -1,3 +1,4 @@
+import {processSiteVisits} from "./security-visits.js";
 import {randomUUID} from "node:crypto";
 import {z} from "zod";
 import {pool,transaction} from "../config/database.js";
@@ -81,6 +82,8 @@ export function travelComplianceRoutes(router,assignment){
    await db.query(`INSERT INTO legalflow.shift_positions(shift_id,at,lat,lng,accuracy)
     SELECT $1,p.at,p.lat,p.lng,p.accuracy FROM jsonb_to_recordset($2::jsonb) AS p(at timestamptz,lat float8,lng float8,accuracy float8)
     WHERE p.at >= $3 AND p.at <= now()+interval '10 seconds' ON CONFLICT DO NOTHING`,[shift.id,JSON.stringify(points),shift.started_at]);
+   const accepted=(await db.query("SELECT at,lat,lng,accuracy FROM legalflow.shift_positions WHERE shift_id=$1 AND at=ANY($2::timestamptz[]) ORDER BY at",[shift.id,points.map(p=>p.at)])).rows;
+   await processSiteVisits(db,req.user.id,accepted.map(p=>({...p,at:new Date(p.at).toISOString()})));
    const returns=(await db.query(`SELECT DISTINCT s.assignment_id,a.data->>'title' AS title
     FROM legalflow.field_site_points s JOIN legalflow.task_assignments a ON a.id=s.assignment_id
     JOIN legalflow.shift_positions p ON p.shift_id=$1 AND p.at>s.at+interval '15 minutes'

@@ -1,3 +1,5 @@
+import {workAccess} from "./security-compliance.js";
+import {syncGaps} from "./gps-gaps.js";
 import {randomUUID,createHmac,timingSafeEqual} from "node:crypto";
 import {z} from "zod";
 import {pool,transaction} from "../config/database.js";
@@ -69,7 +71,10 @@ export function driveRoutes(router,assignment){
   const {destination,quote}=z.object({destination:z.string().min(1).max(200),quote:z.object({member:z.string(),destination:z.string(),seconds:z.number().int().nonnegative(),meters:z.number().int().nonnegative(),until:z.number(),signature:z.string().regex(/^[0-9a-f]{64}$/),lat: z.number().optional(),lng:z.number().optional()}).optional()}).parse(req.body);
   if(quote)verifyQuote(req.user.id,destination,quote);
   const drive=await transaction(async db=>{
-   await db.query("SELECT id FROM legalflow.users WHERE id=$1 FOR UPDATE",[req.user.id]);const job=await assignment(db,req.user,destination);
+   await db.query("SELECT id FROM legalflow.users WHERE id=$1 FOR UPDATE",[req.user.id]);
+   assert(!(await workAccess(db,req.user.id)).blocked,409,"Availability approval is required before starting work.");
+   assert(!(await syncGaps(db,req.user.id)).length,409,"Submit the missing GPS report before starting work.");
+   const job=await assignment(db,req.user,destination);
    assert(!["Completed","Cancelled"].includes(job.data.status),409,"Destination is closed.");
    const timers=(await db.query("SELECT * FROM legalflow.task_time WHERE user_id=$1 AND ended_at IS NULL",[req.user.id])).rows;
    if (!timers.length) {

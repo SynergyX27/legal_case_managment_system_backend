@@ -1,0 +1,56 @@
+import {syncGaps,gapRoutes} from "./gps-gaps.js";
+import {randomUUID} from "node:crypto";
+import {z} from "zod";
+import {pool,transaction} from "../config/database.js";
+import {assert} from "../utils/errors.js";
+import {isSuper} from "../services/access.service.js";
+import {notify} from "../models/audit.model.js";
+const gps=z.object({lat:z.number().min(-90).max(90),lng:z.number().min(-180).max(180)});
+const day=z.string().date(),time=z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
+const zone=z.string().max(100).refine(v=>{try{new Intl.DateTimeFormat("en",{timeZone:v});return true;}catch{return false;}});
+export const availabilityInput=z.object({day,off:z.boolean(),start:time.optional(),end:time.optional(),timezone:zone,position:gps})
+ .refine(v=>v.off||v.start&&v.end&&v.end>v.start,"Choose valid availability hours.");
+async function officeIds(db){return (await db.query("SELECT id FROM legalflow.users WHERE role IN ('owner','manager') AND status='Active' AND deleted_at IS NULL")).rows.map(x=>x.id);}
+export async function workAccess(db,member){
+ const r=(await db.query(`SELECT off, (off OR NOT (now() AT TIME ZONE timezone >= day+start_time AND now() AT TIME ZONE timezone < day+end_time)) AS blocked,
+ to_char(day,'YYYY-MM-DD') AS day,left(start_time::text,5) AS start,left(end_time::text,5) AS end,timezone
+ FROM legalflow.crew_availability WHERE member=$1 AND day=(now() AT TIME ZONE timezone)::date
+ ORDER BY day DESC LIMIT 1`,[member])).rows[0];
+ return {blocked:!r||!!r.blocked,availability:r||null};
+}
+export function securityComplianceRoutes(router){
+ gapRoutes(router);
+ const crew=u=>assert(u.role==="crew",403,"Crew access required.");
+ const owner=u=>assert(isSuper(u),403,"Owner access required.");
+ router.get("/work-access",async(req,res)=>{crew(req.user);res.set("Cache-Control","private, no-store").json({...await workAccess(pool,req.user.id),gaps:await syncGaps(pool,req.user.id)});});
+ router.post("/availability-requests",async(req,res)=>{
+  crew(req.user);const v=availabilityInput.and(z.object({reason:z.string().trim().min(3).max(2000)})).parse(req.body);
+  await transaction(async db=>{
+   const r=await db.query(`INSERT INTO legalflow.availability_requests(id,member,day,start_time,end_time,off,timezone,lat,lng,reason)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING RETURNING id`,[randomUUID(),req.user.id,v.day,v.off?null:v.start,v.off?null:v.end,v.off,v.timezone,v.position.lat,v.position.lng,v.reason]);
+   assert(r.rowCount,409,"A request for this date is already pending.");
+   await notify(db,await officeIds(db),"availability_request",req.user.name+" requested availability for "+v.day+": "+v.reason,"/availability-requests");
+  });res.json({ok:true});
+ });
+ router.get("/security/availability-requests",async(req,res)=>{
+  assert(["owner","manager"].includes(req.user.role),403,"Office access required.");
+  const page=z.coerce.number().int().min(1).max(100000).parse(req.query.page||1);
+  const rows=(await pool.query(`SELECT r.*,u.name AS member_name,d.name AS decided_name FROM legalflow.availability_requests r
+   JOIN legalflow.users u ON u.id=r.member LEFT JOIN legalflow.users d ON d.id=r.decided_by
+   ORDER BY r.created_at DESC,r.id LIMIT 51 OFFSET $1`,[(page-1)*50])).rows;
+  res.set("Cache-Control","private, no-store").json({rows:rows.slice(0,50),hasNext:rows.length>50});
+ });
+ router.post("/security/availability-requests/:id/decision",async(req,res)=>{
+  owner(req.user);const v=z.object({approve:z.boolean(),reason:z.string().trim().min(3).max(2000)}).parse(req.body);
+  await transaction(async db=>{
+   const r=(await db.query("SELECT * FROM legalflow.availability_requests WHERE id=$1 FOR UPDATE",[z.string().uuid().parse(req.params.id)])).rows[0];
+   assert(r,404,"Request not found.");assert(r.status==="Pending",409,"Request already reviewed.");
+   await db.query("UPDATE legalflow.availability_requests SET status=$2,decided_by=$3,decided_at=now(),decision_reason=$4 WHERE id=$1",[r.id,v.approve?"Approved":"Rejected",req.user.id,v.reason]);
+   if(v.approve)await db.query(`INSERT INTO legalflow.crew_availability(member,day,start_time,end_time,off,timezone,gps_lat,gps_lng,gps_at)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()) ON CONFLICT(member,day) DO UPDATE SET start_time=excluded.start_time,end_time=excluded.end_time,
+    off=excluded.off,timezone=excluded.timezone,gps_lat=excluded.gps_lat,gps_lng=excluded.gps_lng,gps_at=now()`,
+    [r.member,r.day,r.start_time,r.end_time,r.off,r.timezone,r.lat,r.lng]);
+   await notify(db,[r.member],"availability_decision","Availability "+(v.approve?"approved":"rejected")+" by "+req.user.name+": "+v.reason,"/task-board");
+  });res.json({ok:true});
+ });
+}
