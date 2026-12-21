@@ -27,8 +27,8 @@ async function message(db,member,text,assignmentId,etaId){
 export async function recordArrival(db,member,assignment){
  const p=await policy(db,member);
  const eta=(await db.query("SELECT * FROM legalflow.travel_etas WHERE member=$1 AND assignment_id=$2 AND arrived_at IS NULL ORDER BY sent_at DESC LIMIT 1 FOR UPDATE",[member,assignment])).rows[0];
- if(p.mode==="off")return;
  if(!eta){
+  if(p.mode==="off")return;
   const key=(await db.query("SELECT id FROM legalflow.task_time WHERE user_id=$1 AND assignment_id IS NULL AND ended_at IS NULL",[member])).rows[0];
   if(key){
    const added=await db.query("INSERT INTO legalflow.travel_alerts(id,member,assignment_id,shift_id,kind) VALUES($1,$2,$3,$4,'missing-eta') ON CONFLICT DO NOTHING RETURNING id",[randomUUID(),member,assignment,key.id]);
@@ -44,9 +44,11 @@ export async function recordArrival(db,member,assignment){
   }
   return;
  }
- const now=new Date(),seconds=(+now-+new Date(eta.expected_at))/1000,points=latePoints(seconds,p.grace_minutes,p.late_max);
+ const now=new Date(),seconds=(+now-+new Date(eta.expected_at))/1000,points=p.mode==="off"?0:latePoints(seconds,p.grace_minutes,p.late_max);
  await db.query("UPDATE legalflow.travel_etas SET arrived_at=$2,result=$3 WHERE id=$1",[eta.id,now,JSON.stringify({lateSeconds:Math.max(0,seconds),suggestedPoints:points,mode:p.mode})]);
- if(points)await message(db,member,`Arrival was ${Math.ceil(seconds/60)} minutes after the ETA. Suggested deduction: ${points} points. Review the GPS and any incident report.`,assignment,eta.id);
+ const minutes=Math.max(0,Math.ceil(seconds/60));
+ const label=points ? `Arrival is ${minutes} minutes after the ETA (grace period: ${p.grace_minutes} min). ${p.mode==="enforce"?`Suggested KPI deduction: ${points} points. Review GPS and incident reports before applying.`:"Warning only; no deduction applied."}` : `Travel completed within the ETA grace period. No KPI deduction is needed.`;
+ await message(db,member,label,assignment,eta.id);
 }
 export async function escalateTravel(db,member){
  const p=await policy(db,member);
@@ -170,7 +172,14 @@ export function travelComplianceRoutes(router,assignment){
  });
  router.get("/travel-eta/:member",async(req,res)=>{
   await authorize(req.user,req.params.member);
-  res.json((await pool.query(`SELECT e.*,a.data->>'title' AS title,coalesce((SELECT json_agg(r ORDER BY r.submitted_at DESC)
-   FROM legalflow.travel_incident_reports r WHERE r.eta_id=e.id),'[]'::json) AS reports FROM legalflow.travel_etas e JOIN legalflow.task_assignments a ON a.id=e.assignment_id WHERE member=$1 ORDER BY sent_at DESC LIMIT 100`,[req.params.member])).rows);
+  const page=z.coerce.number().int().min(0).max(100000).parse(req.query.page||0);
+  const search=String(req.query.search||"").slice(0,200);
+  const rows=(await pool.query(`SELECT e.*,a.data->>'title' AS title,coalesce((SELECT json_agg(r ORDER BY r.submitted_at DESC)
+   FROM legalflow.travel_incident_reports r WHERE r.eta_id=e.id),'[]'::json) AS reports FROM legalflow.travel_etas e
+   JOIN legalflow.task_assignments a ON a.id=e.assignment_id WHERE e.member=$1 AND coalesce(a.data->>'title','') ILIKE '%'||$2||'%'
+   ORDER BY e.sent_at DESC,e.id DESC LIMIT $4 OFFSET $3`,[req.params.member,search,page*10,req.query.page===undefined?100:11])).rows;
+  // Preserve the original array response for existing clients.
+  if(req.query.page===undefined){res.json(rows);return;}
+  res.json({rows:rows.slice(0,10),hasNext:rows.length>10});
  });
 }
