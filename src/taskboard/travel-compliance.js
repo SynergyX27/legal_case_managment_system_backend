@@ -94,10 +94,10 @@ export function travelComplianceRoutes(router,assignment){
   const v=z.object({reason:z.string().trim().min(3).max(2000),deduction:z.number().int().min(0).max(5)}).parse(req.body);
   await transaction(async db=>{
    const e=(await db.query("SELECT * FROM legalflow.travel_etas WHERE id=$1 FOR UPDATE",[z.string().uuid().parse(req.params.id)])).rows[0];
-   assert(e,404,"ETA not found.");await authorize(req.user,e.member);
+   assert(e,404,"ETA not found.");await authorize(req.user,e.member,e.assignment_id);
    assert(!e.reviewed_at,409,"This ETA has already been reviewed.");
    const p=await policy(db,e.member);
-   assert(p.mode==="enforce"&&e.result?.suggestedPoints>0,409,"Only an enforced, late arrival can be deducted.");
+   assert(p.mode!=="off"&&e.result?.suggestedPoints>0,409,"A late arrival with an enabled travel policy is required.");
    assert(v.deduction<=e.result.suggestedPoints,422,"Deduction exceeds the suggested points.");
    await db.query("UPDATE legalflow.travel_etas SET reviewed_by=$2,review_reason=$3,reviewed_at=now() WHERE id=$1",[e.id,req.user.id,v.reason]);
    if(v.deduction){
@@ -111,9 +111,14 @@ export function travelComplianceRoutes(router,assignment){
  router.get("/travel-policy/:member",async(req,res)=>{
   await authorize(req.user,req.params.member);res.json(await policy(pool,req.params.member));
  });
- async function authorize(user,member){
-  const p=(await pool.query("SELECT manager_id FROM legalflow.crew_profiles WHERE user_id=$1",[member])).rows[0];
-  assert(p&&(user.role==="owner"||user.role==="manager"&&p.manager_id===user.id),403,"Crew management access required.");
+ async function authorize(user,member,assignmentId){
+  const p=(await pool.query(`SELECT p.manager_id, EXISTS(
+   SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id
+   LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE tc.user_id=p.user_id
+   AND ($2::text IS NULL OR a.id=$2)
+   AND coalesce(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id)=$3
+  ) AS responsible FROM legalflow.crew_profiles p WHERE p.user_id=$1`,[member,assignmentId||null,user.id])).rows[0];
+  assert(p&&(user.role==="owner"||user.role==="manager"&&(p.responsible||(!assignmentId&&p.manager_id===user.id))),403,"Crew management access required.");
  }
  router.put("/travel-policy/:member",async(req,res)=>{
   await authorize(req.user,req.params.member);
@@ -156,7 +161,7 @@ export function travelComplianceRoutes(router,assignment){
  router.get("/travel-eta/:id/gps",async(req,res)=>{
   const id=z.string().uuid().parse(req.params.id);
   const e=(await pool.query("SELECT * FROM legalflow.travel_etas WHERE id=$1",[id])).rows[0];
-  assert(e,404,"ETA not found.");await authorize(req.user,e.member);
+  assert(e,404,"ETA not found.");await authorize(req.user,e.member,e.assignment_id);
   const points=(await pool.query(`SELECT p.at,p.lat,p.lng,p.accuracy FROM legalflow.shift_positions p
    JOIN legalflow.task_time t ON t.id=p.shift_id WHERE t.user_id=$1 AND p.at BETWEEN $2 AND coalesce($3::timestamptz,now())
    ORDER BY p.at LIMIT 5000`,[e.member,e.sent_at,e.arrived_at])).rows;
@@ -167,7 +172,7 @@ export function travelComplianceRoutes(router,assignment){
   const job=await transaction(db=>assignment(db,req.user,req.params.assignment));
   const rows=(await pool.query(`SELECT e.*,u.name AS member_name,coalesce((SELECT json_agg(r ORDER BY r.submitted_at DESC)
     FROM legalflow.travel_incident_reports r WHERE r.eta_id=e.id),'[]'::json) AS reports FROM legalflow.travel_etas e
-   JOIN legalflow.users u ON u.id=e.member WHERE e.assignment_id=$1 ORDER BY e.sent_at DESC LIMIT 100`,[job.id])).rows;
+   JOIN legalflow.users u ON u.id=e.member JOIN legalflow.task_assignments a ON a.id=e.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE e.assignment_id=$1 AND ($2='owner' OR coalesce(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id)=$3) ORDER BY e.sent_at DESC LIMIT 100`,[job.id,req.user.role,req.user.id])).rows;
   res.json(rows);
  });
  router.get("/travel-eta/:member",async(req,res)=>{
@@ -176,8 +181,10 @@ export function travelComplianceRoutes(router,assignment){
   const search=String(req.query.search||"").slice(0,200);
   const rows=(await pool.query(`SELECT e.*,a.data->>'title' AS title,coalesce((SELECT json_agg(r ORDER BY r.submitted_at DESC)
    FROM legalflow.travel_incident_reports r WHERE r.eta_id=e.id),'[]'::json) AS reports FROM legalflow.travel_etas e
-   JOIN legalflow.task_assignments a ON a.id=e.assignment_id WHERE e.member=$1 AND coalesce(a.data->>'title','') ILIKE '%'||$2||'%'
-   ORDER BY e.sent_at DESC,e.id DESC LIMIT $4 OFFSET $3`,[req.params.member,search,page*10,req.query.page===undefined?100:11])).rows;
+   JOIN legalflow.task_assignments a ON a.id=e.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id
+   WHERE e.member=$1 AND ($5='owner' OR coalesce(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id)=$6)
+   AND coalesce(a.data->>'title','') ILIKE '%'||$2||'%'
+   ORDER BY e.sent_at DESC,e.id DESC LIMIT $4 OFFSET $3`,[req.params.member,search,page*10,req.query.page===undefined?100:11,req.user.role,req.user.id])).rows;
   // Preserve the original array response for existing clients.
   if(req.query.page===undefined){res.json(rows);return;}
   res.json({rows:rows.slice(0,10),hasNext:rows.length>10});
