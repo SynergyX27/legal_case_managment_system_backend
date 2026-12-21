@@ -13,7 +13,7 @@ test("daily availability save, confirm, notification and office visibility",asyn
  let server;
  try{
   await migrate();
-  await pool.query("INSERT INTO legalflow.users(id,name,email,username,password_hash,role,status) VALUES ('crew','Crew','crew@test.invalid','crew','x','crew','Active'),('manager','Manager','manager@test.invalid','manager','x','manager','Active')");
+  await pool.query("INSERT INTO legalflow.users(id,name,email,username,password_hash,role,status) VALUES ('crew','Crew','crew@test.invalid','crew','x','crew','Active'),('manager','Manager','manager@test.invalid','manager','x','manager','Active'),('owner','Owner','owner@test.invalid','owner','x','owner','Active'),('inactive','Inactive','inactive@test.invalid','inactive','x','owner','Inactive')");
   await pool.query("INSERT INTO legalflow.crew_profiles(user_id,manager_id,data) VALUES('crew','manager','{}')");
   const app=express();app.use(express.json());const router=express.Router();
   app.use((req,res,next)=>{req.user=req.headers['x-test-role']==='manager'?{id:'manager',role:'manager',name:'Manager'}:{id:'crew',role:'crew',name:'Crew'};next();});
@@ -32,6 +32,8 @@ test("daily availability save, confirm, notification and office visibility",asyn
   const office=await call('/crew-availability?day='+day,'GET',undefined,'manager');
   assert.equal(office.data[0].start,'09:00');assert.ok(office.data[0].confirmed_at);
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM legalflow.notifications WHERE user_id='manager' AND kind='crew_availability'")).rows[0].n,1);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM legalflow.notifications WHERE user_id='owner' AND kind='crew_availability'")).rows[0].n,1);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM legalflow.notifications WHERE user_id='inactive' AND kind='crew_availability'")).rows[0].n,0);
   assert.equal((await call('/availability','PUT',{day,start:'09:00',end:'17:00',off:false,timezone:'UTC'},'manager')).status,403);
  }finally{if(server)await new Promise(r=>server.close(r));await pool.end();await socket.stop();await db.close();}
 });

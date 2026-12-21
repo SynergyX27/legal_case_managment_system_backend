@@ -34,8 +34,10 @@ export function availabilityRoutes(router){
    assert(row&&!row.off,422,"Save an available time range first.");
    if(!row.confirmed_at){
     await db.query("UPDATE legalflow.crew_availability SET confirmed_at=now() WHERE member=$1 AND day=$2",[req.user.id,day]);
-    const manager=(await db.query("SELECT manager_id FROM legalflow.crew_profiles WHERE user_id=$1",[req.user.id])).rows[0]?.manager_id;
-    if(manager)await notify(db,[manager],"crew_availability",req.user.name+" confirmed availability for "+day+".","/task-board");
+    const recipients=(await db.query(`SELECT u.id FROM legalflow.users u
+     WHERE u.status='Active' AND u.deleted_at IS NULL AND
+     (u.role='owner' OR (u.role='manager' AND u.id=(SELECT manager_id FROM legalflow.crew_profiles WHERE user_id=$1)))`,[req.user.id])).rows.map(r=>r.id);
+    await notify(db,recipients,"crew_availability",req.user.name+" confirmed availability for "+day+".","/task-board");
    }
    return true;
   });res.json({ok:result});
