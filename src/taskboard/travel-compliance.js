@@ -30,17 +30,19 @@ export async function recordArrival(db,member,assignment){
  if(!eta){
   if(p.mode==="off")return;
   const key=(await db.query("SELECT id FROM legalflow.task_time WHERE user_id=$1 AND assignment_id IS NULL AND ended_at IS NULL",[member])).rows[0];
-  if(key){
-   const added=await db.query("INSERT INTO legalflow.travel_alerts(id,member,assignment_id,shift_id,kind) VALUES($1,$2,$3,$4,'missing-eta') ON CONFLICT DO NOTHING RETURNING id",[randomUUID(),member,assignment,key.id]);
-   if(added.rowCount){
-    if(p.mode==="enforce"){
-     await db.query("UPDATE legalflow.task_time SET ended_at=now(),status='Pending' WHERE id=$1",[key.id]);
-     await db.query("INSERT INTO legalflow.crew_standing(member) VALUES($1) ON CONFLICT DO NOTHING",[member]);
-     await db.query("UPDATE legalflow.crew_standing SET adjustment=adjustment-$2 WHERE member=$1",[member,p.missing_points]);
-     await db.query("INSERT INTO legalflow.crew_standing_events(id,member,kind,amount,reason,category) VALUES($1,$2,'adjustment',$3,'Missing ETA: workday clock closed','Missing ETA')",[randomUUID(),member,-p.missing_points]);
-    }
-    await message(db,member,`Missing ETA detected. ${p.mode==="enforce"?"Workday clock closed and "+p.missing_points+" points deducted.":"Warning only."}`,assignment);
+  const added=await db.query("INSERT INTO legalflow.travel_alerts(id,member,assignment_id,shift_id,kind) VALUES($1,$2,$3,$4,'missing-eta') ON CONFLICT DO NOTHING RETURNING id",[randomUUID(),member,assignment,key?.id||null]);
+  if(added.rowCount){
+   const info=(await db.query(`SELECT u.name,a.data->>'title' AS title,a.data->>'date' AS date FROM legalflow.users u CROSS JOIN legalflow.task_assignments a WHERE u.id=$1 AND a.id=$2`,[member,assignment])).rows[0];
+   let automatic=false;
+   if(p.mode==="enforce"&&key){
+    automatic=true;
+    await db.query("UPDATE legalflow.task_time SET ended_at=now(),status='Pending' WHERE id=$1",[key.id]);
+    await db.query("INSERT INTO legalflow.crew_standing(member) VALUES($1) ON CONFLICT DO NOTHING",[member]);
+    await db.query("UPDATE legalflow.crew_standing SET adjustment=adjustment-$2 WHERE member=$1",[member,p.missing_points]);
+    await db.query("INSERT INTO legalflow.crew_standing_events(id,member,kind,amount,reason,category) VALUES($1,$2,'adjustment',$3,$4,'Missing ETA')",[randomUUID(),member,-p.missing_points,"Missing ETA: "+(info.title||assignment)]);
+    await db.query("UPDATE legalflow.travel_alerts SET reviewed_at=now(),review_reason='Automatic enforcement',deducted_points=$2 WHERE id=$1",[added.rows[0].id,p.missing_points]);
    }
+   await message(db,member,`${info.name} recorded arrival without an ETA for ${info.title||"service"} · ${info.date||"date unavailable"}. ${automatic?"Workday clock closed and "+p.missing_points+" points deducted.":"Review travel flag and decide whether to apply KPI points."}`,assignment);
   }
   return;
  }
@@ -166,6 +168,34 @@ export function travelComplianceRoutes(router,assignment){
    JOIN legalflow.task_time t ON t.id=p.shift_id WHERE t.user_id=$1 AND p.at BETWEEN $2 AND coalesce($3::timestamptz,now())
    ORDER BY p.at LIMIT 5000`,[e.member,e.sent_at,e.arrived_at])).rows;
   res.set("Cache-Control","private, no-store").json({points,plannedSeconds:e.planned_seconds,actualSeconds:e.arrived_at?Math.max(0,(+new Date(e.arrived_at)-+new Date(e.sent_at))/1000):null});
+ });
+ router.get("/assignment-travel-alerts/:assignment",async(req,res)=>{
+  assert(["owner","manager"].includes(req.user.role),403,"Office access required.");
+  const job=await transaction(db=>assignment(db,req.user,req.params.assignment));
+  const rows=(await pool.query(`SELECT t.*,u.name AS member_name,a.data->>'title' AS title,a.data->>'date' AS service_date
+   FROM legalflow.travel_alerts t JOIN legalflow.users u ON u.id=t.member
+   JOIN legalflow.task_assignments a ON a.id=t.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id
+   WHERE t.assignment_id=$1 AND t.kind='missing-eta' AND ($2='owner' OR coalesce(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id)=$3)
+   ORDER BY t.created_at DESC`,[job.id,req.user.role,req.user.id])).rows;
+  res.set("Cache-Control","private, no-store").json(rows);
+ });
+ router.post("/travel-alerts/:id/review",async(req,res)=>{
+  assert(["owner","manager"].includes(req.user.role),403,"Office access required.");
+  const v=z.object({deduction:z.number().int().min(0).max(5),reason:z.string().trim().min(3).max(2000)}).parse(req.body);
+  await transaction(async db=>{
+   const t=(await db.query(`SELECT t.*,coalesce(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) AS manager
+    FROM legalflow.travel_alerts t JOIN legalflow.task_assignments a ON a.id=t.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id
+    WHERE t.id=$1 AND t.kind='missing-eta' FOR UPDATE OF t`,[z.string().uuid().parse(req.params.id)])).rows[0];
+   assert(t,404,"Travel flag not found.");assert(req.user.role==="owner"||t.manager===req.user.id,403,"Manager access required.");
+   assert(!t.reviewed_at,409,"This flag has already been reviewed.");
+   await db.query("UPDATE legalflow.travel_alerts SET reviewed_at=now(),reviewed_by=$2,review_reason=$3,deducted_points=$4 WHERE id=$1",[t.id,req.user.id,v.reason,v.deduction]);
+   if(v.deduction){
+    await db.query("INSERT INTO legalflow.crew_standing(member) VALUES($1) ON CONFLICT DO NOTHING",[t.member]);
+    await db.query("UPDATE legalflow.crew_standing SET adjustment=adjustment-$2 WHERE member=$1",[t.member,v.deduction]);
+    await db.query("INSERT INTO legalflow.crew_standing_events(id,member,kind,amount,reason,actor,category) VALUES($1,$2,'adjustment',$3,$4,$5,'Missing ETA')",[randomUUID(),t.member,-v.deduction,v.reason,req.user.id]);
+   }
+   await notify(db,[t.member],"travel_review","Missing ETA review: "+v.reason,"/task-board?"+new URLSearchParams({assignment:t.assignment_id,tab:"Travel"}));
+  });res.json({ok:true});
  });
  router.get("/assignment-travel/:assignment",async(req,res)=>{
   assert(["owner","manager"].includes(req.user.role),403,"Office access required.");
