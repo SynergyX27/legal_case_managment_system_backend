@@ -59,7 +59,7 @@ export function driveRoutes(router,assignment){
   const job=await transaction(db=>assignment(db,req.user,v.destination));
   const data=job.case_data || job.data.location || {},address=[data.residentAddress||data.address,data.city,data.state,data.zip].filter(Boolean).join(", ");
   assert(address && env.GOOGLE_MAPS_API_KEY,422,"A service address and server Google Maps configuration are required.");
-  const result=await fetch("https://routes.googleapis.com/directions/v2:computeRoutes",{method:"POST",signal:AbortSignal.timeout(10000),headers:{"Content-Type":"application/json","X-Goog-Api-Key":env.GOOGLE_MAPS_API_KEY,"X-Goog-FieldMask":"routes.duration,routes.distanceMeters"},body:JSON.stringify({origin:{location:{latLng:{latitude:v.lat,longitude:v.lng}}},destination:{address},travelMode:"DRIVE"})});
+  const result=await fetch("https://routes.googleapis.com/directions/v2:computeRoutes",{method:"POST",signal:AbortSignal.timeout(10000),headers:{"Content-Type":"application/json","X-Goog-Api-Key":env.GOOGLE_MAPS_API_KEY,"X-Goog-FieldMask":"routes.duration,routes.distanceMeters"},body:JSON.stringify({origin:{location:{latLng:{latitude:v.lat,longitude:v.lng}}},destination:job.data.servicePoint?{location:{latLng:{latitude:job.data.servicePoint.lat,longitude:job.data.servicePoint.lng}}}:{address},travelMode:"DRIVE"})});
   assert(result.ok,502,"Driving estimate unavailable.");const route=(await result.json()).routes?.[0];assert(route,422,"No route found.");
   const quote={member:req.user.id,destination:v.destination,seconds:Math.ceil(parseFloat(route.duration)),meters:route.distanceMeters || 0,lat:v.lat,lng:v.lng,until:Date.now()+1800000};
   res.json({...quote,signature:signature(JSON.stringify(quote))});

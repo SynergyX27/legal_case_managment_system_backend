@@ -63,6 +63,7 @@ const isEditLocked = (data, now = Date.now()) =>
 const editDeadline = (hours) => new Date(Date.now() + hours * 3600000).toISOString();
 
 const jobSchema = z.object({
+  servicePoint: servicePoint.optional(),
   editWindowHours: z.number().refine(hours => editWindowHours.includes(hours), "Choose an assignment edit window.").optional(),
   caseId: str.nullable(),
   attendanceManagerId: str.optional(),
@@ -617,6 +618,14 @@ async function saveJob(req, key) {
     if (old && (await db.query("SELECT 1 FROM legalflow.service_invoice_assignments WHERE assignment_id=$1", [old.id])).rowCount) {
       assert(v.workItems === undefined || (await db.query("SELECT $1::jsonb = $2::jsonb AS same", [JSON.stringify(v.workItems), JSON.stringify(old.data.workItems ?? [])])).rows[0].same, 409,
         "Work items are locked after the service is invoiced.");
+    }
+    // New services capture coordinates even when the caller omits the map picker.
+    if(!old && !v.servicePoint){
+      const d=v.caseId?c.data:v.location;
+      const address=[d.residentAddress||d.address,d.city,d.state,d.zip].filter(Boolean).join(", ");
+      assert(address,422,"A service address is required.");
+      const p=await geocodeAddress(address);
+      v.servicePoint={lat:p.lat,lng:p.lng};
     }
     const attendanceManagerId = v.attendanceManagerId || c.manager_id;
     const approver = await db.query("SELECT 1 FROM legalflow.users WHERE id=$1 AND role IN ('owner','manager') AND status='Active' AND deleted_at IS NULL", [attendanceManagerId]);
@@ -2012,3 +2021,5 @@ taskboard.get("/files", async (req, res) => {
     });
   });
 });
+
+locationRoutes(taskboard,assignment);
