@@ -20,10 +20,17 @@ export function availabilityRoutes(router){
   assert(req.user.role==="crew",403,"Crew access required.");
   const v=z.object({day:z.string().date(),off:z.boolean(),start:time.optional(),end:time.optional(),timezone:zone,reminder:z.string().datetime().nullable().optional()})
    .refine(x=>x.off||x.start&&x.end&&x.end>x.start,"Choose an end time after the start time.").parse(req.body);
-  await pool.query(`INSERT INTO legalflow.crew_availability(member,day,start_time,end_time,off,timezone,reminder_at)
+  await transaction(async db=>{
+   await db.query(`INSERT INTO legalflow.crew_availability(member,day,start_time,end_time,off,timezone,reminder_at)
    VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(member,day) DO UPDATE SET start_time=excluded.start_time,end_time=excluded.end_time,
    off=excluded.off,timezone=excluded.timezone,reminder_at=excluded.reminder_at,reminded_at=NULL,confirmed_at=NULL`,
    [req.user.id,v.day,v.off?null:v.start,v.off?null:v.end,v.off,v.timezone,v.reminder||null]);
+   const recipients=(await db.query(`SELECT u.id FROM legalflow.users u
+    WHERE u.status='Active' AND u.deleted_at IS NULL AND
+    (u.role='owner' OR (u.role='manager' AND u.id=(SELECT manager_id FROM legalflow.crew_profiles WHERE user_id=$1)))`,[req.user.id])).rows.map(r=>r.id);
+   const detail=v.off?"unavailable all day":`available ${v.start}–${v.end} (${v.timezone})`;
+   await notify(db,recipients,"crew_availability",req.user.name+" saved availability for "+v.day+": "+detail+".","/task-board");
+  });
   res.json({ok:true});
  });
  router.delete("/availability/:day",async(req,res)=>{
@@ -40,10 +47,6 @@ export function availabilityRoutes(router){
    assert(row&&!row.off,422,"Save an available time range first.");
    if(!row.confirmed_at){
     await db.query("UPDATE legalflow.crew_availability SET confirmed_at=now() WHERE member=$1 AND day=$2",[req.user.id,day]);
-    const recipients=(await db.query(`SELECT u.id FROM legalflow.users u
-     WHERE u.status='Active' AND u.deleted_at IS NULL AND
-     (u.role='owner' OR (u.role='manager' AND u.id=(SELECT manager_id FROM legalflow.crew_profiles WHERE user_id=$1)))`,[req.user.id])).rows.map(r=>r.id);
-    await notify(db,recipients,"crew_availability",req.user.name+" confirmed availability for "+day+".","/task-board");
    }
    return true;
   });res.json({ok:result});

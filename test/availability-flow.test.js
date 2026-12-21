@@ -24,6 +24,8 @@ test("daily availability save, confirm, notification and office visibility",asyn
   async function call(path,method='GET',body,role){const r=await fetch(base+path,{method,headers:{'content-type':'application/json',...(role?{'x-test-role':role}:{})},body:body?JSON.stringify(body):undefined});return {status:r.status,data:await r.json()};}
   const day='2026-12-22';
   assert.equal((await call('/availability','PUT',{day,start:'09:00',end:'17:00',off:false,timezone:'America/New_York',reminder:new Date(Date.now()-1000).toISOString()})).status,200);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM legalflow.notifications WHERE user_id='owner' AND kind='crew_availability'")).rows[0].n,1);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM legalflow.notifications WHERE user_id='manager' AND kind='crew_availability'")).rows[0].n,1);
   await sendAvailabilityReminders();
   assert.equal((await call('/availability/'+day+'/confirm','POST',{})).status,200);
   assert.equal((await call('/availability/'+day+'/confirm','POST',{})).status,200);
