@@ -14,13 +14,13 @@ async function office(db,member){
  return (await db.query(`SELECT DISTINCT u.id FROM legalflow.users u LEFT JOIN legalflow.crew_profiles p ON p.user_id=$1
  WHERE u.deleted_at IS NULL AND u.status='Active' AND (u.role='owner' OR (u.role='manager' AND u.id=p.manager_id))`,[member])).rows.map(r=>r.id);
 }
-async function message(db,member,text){
+async function message(db,member,text,assignmentId,etaId){
  for(const recipient of await office(db,member)){
   const pair=[member,recipient].sort().join(":");
   const id=(await db.query("INSERT INTO legalflow.conversations(id,pair) VALUES($1,$2) ON CONFLICT(pair) DO UPDATE SET pair=excluded.pair RETURNING id",[randomUUID(),pair])).rows[0].id;
   for(const uid of [member,recipient])await db.query("INSERT INTO legalflow.conversation_members(conversation_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING",[id,uid]);
   await db.query("INSERT INTO legalflow.messages(id,conversation_id,user_id,text) VALUES($1,$2,$3,$4)",[randomUUID(),id,member,"[Automatic travel notice] "+text]);
-  await notify(db,[recipient],"travel",text,"/task-board");
+  await notify(db,[recipient],"travel",text,assignmentId ? "/task-board?"+new URLSearchParams({assignment:assignmentId,tab:"Travel",...(etaId?{eta:etaId}:{})}) : "/task-board");
  }
 }
 // Called once on arrival. Preserve the calculated result for manager review.
@@ -39,14 +39,14 @@ export async function recordArrival(db,member,assignment){
      await db.query("UPDATE legalflow.crew_standing SET adjustment=adjustment-$2 WHERE member=$1",[member,p.missing_points]);
      await db.query("INSERT INTO legalflow.crew_standing_events(id,member,kind,amount,reason,category) VALUES($1,$2,'adjustment',$3,'Missing ETA: workday clock closed','Missing ETA')",[randomUUID(),member,-p.missing_points]);
     }
-    await message(db,member,`Missing ETA detected. ${p.mode==="enforce"?"Workday clock closed and "+p.missing_points+" points deducted.":"Warning only."}`);
+    await message(db,member,`Missing ETA detected. ${p.mode==="enforce"?"Workday clock closed and "+p.missing_points+" points deducted.":"Warning only."}`,assignment);
    }
   }
   return;
  }
  const now=new Date(),seconds=(+now-+new Date(eta.expected_at))/1000,points=latePoints(seconds,p.grace_minutes,p.late_max);
  await db.query("UPDATE legalflow.travel_etas SET arrived_at=$2,result=$3 WHERE id=$1",[eta.id,now,JSON.stringify({lateSeconds:Math.max(0,seconds),suggestedPoints:points,mode:p.mode})]);
- if(points)await message(db,member,`Arrival was ${Math.ceil(seconds/60)} minutes after the ETA. Suggested deduction: ${points} points. Review the GPS and any incident report.`);
+ if(points)await message(db,member,`Arrival was ${Math.ceil(seconds/60)} minutes after the ETA. Suggested deduction: ${points} points. Review the GPS and any incident report.`,assignment,eta.id);
 }
 export async function escalateTravel(db,member){
  const p=await policy(db,member);
@@ -84,7 +84,7 @@ export function travelComplianceRoutes(router,assignment){
     AND abs(p.lat-s.lat)<0.0007 AND abs(p.lng-s.lng)*cos(radians(p.lat))<0.0007`,[shift.id,req.user.id])).rows;
    for(const r of returns){
     const alert=await db.query("INSERT INTO legalflow.travel_alerts(id,member,assignment_id,shift_id,kind) VALUES($1,$2,$3,$4,'return') ON CONFLICT DO NOTHING RETURNING id",[randomUUID(),req.user.id,r.assignment_id,shift.id]);
-    if(alert.rowCount)await message(db,req.user.id,`Possible return to ${r.title||"a previous site"} detected. Check the GPS history before taking action.`);
+    if(alert.rowCount)await message(db,req.user.id,`Possible return to ${r.title||"a previous site"} detected. Check the GPS history before taking action.`,r.assignment_id);
    }
   });res.json({ok:true});
  });
@@ -129,10 +129,14 @@ export function travelComplianceRoutes(router,assignment){
   assert(!["Completed","Cancelled"].includes(job.data.status),409,"Service is closed.");
   const result=await transaction(async db=>{
    const recent=(await db.query("SELECT id FROM legalflow.travel_etas WHERE member=$1 AND assignment_id=$2 AND arrived_at IS NULL AND sent_at>now()-interval '1 minute' ORDER BY sent_at DESC LIMIT 1",[req.user.id,v.destination])).rows[0];
-   if(recent)return (await db.query("UPDATE legalflow.travel_etas SET expected_at=now()+$2*interval '1 second',planned_seconds=$2,origin_lat=$3,origin_lng=$4 WHERE id=$1 RETURNING *",[recent.id,v.quote.seconds,v.quote.lat,v.quote.lng])).rows[0];
+   if(recent){
+    const updated=(await db.query("UPDATE legalflow.travel_etas SET expected_at=now()+$2*interval '1 second',planned_seconds=$2,origin_lat=$3,origin_lng=$4 WHERE id=$1 RETURNING *",[recent.id,v.quote.seconds,v.quote.lat,v.quote.lng])).rows[0];
+    await message(db,req.user.id,`${req.user.name} updated the ETA for ${job.data.title||"the next service"} to ${updated.expected_at.toISOString()}.`,v.destination,updated.id);
+    return updated;
+   }
    const id=randomUUID();
    const row=(await db.query("INSERT INTO legalflow.travel_etas(id,member,assignment_id,expected_at,planned_seconds,origin_lat,origin_lng) VALUES($1,$2,$3,now()+$4*interval '1 second',$4,$5,$6) RETURNING *",[id,req.user.id,v.destination,v.quote.seconds,v.quote.lat,v.quote.lng])).rows[0];
-   await message(db,req.user.id,`${req.user.name} expects to arrive at ${job.data.title||"the next service"} at ${row.expected_at.toISOString()}.`);
+   await message(db,req.user.id,`${req.user.name} expects to arrive at ${job.data.title||"the next service"} at ${row.expected_at.toISOString()}.`,v.destination,row.id);
    return row;
   });res.json(result);
  });
@@ -149,6 +153,13 @@ export function travelComplianceRoutes(router,assignment){
    JOIN legalflow.task_time t ON t.id=p.shift_id WHERE t.user_id=$1 AND p.at BETWEEN $2 AND coalesce($3::timestamptz,now())
    ORDER BY p.at LIMIT 5000`,[e.member,e.sent_at,e.arrived_at])).rows;
   res.set("Cache-Control","private, no-store").json({points,plannedSeconds:e.planned_seconds,actualSeconds:e.arrived_at?Math.max(0,(+new Date(e.arrived_at)-+new Date(e.sent_at))/1000):null});
+ });
+ router.get("/assignment-travel/:assignment",async(req,res)=>{
+  assert(["owner","manager"].includes(req.user.role),403,"Office access required.");
+  const job=await transaction(db=>assignment(db,req.user,req.params.assignment));
+  const rows=(await pool.query(`SELECT e.*,u.name AS member_name FROM legalflow.travel_etas e
+   JOIN legalflow.users u ON u.id=e.member WHERE e.assignment_id=$1 ORDER BY e.sent_at DESC LIMIT 100`,[job.id])).rows;
+  res.json(rows);
  });
  router.get("/travel-eta/:member",async(req,res)=>{
   await authorize(req.user,req.params.member);
