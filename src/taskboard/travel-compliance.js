@@ -1,3 +1,4 @@
+import {can} from "../services/access.service.js";
 import {processSiteVisits} from "./security-visits.js";
 import {randomUUID} from "node:crypto";
 import {z} from "zod";
@@ -126,6 +127,7 @@ export function travelComplianceRoutes(router,assignment){
   assert(p&&(user.role==="owner"||user.role==="manager"&&(p.responsible||(!assignmentId&&p.manager_id===user.id))),403,"Crew management access required.");
  }
  router.put("/travel-policy/:member",async(req,res)=>{
+  assert(can(req.user,"kpi.manage"),403,"KPI management permission required.");
   await authorize(req.user,req.params.member);
   const v=z.object({mode:z.enum(["off","warning","enforce"]),graceMinutes:z.number().int().min(0).max(60),missingPoints:z.number().int().min(1).max(5),lateMax:z.number().int().min(2).max(5),restrictionHours:z.number().int().min(1).max(720).default(72)}).parse(req.body);
   await pool.query(`INSERT INTO legalflow.travel_policies(member,mode,grace_minutes,missing_points,late_max,updated_by,restriction_hours) VALUES($1,$2,$3,$4,$5,$6,$7)

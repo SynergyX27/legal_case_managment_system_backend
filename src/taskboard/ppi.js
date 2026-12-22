@@ -4,6 +4,7 @@ import {pool,transaction} from "../config/database.js";
 import {assert} from "../utils/errors.js";
 import {defaults,threshold,incentive,overlapSeconds,eligibleSeconds,bonusRate} from "./ppi-math.js";
 import {standing} from "./standing.js";
+import {can} from "../services/access.service.js";
 
 const n=(a,b)=>z.number().min(a).max(b);
 const settingsSchema=z.object({
@@ -31,6 +32,7 @@ async function config(db,member,at=new Date()){
 async function permission(db,user,member,write=false){
  const p=(await db.query("SELECT p.manager_id,u.status,s.rank FROM legalflow.crew_profiles p JOIN legalflow.users u ON u.id=p.user_id LEFT JOIN legalflow.crew_standing s ON s.member=p.user_id WHERE p.user_id=$1 AND u.deleted_at IS NULL",[member])).rows[0];
  assert(p&&(user.role==="owner"||user.role==="manager"&&p.manager_id===user.id||!write&&user.role==="crew"&&user.id===member),403,"PPI access unavailable.");
+ if(write)assert(can(user,"ppi.manage"),403,"PPI management permission required.");
  return p;
 }
 async function audit(db,member,actor,reason,data){
@@ -106,7 +108,7 @@ async function sync(db,member,at=new Date()){
 export function ppiRoutes(router){
  router.get("/ppi/settings",async(req,res)=>{assert(["owner","manager"].includes(req.user.role),403,"Office access required.");res.json(await config(pool));});
  router.put("/ppi/settings",async(req,res)=>{
-  assert(req.user.role==="owner",403,"Owner access required.");
+  assert(can(req.user,"ppi.manage"),403,"PPI management permission required.");
   const {settings,reason}=z.object({settings:settingsSchema,reason:z.string().trim().min(3).max(1000)}).parse(req.body);
   await transaction(async db=>{const current=await config(db);const next={...current,...settings};await db.query("UPDATE legalflow.ppi_settings SET settings=$1,updated_by=$2,updated_at=now() WHERE id=true",[JSON.stringify(next),req.user.id]);await audit(db,null,req.user.id,reason,{type:"global settings",before:current,after:next});});res.json({ok:true});
  });
@@ -146,7 +148,7 @@ export function ppiRoutes(router){
  router.put("/ppi/period-settings",async(req,res)=>{
   const v=z.object({member:z.string().min(1).nullable(),period:z.enum(["day","week"]),starts:z.string().date(),settings:settingsSchema,reason:z.string().trim().min(3).max(1000)}).parse(req.body);
   await transaction(async db=>{
-   if(v.member)await permission(db,req.user,v.member,true);else assert(req.user.role==="owner",403,"Owner access required.");
+   if(v.member)await permission(db,req.user,v.member,true);else assert(can(req.user,"ppi.manage"),403,"PPI management permission required.");
    if(v.period==="week")assert(new Date(v.starts+"T12:00:00Z").getUTCDay()===1,422,"Week must start on Monday.");
    await db.query("INSERT INTO legalflow.ppi_period_settings(scope,period,starts,settings,updated_by) VALUES($1,$2,$3,$4,$5) ON CONFLICT(scope,period,starts) DO UPDATE SET settings=excluded.settings,updated_by=excluded.updated_by,updated_at=now()",[v.member||"global",v.period,v.starts,JSON.stringify(v.settings),req.user.id]);
    await audit(db,v.member,req.user.id,v.reason,{type:"period settings",...v});

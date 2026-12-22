@@ -1,4 +1,6 @@
 export const permissionActions = [
+  ["ppi.manage", "Manage crew PPI settings and adjustments"],
+  ["kpi.manage", "Manage crew KPI settings and adjustments"],
   ["taskboard.view", "View assigned services"],
   ["taskboard.view_all", "View services from all cases"],
   ["cases.view", "View assigned cases"],
@@ -447,6 +449,7 @@ export function eligiblePermission(base, key) {
     ].includes(key)
   )
     return base === "owner";
+  if (["ppi.manage", "kpi.manage"].includes(key)) return ["owner", "manager"].includes(base);
   if (["taskboard.view", "taskboard.view_all"].includes(key)) return ["owner", "manager"].includes(base);
   if (["team.assign", "crew.create", "crew.edit", "crew.delete"].includes(key))
     return ["owner", "manager"].includes(base);

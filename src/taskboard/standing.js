@@ -1,4 +1,5 @@
 import {escalateTravel} from "./travel-compliance.js";
+import {can} from "../services/access.service.js";
 import {standingState} from "./standing-policy.js";
 import {randomUUID} from "node:crypto";
 import {z} from "zod";
@@ -10,6 +11,7 @@ export {standingState} from "./standing-policy.js";
 async function access(db,user,member,write=false){
  const p=(await db.query("SELECT p.manager_id,u.status FROM legalflow.crew_profiles p JOIN legalflow.users u ON u.id=p.user_id WHERE p.user_id=$1 AND u.deleted_at IS NULL",[member])).rows[0];
  assert(p && (user.role==="owner" || user.role==="manager"&&(p.manager_id===user.id || !!(await db.query("SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE tc.user_id=$1 AND COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id)=$2 LIMIT 1",[member,user.id])).rowCount) || !write&&user.role==="crew"&&user.id===member),403,"Crew standing access unavailable.");
+ if(write)assert(can(user,"kpi.manage"),403,"KPI management permission required.");
  return p;
 }
 async function event(db,member,kind,amount,reason,actor=null,category=null,requirements=[]){
@@ -65,7 +67,7 @@ export function standingRoutes(router){
   });res.set("Cache-Control","private, no-store").json(result);
  });
  router.get("/performance/:member/profile",async(req,res)=>{
-  await access(pool,req.user,req.params.member,true);
+  await access(pool,req.user,req.params.member);
   const row=(await pool.query("SELECT id,name FROM legalflow.users WHERE id=$1 AND deleted_at IS NULL",[req.params.member])).rows[0];
   res.set("Cache-Control","private, no-store").json(row);
  });

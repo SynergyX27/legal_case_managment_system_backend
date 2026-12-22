@@ -12,7 +12,7 @@ test("PPI permissions, settings, score and idempotency",async()=>{
   await migrate();await migrate();
   await pool.query("INSERT INTO legalflow.users(id,name,email,username,password_hash,role,status) VALUES ('crew','Crew','crew@test.invalid','crew','x','crew','Active'),('manager','Manager','manager@test.invalid','manager','x','manager','Active'),('owner','Owner','owner@test.invalid','owner','x','owner','Active'),('other','Other','other@test.invalid','other','x','manager','Active')");
   await pool.query("INSERT INTO legalflow.crew_profiles(user_id,manager_id,data) VALUES('crew','manager','{}')");
-  const app=express();app.use(express.json());app.use((req,res,next)=>{const id=req.get("x-user")||"crew";req.user={id,role:id==="crew"?"crew":id==="owner"?"owner":"manager"};next();});
+  const app=express();app.use(express.json());app.use((req,res,next)=>{const id=req.get("x-user")||"crew";req.user={id,status:"Active",permissions:{"ppi.manage":id==="manager","kpi.manage":id==="manager"},role:id==="crew"?"crew":id==="owner"?"owner":"manager"};next();});
   const r=express.Router();ppiRoutes(r);app.use(r);app.use((e,req,res,next)=>res.status(e.status||500).json({error:e.message}));
   server=app.listen(0,"127.0.0.1");await new Promise(r=>server.once("listening",r));
   async function call(path,user,method="GET",body){const r=await fetch("http://127.0.0.1:"+server.address().port+path,{method,headers:{"x-user":user,"content-type":"application/json"},body:body?JSON.stringify(body):undefined});return {status:r.status,data:await r.json()};}
