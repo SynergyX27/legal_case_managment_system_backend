@@ -1,3 +1,4 @@
+import {requireAssignmentAcceptance} from "./assignment-acceptance.js";
 import {ppiRoutes,ppiAction,ppiArrival} from "./ppi.js";
 import {syncGaps} from "./gps-gaps.js";
 import {locationRoutes,servicePoint,geocodeAddress} from "./service-locations.js";
@@ -750,6 +751,7 @@ taskboard.post("/assignments/:id/onsite-time", async (req, res) => {
     }
     const job = await assignment(db, req.user, req.params.id);
     assert(job.crew.includes(req.user.id), 403, "You are not assigned to this service.");
+    await requireAssignmentAcceptance(db,req.user.id,job.id);
     const onsiteTimes = job.data.onsiteTimes ?? {};
     const current = onsiteTimes[req.user.id] ?? {};
     if (current[action]) return current;
@@ -794,6 +796,7 @@ taskboard.post("/assignments/:id/duty/:kind/submit", async (req,res)=>{
     const job=await assignment(db,req.user,req.params.id);
     const duty=job.data.duties?.[kind];
     assert(req.user.role==="crew" && duty?.member===req.user.id,403,"Only the assigned crew member can submit this duty.");
+    await requireAssignmentAcceptance(db,req.user.id,job.id);
     assert(!isEditLocked(job.data) && job.data.status!=="Cancelled",409,"Assignment closed.");
     assert(duty.files?.length,422,"Upload at least one photo before submitting.");
     const files=await db.query("SELECT id FROM legalflow.task_files WHERE id=ANY($1::text[]) AND assignment_id=$2 AND uploaded_by=$3 AND state='ready'",[duty.files,job.id,req.user.id]);
@@ -1300,6 +1303,7 @@ taskboard.post("/assignments/:id/update", async (req, res) => {
     .parse(req.body);
   await transaction(async (db) => {
     const a = await assignment(db, req.user, req.params.id);
+    if(req.user.role==="crew") await requireAssignmentAcceptance(db,req.user.id,a.id);
     const changes = {};
     if (v.eta) {
       changes.eta = v.eta;
@@ -1504,6 +1508,7 @@ taskboard.post("/clock", async (req, res) => {
         403,
         "You must be assigned to this service to start its timer.",
       );
+      await requireAssignmentAcceptance(db,req.user.id,a.id);
       assert(
         a.data.reviewState !== "Pending review",
         409,
@@ -1857,6 +1862,7 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
     if (v.assignmentId) {
       const a = await assignment(db, req.user, v.assignmentId);
       caseId = a.case_id;
+      if(req.user.role==="crew") await requireAssignmentAcceptance(db,req.user.id,a.id);
       if(req.user.role==="crew") assert(v.dutyKind || v.servicePhase || (v.workItemId && a.data.leadId===req.user.id),403,"Upload photos to your assigned property duty or required lead photo slot.");
       if(v.servicePhase) {
         assert(req.user.role==="crew" && a.data.leadId===req.user.id && a.crew.includes(req.user.id),403,"Only the assigned lead can upload required service photos.");

@@ -1,3 +1,4 @@
+import {requireAssignmentAcceptance} from "./assignment-acceptance.js";
 import {can} from "../services/access.service.js";
 import {processSiteVisits} from "./security-visits.js";
 import {randomUUID} from "node:crypto";
@@ -142,6 +143,7 @@ export function travelComplianceRoutes(router,assignment){
   const job=await transaction(db=>assignment(db,req.user,v.destination));
   assert(!["Completed","Cancelled"].includes(job.data.status),409,"Service is closed.");
   const result=await transaction(async db=>{
+   await requireAssignmentAcceptance(db,req.user.id,v.destination);
    const recent=(await db.query("SELECT id FROM legalflow.travel_etas WHERE member=$1 AND assignment_id=$2 AND arrived_at IS NULL AND sent_at>now()-interval '1 minute' ORDER BY sent_at DESC LIMIT 1",[req.user.id,v.destination])).rows[0];
    if(recent){
     const updated=(await db.query("UPDATE legalflow.travel_etas SET expected_at=now()+$2*interval '1 second',planned_seconds=$2,origin_lat=$3,origin_lng=$4 WHERE id=$1 RETURNING *",[recent.id,v.quote.seconds,v.quote.lat,v.quote.lng])).rows[0];

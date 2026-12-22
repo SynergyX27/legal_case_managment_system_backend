@@ -1,3 +1,4 @@
+import {requireAssignmentAcceptance} from "./assignment-acceptance.js";
 import {workAccess} from "./security-compliance.js";
 import {syncGaps} from "./gps-gaps.js";
 import {randomUUID,createHmac,timingSafeEqual} from "node:crypto";
@@ -75,6 +76,7 @@ export function driveRoutes(router,assignment){
    assert(!(await workAccess(db,req.user.id)).blocked,409,"Availability approval is required before starting work.");
    assert(!(await syncGaps(db,req.user.id)).length,409,"Submit the missing GPS report before starting work.");
    const job=await assignment(db,req.user,destination);
+   await requireAssignmentAcceptance(db,req.user.id,destination);
    assert(!["Completed","Cancelled"].includes(job.data.status),409,"Destination is closed.");
    const timers=(await db.query("SELECT * FROM legalflow.task_time WHERE user_id=$1 AND ended_at IS NULL",[req.user.id])).rows;
    if (!timers.length) {
