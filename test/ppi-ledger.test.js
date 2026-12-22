@@ -78,6 +78,26 @@ test("PPI isolated ledger, actions, approval and duplicate prevention",async()=>
    assert.equal(Number(result.eligible),seconds);
    assert.equal(Number(result.incentive),seconds/3600*12);
   }
+  // A service timer alone must never generate payroll. A corrected day
+  // replaces the reference time, and repeated reads must not duplicate pay.
+  await pool.query("DELETE FROM legalflow.ppi_slots WHERE member='crew'");
+  await pool.query("DELETE FROM legalflow.task_time WHERE id='shift'");
+  await pool.query("INSERT INTO legalflow.task_time(id,user_id,assignment_id,started_at,ended_at,status) VALUES('service','crew','job',$1,$2,'Pending')",[day+"T01:00:00Z",day+"T02:00:00Z"]);
+  let refs=(await call("/ppi/crew","crew")).data;
+  assert.equal(Number(refs.base),0);
+  await pool.query("INSERT INTO legalflow.task_time(id,user_id,started_at,ended_at,status) VALUES('shift','crew',$1,$2,'Approved')",[day+"T01:00:00Z",day+"T03:00:00Z"]);
+  refs=(await call("/ppi/crew","crew")).data;
+  assert.equal(Number(refs.base),40);
+  assert.equal(Number(refs.approved_base),40);
+  await pool.query("UPDATE legalflow.task_time SET ended_at=$1,status='Pending' WHERE id='shift'",[day+"T04:00:00Z"]);
+  refs=(await call("/ppi/crew","crew")).data;
+  assert.equal(Number(refs.base),60);
+  assert.equal(Number(refs.approved_base),0);
+  await pool.query("UPDATE legalflow.task_time SET status='Approved' WHERE id='shift'");
+  refs=(await call("/ppi/crew","crew")).data;
+  assert.equal(Number(refs.approved_base),60);
+  assert.equal((await call("/ppi/crew","crew")).data.base,refs.base);
+  await pool.query("DELETE FROM legalflow.task_time WHERE id='service'");
   // A prior day consumes the weekly budget, leaving only one hour today.
   await pool.query("DELETE FROM legalflow.ppi_slots WHERE member='crew'");
   await pool.query("UPDATE legalflow.ppi_member_settings SET settings=$1 WHERE member='crew'",[JSON.stringify({rank:"C3",dailyHours:8,fraction:1,weeklyHours:2,thresholdOverride:0})]);

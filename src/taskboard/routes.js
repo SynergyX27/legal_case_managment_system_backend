@@ -1,5 +1,5 @@
 import {requireAssignmentAcceptance} from "./assignment-acceptance.js";
-import {ppiRoutes,ppiAction,ppiArrival} from "./ppi.js";
+import {ppiRoutes,ppiAction,ppiArrival,syncAttendanceEarnings} from "./ppi.js";
 import {syncGaps} from "./gps-gaps.js";
 import {locationRoutes,servicePoint,geocodeAddress} from "./service-locations.js";
 import { findUser } from "../models/user.model.js";
@@ -277,7 +277,13 @@ taskboard.get("/state", async (req, res) => {
   const times = (
     await pool.query(
       `SELECT t.*, a.case_id AS attendance_case_id,a.data->>'title' AS attendance_service_title,
-          c.number AS attendance_case_number, CASE WHEN t.assignment_id IS NOT NULL THEN
+          c.number AS attendance_case_number,
+          CASE WHEN t.assignment_id IS NULL THEN coalesce((
+           SELECT json_agg(json_build_object('id',s.id,'title',j.data->>'title','start',s.started_at,'end',s.ended_at,'status',s.status,'breaks',s.breaks) ORDER BY s.started_at)
+           FROM legalflow.task_time s JOIN legalflow.task_assignments j ON j.id=s.assignment_id
+           WHERE s.user_id=t.user_id AND s.started_at<coalesce(t.ended_at,now()) AND coalesce(s.ended_at,now())>t.started_at
+          ),'[]') ELSE '[]' END AS attendance_services,
+          CASE WHEN t.assignment_id IS NOT NULL THEN
           COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id)
         ELSE d.approver END AS "attendance_approver"
        FROM legalflow.task_time t
@@ -293,7 +299,7 @@ taskboard.get("/state", async (req, res) => {
            AND COALESCE(ct.ended_at,now())>t.started_at
        ) d ON t.assignment_id IS NULL
        WHERE ${u.role === "owner" || attendanceDelegate(u) ? "TRUE" : u.role === "crew" ? "t.user_id=$1" :
-         "COALESCE(CASE WHEN t.assignment_id IS NOT NULL THEN COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) ELSE d.approver END,'')=$1"}
+         "COALESCE(CASE WHEN t.assignment_id IS NOT NULL THEN COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) ELSE coalesce((SELECT cp.manager_id FROM legalflow.crew_profiles cp WHERE cp.user_id=t.user_id),d.approver) END,'')=$1"}
        ORDER BY t.started_at DESC LIMIT 3000`,
       u.role === "owner" || attendanceDelegate(u) ? [] : [u.id],
     )
@@ -1623,10 +1629,13 @@ taskboard.post("/time/:id/submit", async (req,res)=>{
 taskboard.get("/attendance-review", async (req,res) => {
   assert(attendanceDelegate(req.user),403,"Attendance approval permission required.");
   const rows=(await pool.query(`SELECT t.id,t.user_id,u.name AS crew_name,t.assignment_id,
-    a.data->>'title' AS service_name,t.started_at,t.ended_at,t.submitted_at,t.status
+    a.data->>'title' AS service_name,t.started_at,t.ended_at,t.submitted_at,t.status,
+    coalesce((SELECT json_agg(json_build_object('id',s.id,'title',j.data->>'title','start',s.started_at,'end',s.ended_at,'status',s.status,'breaks',s.breaks) ORDER BY s.started_at)
+     FROM legalflow.task_time s JOIN legalflow.task_assignments j ON j.id=s.assignment_id
+     WHERE s.user_id=t.user_id AND s.started_at<t.ended_at AND coalesce(s.ended_at,now())>t.started_at),'[]') AS services
     FROM legalflow.task_time t JOIN legalflow.users u ON u.id=t.user_id
     LEFT JOIN legalflow.task_assignments a ON a.id=t.assignment_id
-    WHERE t.status='Pending' AND t.ended_at IS NOT NULL
+    WHERE t.status='Pending' AND t.assignment_id IS NULL AND t.ended_at IS NOT NULL
     ORDER BY COALESCE(t.submitted_at,t.ended_at) DESC LIMIT 500`)).rows;
   res.set("Cache-Control","private, no-store").json(rows);
 });
@@ -1647,13 +1656,10 @@ taskboard.post("/time/:id/review", async (req, res) => {
         [t.id],
       )
     ).rows[0];
-    if (t.assignment_id) {
-      const service = (await db.query("SELECT COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) AS approver FROM legalflow.task_assignments a LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE a.id=$1", [t.assignment_id])).rows[0];
-      assert(attendanceDelegate(req.user) || (req.user.role === "manager" && service?.approver === req.user.id), 403, "Only the assigned service attendance manager can approve these hours.");
-    } else {
-      const approvers = (await db.query("SELECT DISTINCT COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) AS approver FROM legalflow.task_time t JOIN legalflow.task_assignments a ON a.id=t.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE t.user_id=$1 AND t.started_at<$3 AND COALESCE(t.ended_at,now())>$2", [t.user_id,t.started_at,t.ended_at || new Date()])).rows;
-      assert(attendanceDelegate(req.user) || (req.user.role === "manager" && approvers.length > 0 && approvers.every(a => a.approver === req.user.id)), 403, "Only the responsible attendance manager can approve this day. Days with multiple or no service managers need separate review.");
-    }
+    assert(!t.assignment_id,409,"Service time is reference only. Approve the day attendance for payroll.");
+    const approvers = (await db.query("SELECT DISTINCT COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) AS approver FROM legalflow.task_time t JOIN legalflow.task_assignments a ON a.id=t.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE t.user_id=$1 AND t.started_at<$3 AND COALESCE(t.ended_at,now())>$2", [t.user_id,t.started_at,t.ended_at || new Date()])).rows;
+    const profile=(await db.query("SELECT manager_id FROM legalflow.crew_profiles WHERE user_id=$1",[t.user_id])).rows[0];
+    assert(attendanceDelegate(req.user) || (req.user.role === "manager" && (profile?.manager_id===req.user.id || approvers.length > 0 && approvers.every(a => a.approver === req.user.id))), 403, "Only the responsible attendance manager can approve this day.");
     assert(
       t.ended_at,
       409,
@@ -1668,34 +1674,6 @@ taskboard.post("/time/:id/review", async (req, res) => {
     if (!t.assignment_id) {
       const standingData=await standing(db,{role:"owner"},t.user_id);
       assert(!standingData.violations.length,409,"Resolve crew restrictions before approving day time.");
-      const cases = (
-        await db.query(
-          "SELECT * FROM legalflow.task_time WHERE user_id=$1 AND assignment_id IS NOT NULL AND started_at<$3 AND COALESCE(ended_at,now())>$2 ORDER BY started_at",
-          [t.user_id, t.started_at, t.ended_at],
-        )
-      ).rows;
-      assert(
-        cases.every((c) => c.status === "Approved"),
-        409,
-        "Some case hours still need their case manager’s approval. Review Case hours first, then approve this day.",
-      );
-      assert(
-        cases.every(
-          (c) => c.started_at >= t.started_at && c.ended_at <= t.ended_at,
-        ),
-        409,
-        "Case time falls outside this day. Correct the clock boundaries before approving.",
-      );
-      assert(
-        cases.every((c, i) => !i || cases[i - 1].ended_at <= c.started_at),
-        409,
-        "Case time entries overlap. Correct the overlapping entries before approval.",
-      );
-      assert(
-        cases.reduce((sum, c) => sum + netHours(c), 0) <= netHours(t) + 0.0001,
-        409,
-        "Case hours exceed the day’s working hours. Check break times and correct the records.",
-      );
       const overlap = await db.query(
         "SELECT 1 FROM legalflow.task_time WHERE user_id=$1 AND assignment_id IS NULL AND id<>$4 AND started_at<$3 AND COALESCE(ended_at,now())>$2",
         [t.user_id, t.started_at, t.ended_at, t.id],
@@ -1710,6 +1688,7 @@ taskboard.post("/time/:id/review", async (req, res) => {
       "UPDATE legalflow.task_time SET status='Approved',reviewed_by=$2,reviewed_at=now() WHERE id=$1",
       [t.id, req.user.id],
     );
+    if (!t.assignment_id) await syncAttendanceEarnings(db,t.user_id,[t.started_at,t.ended_at]);
     await audit(db, req.user, t.id, "Time approved", t, { status: "Approved" });
   });
   res.json({ ok: true });
@@ -1777,6 +1756,7 @@ taskboard.patch("/time/:id", async (req, res) => {
         "UPDATE legalflow.task_time SET status='Pending',reviewed_by=NULL,reviewed_at=NULL WHERE user_id=$1 AND assignment_id IS NULL AND (started_at<$3 AND ended_at>$2 OR started_at<$5 AND ended_at>$4)",
         [t.user_id, t.started_at, t.ended_at, v.start, v.end],
       );
+    if (!t.assignment_id) await syncAttendanceEarnings(db,t.user_id,[t.started_at,t.ended_at,v.start,v.end]);
     await audit(db, req.user, t.id, "Correction: " + v.reason, t, v);
   });
   res.json({ ok: true });

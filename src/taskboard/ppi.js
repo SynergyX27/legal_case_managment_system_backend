@@ -69,41 +69,62 @@ async function sync(db,member,at=new Date()){
  const s=await config(db,member,at),cal=await calendar(db,s.timezone,at);
  const st=await standing(db,{role:"owner"},member);
  const rate=(await db.query("SELECT hourly,paid_drive,paid_break FROM legalflow.field_rates WHERE member=$1",[member])).rows[0];
- const now=Date.now(), start=+new Date(cal.start), end=Math.min(+new Date(cal.finish),Math.floor(now/900000)*900000);
+ const now=Date.now(), start=+new Date(cal.start), end=Math.min(+new Date(cal.finish),now);
  const activated=+(new Date((await db.query("SELECT updated_at FROM legalflow.ppi_settings WHERE id=true")).rows[0].updated_at));
  const firstActivated=+(new Date((await db.query("SELECT applied_at FROM legalflow.migrations WHERE name='039_crew_ppi.sql'")).rows[0]?.applied_at||activated));
  const times=(await db.query("SELECT * FROM legalflow.task_time WHERE user_id=$1 AND started_at<$3 AND coalesce(ended_at,now())>$2",[member,cal.start,cal.finish])).rows;
  const events=(await db.query("SELECT occurred_at,score_after,kpi FROM legalflow.ppi_events WHERE member=$1 AND day=$2 ORDER BY occurred_at,id",[member,cal.day])).rows;
  const shift=times.filter(t=>!t.assignment_id);
- const records=shift.length?shift:times;
+ const records=shift; // Day attendance is the sole payroll source.
  const intervals=records.map(t=>[t.started_at,t.ended_at||new Date(now)]);
  const breaks=records.flatMap(t=>[...(t.breaks||[]).filter(b=>b.start&&b.end).map(b=>[b.start,b.end]),...(t.break_started_at?[[t.break_started_at,t.ended_at||new Date(now)]]:[])]);
  const drives=(await db.query("SELECT started_at,ended_at FROM legalflow.field_drives WHERE user_id=$1 AND started_at<$3 AND coalesce(ended_at,now())>$2",[member,cal.start,cal.finish])).rows;
  const driveIntervals=drives.map(t=>[t.started_at,t.ended_at||new Date(now)]);
  const total=(a,b)=>overlapSeconds(intervals,breaks,a,b);
  const prior=(await db.query("SELECT coalesce(sum(eligible_seconds),0) AS week FROM legalflow.ppi_slots WHERE member=$1 AND day >= $2 AND day<$3",[member,cal.week,cal.day])).rows[0];
- const existing=(await db.query("SELECT slot_start,eligible_seconds FROM legalflow.ppi_slots WHERE member=$1 AND day=$2",[member,cal.day])).rows;
- const seen=new Set(existing.map(r=>+new Date(r.slot_start)));let used=existing.reduce((a,r)=>a+Number(r.eligible_seconds),0),week=Number(prior.week)+used;
- for(let a=Math.ceil(Math.max(start,firstActivated)/900000)*900000;a+900000<=end;a+=900000){
-  if(seen.has(a))continue;
-  const b=a+900000,worked=total(a,b);
-  if(!worked)continue;
-  const ev=events.filter(e=>+new Date(e.occurred_at)<=a).at(-1);
-  const score=Number(ev?.score_after||0),kpi=st.score;
-  const calc=incentive(score,kpi,st.rank,s);
-  const eligible=calc.rate>0&&st.status==="Active"?eligibleSeconds(worked,used,week,s):0;
-  const approved=records.filter(t=>+new Date(t.started_at)<b&&+(new Date(t.ended_at||now))>a).every(t=>t.status==="Approved");
-  const baseSeconds=rate?Math.max(0,worked-(rate.paid_drive?0:Math.min(worked,overlapSeconds(driveIntervals,[],a,b)))):0;
-  const base=baseSeconds/3600*Number(rate?.hourly||0);
+ const existing=(await db.query("SELECT * FROM legalflow.ppi_slots WHERE member=$1 AND day=$2",[member,cal.day])).rows;
+ const snapshots=new Map(existing.map(r=>[+new Date(r.slot_start),r]));
+ let used=0,week=Number(prior.week);
+ const first=Math.max(start,firstActivated);
+ for(let a=Math.floor(first/900000)*900000;a<end;a+=900000){
+  const b=Math.min(a+900000,+new Date(cal.finish)),until=Math.min(b,now);
+  // A stopped shift can be reconciled immediately. Running shifts accrue in
+  // completed quarters only.
+  const closed=records.some(t=>t.ended_at&&+new Date(t.ended_at)<=now&&+new Date(t.ended_at)>a&&+new Date(t.started_at)<b);
+  if(b>now&&!closed)break;
+  const worked=total(Math.max(a,first),until),old=snapshots.get(a);
+  if(!worked){
+   if(old)await db.query("DELETE FROM legalflow.ppi_slots WHERE member=$1 AND slot_start=$2",[member,new Date(a)]);
+   continue;
+  }
+  const ev=events.filter(e=>+new Date(e.occurred_at)<=Math.max(a,first)).at(-1);
+  const score=old?Number(old.ppi):Number(ev?.score_after||0),kpi=old?old.kpi:st.score;
+  const calc=old?{threshold:old.threshold,rate:Number(old.hourly_rate)}:incentive(score,kpi,st.rank,s);
+  const policy=old?old.settings:s;
+  const eligible=calc.rate>0&&Number(kpi)>=65?eligibleSeconds(worked,used,week,policy):0;
+  const approved=records.filter(t=>+new Date(t.started_at)<until&&+new Date(t.ended_at||now)>a).every(t=>t.status==="Approved");
+  const baseSeconds=rate?Math.max(0,worked-(rate.paid_drive?0:Math.min(worked,overlapSeconds(driveIntervals,[],a,until)))):0;
+  const base=old&&Number(old.worked_seconds)>0?Number(old.base_amount)/Number(old.worked_seconds)*worked:baseSeconds/3600*Number(rate?.hourly||0);
   await db.query(`INSERT INTO legalflow.ppi_slots(member,day,slot_start,slot_end,worked_seconds,eligible_seconds,ppi,kpi,threshold,hourly_rate,base_amount,incentive_amount,approved,settings)
-   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT DO NOTHING`,
-   [member,cal.day,new Date(a),new Date(b),worked,eligible,score,kpi,calc.threshold,calc.rate,base,eligible/3600*calc.rate,approved,JSON.stringify(s)]);
+   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+   ON CONFLICT(member,slot_start) DO UPDATE SET worked_seconds=excluded.worked_seconds,
+   eligible_seconds=excluded.eligible_seconds,base_amount=excluded.base_amount,
+   incentive_amount=excluded.incentive_amount,approved=excluded.approved`,
+   [member,cal.day,new Date(a),new Date(b),worked,eligible,score,kpi,calc.threshold,calc.rate,base,eligible/3600*calc.rate,approved,JSON.stringify(policy)]);
   used+=eligible;week+=eligible;
  }
- await db.query(`UPDATE legalflow.ppi_slots p SET approved=true WHERE member=$1 AND day=$2 AND NOT approved
-  AND EXISTS(SELECT 1 FROM legalflow.task_time t WHERE t.user_id=$1 AND t.started_at<p.slot_end AND coalesce(t.ended_at,now())>p.slot_start AND t.status='Approved')
-  AND NOT EXISTS(SELECT 1 FROM legalflow.task_time t WHERE t.user_id=$1 AND t.started_at<p.slot_end AND coalesce(t.ended_at,now())>p.slot_start AND t.status<>'Approved')`,[member,cal.day]);
+ // Remove stale slots after a correction that shortened the shift.
+ await db.query("DELETE FROM legalflow.ppi_slots WHERE member=$1 AND day=$2 AND slot_start >= $3",[member,cal.day,new Date(Math.ceil(end/900000)*900000)]);
  return {s,cal,st,rate,score:Number(events.at(-1)?.score_after||0)};
+}
+export async function syncAttendanceEarnings(db,member,dates){
+ const s=await config(db,member);
+ const days=new Map();
+ for(const date of dates){
+  const cal=await calendar(db,s.timezone,new Date(date));
+  days.set(cal.day,cal.start);
+ }
+ for(const [,at] of [...days].sort(([a],[b])=>a.localeCompare(b))) await sync(db,member,new Date(at));
 }
 export function ppiRoutes(router){
  router.get("/ppi/settings",async(req,res)=>{assert(["owner","manager"].includes(req.user.role),403,"Office access required.");res.json(await config(pool));});
@@ -120,7 +141,9 @@ export function ppiRoutes(router){
   const q=z.object({period:z.enum(["day","week","month"]).default("day"),date:z.string().date().optional()}).parse(req.query);
   const result=await transaction(async db=>{
    await permission(db,req.user,req.params.member);
-   const state=await sync(db,req.params.member),day=q.date||state.cal.day;
+   const tz=(await config(db,req.params.member)).timezone;
+   const at=q.date?(await db.query("SELECT ($1::date + time '12:00') AT TIME ZONE $2 AS at",[q.date,tz])).rows[0].at:new Date();
+   const state=await sync(db,req.params.member,at),day=q.date||state.cal.day;
    const bounds=(await db.query(`SELECT date_trunc($1,$2::date::timestamp)::date::text AS start,
     (date_trunc($1,$2::date::timestamp)+('1 '||$1)::interval)::date::text AS finish`,[q.period,day])).rows[0];
    const sums=(await db.query(`SELECT coalesce(sum(worked_seconds),0) worked,coalesce(sum(eligible_seconds),0) eligible,
