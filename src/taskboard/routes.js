@@ -1586,7 +1586,8 @@ taskboard.post("/clock", async (req, res) => {
     }
     if (v.action === "case-finish") {
       assert(job, 409, "No case timer is running.");
-      const a=await assignment(db,req.user,job.assignment_id);
+      // The locked clock belongs to this crew member. Closing it must remain
+      // possible even if the assignment was reassigned or closed.
       await close(job);
     }
     if (v.action === "day-finish") {
@@ -1620,7 +1621,7 @@ taskboard.post("/time/:id/submit",async(req,res)=>{
   await transaction(async db=>{
     const t=(await db.query("SELECT * FROM legalflow.task_time WHERE id=$1 FOR UPDATE",[req.params.id])).rows[0];
     assert(t && t.user_id===req.user.id && t.assignment_id && t.ended_at,404,"Service time not found.");
-    await db.query("UPDATE legalflow.task_time SET status='Recorded' WHERE id=$1",[t.id]);
+    await db.query("UPDATE legalflow.task_time SET status=CASE WHEN status='Approved' THEN status ELSE 'Recorded' END WHERE id=$1",[t.id]);
   });
   res.json({ok:true});
 });

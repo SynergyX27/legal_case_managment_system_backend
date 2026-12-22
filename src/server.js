@@ -22,6 +22,9 @@ try {
   );
 }
 await pool.query("SELECT 1 FROM legalflow.mobile_sessions LIMIT 1");
+if (!(await pool.query("SELECT 1 FROM legalflow.migrations WHERE name='040_service_time_reference.sql'")).rowCount)
+  throw new Error("Run npm run migrate for service attendance reference support before starting this API.");
+
 try { await pool.query("SELECT 1 FROM legalflow.ppi_invitations LIMIT 1"); }
 catch { throw new Error("PPI requires migration 039. Back up the database and run npm run migrate before starting this API."); }
 try {
