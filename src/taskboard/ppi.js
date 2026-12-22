@@ -110,6 +110,10 @@ export function ppiRoutes(router){
   const {settings,reason}=z.object({settings:settingsSchema,reason:z.string().trim().min(3).max(1000)}).parse(req.body);
   await transaction(async db=>{const current=await config(db);const next={...current,...settings};await db.query("UPDATE legalflow.ppi_settings SET settings=$1,updated_by=$2,updated_at=now() WHERE id=true",[JSON.stringify(next),req.user.id]);await audit(db,null,req.user.id,reason,{type:"global settings",before:current,after:next});});res.json({ok:true});
  });
+ router.get("/ppi/invitations",async(req,res)=>{
+  assert(req.user.role==="crew",403,"Crew access required.");
+  res.json((await pool.query("SELECT assignment_id,accepted_at FROM legalflow.ppi_invitations WHERE member=$1 AND accepted_at IS NOT NULL",[req.user.id])).rows);
+ });
  router.get("/ppi/:member",async(req,res)=>{
   const q=z.object({period:z.enum(["day","week","month"]).default("day"),date:z.string().date().optional()}).parse(req.query);
   const result=await transaction(async db=>{
@@ -151,10 +155,6 @@ export function ppiRoutes(router){
  router.post("/ppi/:member/adjust",async(req,res)=>{
   const v=z.object({points:n(-100,100).refine(x=>x!==0),reason:z.string().trim().min(3).max(1000),requestId:z.string().uuid()}).parse(req.body);
   await transaction(async db=>{await permission(db,req.user,req.params.member,true);await eventScore(db,req.params.member,"manual","manual:"+v.requestId,v.reason,req.user.id,null,v.points);});res.json({ok:true});
- });
- router.get("/ppi/invitations",async(req,res)=>{
-  assert(req.user.role==="crew",403,"Crew access required.");
-  res.json((await pool.query("SELECT assignment_id,accepted_at FROM legalflow.ppi_invitations WHERE member=$1 AND accepted_at IS NOT NULL",[req.user.id])).rows);
  });
  router.post("/ppi/assignments/:id/accept",async(req,res)=>{
   assert(req.user.role==="crew",403,"Crew access required.");

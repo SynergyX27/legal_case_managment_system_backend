@@ -16,6 +16,8 @@ test("PPI permissions, settings, score and idempotency",async()=>{
   const r=express.Router();ppiRoutes(r);app.use(r);app.use((e,req,res,next)=>res.status(e.status||500).json({error:e.message}));
   server=app.listen(0,"127.0.0.1");await new Promise(r=>server.once("listening",r));
   async function call(path,user,method="GET",body){const r=await fetch("http://127.0.0.1:"+server.address().port+path,{method,headers:{"x-user":user,"content-type":"application/json"},body:body?JSON.stringify(body):undefined});return {status:r.status,data:await r.json()};}
+  assert.equal((await call("/ppi/invitations","crew")).status,200);
+  assert.deepEqual((await call("/ppi/invitations","crew")).data,[]);
   assert.equal((await call("/ppi/crew","other")).status,403);
   assert.equal((await call("/ppi/crew/settings","crew","PUT",{settings:{rank:"C3"},reason:"test policy"})).status,403);
   assert.equal((await call("/ppi/crew/settings","manager","PUT",{settings:{rank:"C3",dailyHours:8},reason:"test policy"})).status,200);
