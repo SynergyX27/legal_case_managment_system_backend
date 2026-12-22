@@ -130,7 +130,7 @@ export function ppiRoutes(router){
  router.get("/ppi/settings",async(req,res)=>{assert(["owner","manager"].includes(req.user.role),403,"Office access required.");res.json(await config(pool));});
  router.put("/ppi/settings",async(req,res)=>{
   assert(can(req.user,"ppi.manage"),403,"PPI management permission required.");
-  const {settings,reason}=z.object({settings:settingsSchema,reason:z.string().trim().min(3).max(1000)}).parse(req.body);
+  const {settings,reason}=z.object({settings:settingsSchema.extend({startingKpi:n(0,100).optional()}),reason:z.string().trim().min(3).max(1000)}).parse(req.body);
   await transaction(async db=>{const current=await config(db);const next={...current,...settings};await db.query("UPDATE legalflow.ppi_settings SET settings=$1,updated_by=$2,updated_at=now() WHERE id=true",[JSON.stringify(next),req.user.id]);await audit(db,null,req.user.id,reason,{type:"global settings",before:current,after:next});});res.json({ok:true});
  });
  router.get("/ppi/invitations",async(req,res)=>{

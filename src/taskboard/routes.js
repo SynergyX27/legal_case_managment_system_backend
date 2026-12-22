@@ -433,6 +433,7 @@ taskboard.post("/crew", async (req, res) => {
         { arrangement: v.arrangement, area: v.area, onboarding: {} },
       ],
     );
+    await db.query("INSERT INTO legalflow.crew_standing(member,rank) VALUES($1,'C1') ON CONFLICT DO NOTHING",[key]);
     await audit(db, req.user, key, "Crew account created", null, {
       name: v.name,
     });

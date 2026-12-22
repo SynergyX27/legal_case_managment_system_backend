@@ -1,5 +1,5 @@
 export const defaults={
- timezone:"America/New_York", multiplier:[2,1.75,1.5,1.25], rob:[0.10,0.15,0.20],
+ startingKpi:75, timezone:"America/New_York", multiplier:[2,1.75,1.5,1.25], rob:[0.10,0.15,0.20],
  thresholdOverride:null, increment:1, rounding:"proportional", dailyHours:8, weeklyHours:40, fraction:1,
  points:{accept30:15,accept60:7,accept120:0,arrivalOnTime:0,dutySubmitted:0,reviewAccepted:15,reviewChanges:-10},
  dutyPoints:{"SET-1":0,"SET-2":0,TRA:0,VAL:0,LOC:0},

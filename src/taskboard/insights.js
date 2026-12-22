@@ -1,5 +1,5 @@
 import { summary } from "./field-reports.js";
-import { standingState } from "./standing-policy.js";
+import { standingState, getStartingKpi } from "./standing-policy.js";
 import { z } from "zod";
 import { pool } from "../config/database.js";
 import { assert } from "../utils/errors.js";
@@ -77,6 +77,7 @@ export function insightRoutes(router) {
     if (section === "crew") {
       // The standing KPI uses a rolling 30-day window, independent of report dates.
       const now = new Date(), since = new Date(+now - 30 * 86400000);
+      const startingKpi=await getStartingKpi(pool);
       const { rows: settings } = await pool.query(`
         SELECT p.user_id,s.adjustment,s.rank,s.last_activity,s.inactivity_days,
           p.data->>'performance' AS legacy,
@@ -88,7 +89,7 @@ export function insightRoutes(router) {
       for (let i=0;i<settings.length;i+=4) {
         await Promise.all(settings.slice(i,i+4).map(async p => {
           const report = await summary(p.user_id,since,now);
-          const state = standingState(report.kpi.score,Number(p.adjustment||0)+(Number(p.legacy)||0),p.open,p.last_activity||now,p.inactivity_days||30);
+          const state = standingState(report.kpi.score,Number(p.adjustment||0)+(Number(p.legacy)||0),p.open,p.last_activity||now,p.inactivity_days||30,+now,startingKpi);
           const person = people.find(x=>x.id===p.user_id);
           if (person) Object.assign(person,{score:state.score,status:state.status});
         }));

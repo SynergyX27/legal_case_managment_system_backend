@@ -10,5 +10,10 @@ test("restrictions persist after KPI recovery and inactivity is configurable",()
  const now=Date.now();
  assert.equal(standingState(64,1,1,now,30,now).status,"Restricted");
  assert.equal(standingState(80,0,0,now-3*86400000,2,now).status,"Inactive");
- assert.equal(standingState(null,0,0,now,30,now).score,null);
+ assert.equal(standingState(null,0,0,now,30,now).score,75);
+ assert.equal(standingState(null,20,0,now,30,now).score,95);
+ assert.equal(standingState(null,40,0,now,30,now).score,100);
+ assert.equal(standingState(null,-11,0,now,30,now).status,"Deactivated");
+ assert.equal(standingState(null,0,0,now,30,now,80).score,80);
+ assert.equal(standingState(90,2,0,now,30,now,75).score,92);
 });

@@ -1,6 +1,6 @@
 import {escalateTravel} from "./travel-compliance.js";
 import {can} from "../services/access.service.js";
-import {standingState} from "./standing-policy.js";
+import {standingState,getStartingKpi} from "./standing-policy.js";
 import {randomUUID} from "node:crypto";
 import {z} from "zod";
 import {pool,transaction} from "../config/database.js";
@@ -37,9 +37,10 @@ export async function standing(db,user,member){
  const elapsed=Math.max(0,Number(s.elapsed));
  const now=new Date(), start=new Date(+now-30*86400000);
  const report=await summary(member,start,now,db);
+ const startingKpi=await getStartingKpi(db);
  const legacy=(await db.query("SELECT data->>'performance' AS adjustment FROM legalflow.crew_profiles WHERE user_id=$1",[member])).rows[0];
  if(elapsed){
-  const current=report.kpi.score==null?null:report.kpi.score+Number(s.adjustment)+(Number(legacy?.adjustment)||0);
+  const current=(report.kpi.score??startingKpi)+Number(s.adjustment)+(Number(legacy?.adjustment)||0);
   const amount=current==null?0:Math.round(Math.min(elapsed*Number(s.recovery),Math.max(0,100-current))*10)/10;
   await db.query("UPDATE legalflow.crew_standing SET adjustment=adjustment+$2,recovery_day=(now() AT TIME ZONE 'UTC')::date WHERE member=$1",[member,amount]);
   await event(db,member,"recovery",amount,"Daily KPI recovery");
@@ -47,7 +48,7 @@ export async function standing(db,user,member){
   if(amount>0)await notify(db,member,`Daily KPI recovery applied: +${amount.toFixed(1)} points.`);
  }
  const open=(await db.query("SELECT id,category,reason,requirements,created_at FROM legalflow.crew_standing_events WHERE member=$1 AND kind='violation' AND resolved_at IS NULL ORDER BY created_at DESC",[member])).rows;
- const result=standingState(report.kpi.score,Number(s.adjustment)+(Number(legacy?.adjustment)||0),open.length,s.last_activity,s.inactivity_days);
+ const result=standingState(report.kpi.score,Number(s.adjustment)+(Number(legacy?.adjustment)||0),open.length,s.last_activity,s.inactivity_days,Date.now(),startingKpi);
  return {...result,metrics:report.kpi,baseScore:report.kpi.score,timeScore:report.efficiency,rank:s.rank,recovery:Number(s.recovery),inactivityDays:s.inactivity_days,violations:open,hours:report.hours,assignmentTotal:report.assignmentTotal,adjustment:Number(s.adjustment)};
 }
 export async function requireAssignable(db,member){
