@@ -64,7 +64,7 @@ export async function ppiAction(db,member,kind,source,reason,actor=null,assignme
  const points=duty?Number(s.dutyPoints?.[duty]??s.points[kind]??0):Number(s.points[kind]||0);
  if(points!==0)await eventScore(db,member,kind,source,reason,actor,assignment,points);
 }
-async function sync(db,member,at=new Date()){
+async function sync(db,member,at=new Date(),repriceDay=false){
  await lock(db,member);
  const s=await config(db,member,at),cal=await calendar(db,s.timezone,at);
  const st=await standing(db,{role:"owner"},member);
@@ -85,7 +85,9 @@ async function sync(db,member,at=new Date()){
  const existing=(await db.query("SELECT * FROM legalflow.ppi_slots WHERE member=$1 AND day=$2",[member,cal.day])).rows;
  const snapshots=new Map(existing.map(r=>[+new Date(r.slot_start),r]));
  let used=0,week=Number(prior.week);
- const first=Math.max(start,firstActivated);
+ // Explicit repricing uses the selected day's final score for the whole day.
+ const first=repriceDay?start:Math.max(start,firstActivated);
+ const dayScore=Number(events.at(-1)?.score_after||0);
  for(let a=Math.floor(first/900000)*900000;a<end;a+=900000){
   const b=Math.min(a+900000,+new Date(cal.finish)),until=Math.min(b,now);
   // A stopped shift can be reconciled immediately. Running shifts accrue in
@@ -98,18 +100,20 @@ async function sync(db,member,at=new Date()){
    continue;
   }
   const ev=events.filter(e=>+new Date(e.occurred_at)<=Math.max(a,first)).at(-1);
-  const score=old?Number(old.ppi):Number(ev?.score_after||0),kpi=old?old.kpi:st.score;
-  const calc=old?{threshold:old.threshold,rate:Number(old.hourly_rate)}:incentive(score,kpi,st.rank,s);
-  const policy=old?old.settings:s;
+  const score=repriceDay?dayScore:old?Number(old.ppi):Number(ev?.score_after||0),kpi=repriceDay?st.score:old?old.kpi:st.score;
+  const calc=old&&!repriceDay?{threshold:old.threshold,rate:Number(old.hourly_rate)}:incentive(score,kpi,st.rank,s);
+  const policy=old&&!repriceDay?old.settings:s;
   const eligible=calc.rate>0&&Number(kpi)>=65?eligibleSeconds(worked,used,week,policy):0;
   const approved=records.filter(t=>+new Date(t.started_at)<until&&+new Date(t.ended_at||now)>a).every(t=>t.status==="Approved");
   const baseSeconds=rate?Math.max(0,worked-(rate.paid_drive?0:Math.min(worked,overlapSeconds(driveIntervals,[],a,until)))):0;
-  const base=old&&Number(old.worked_seconds)>0?Number(old.base_amount)/Number(old.worked_seconds)*worked:baseSeconds/3600*Number(rate?.hourly||0);
+  const base=!repriceDay&&old&&Number(old.worked_seconds)>0?Number(old.base_amount)/Number(old.worked_seconds)*worked:baseSeconds/3600*Number(rate?.hourly||0);
   await db.query(`INSERT INTO legalflow.ppi_slots(member,day,slot_start,slot_end,worked_seconds,eligible_seconds,ppi,kpi,threshold,hourly_rate,base_amount,incentive_amount,approved,settings)
    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
    ON CONFLICT(member,slot_start) DO UPDATE SET worked_seconds=excluded.worked_seconds,
    eligible_seconds=excluded.eligible_seconds,base_amount=excluded.base_amount,
-   incentive_amount=excluded.incentive_amount,approved=excluded.approved`,
+   incentive_amount=excluded.incentive_amount,approved=excluded.approved,
+   ppi=excluded.ppi,kpi=excluded.kpi,threshold=excluded.threshold,
+   hourly_rate=excluded.hourly_rate,settings=excluded.settings`,
    [member,cal.day,new Date(a),new Date(b),worked,eligible,score,kpi,calc.threshold,calc.rate,base,eligible/3600*calc.rate,approved,JSON.stringify(policy)]);
   used+=eligible;week+=eligible;
  }
@@ -117,14 +121,14 @@ async function sync(db,member,at=new Date()){
  await db.query("DELETE FROM legalflow.ppi_slots WHERE member=$1 AND day=$2 AND slot_start >= $3",[member,cal.day,new Date(Math.ceil(end/900000)*900000)]);
  return {s,cal,st,rate,score:Number(events.at(-1)?.score_after||0)};
 }
-export async function syncAttendanceEarnings(db,member,dates){
+export async function syncAttendanceEarnings(db,member,dates,repriceDay=false){
  const s=await config(db,member);
  const days=new Map();
  for(const date of dates){
   const cal=await calendar(db,s.timezone,new Date(date));
   days.set(cal.day,cal.start);
  }
- for(const [,at] of [...days].sort(([a],[b])=>a.localeCompare(b))) await sync(db,member,new Date(at));
+ for(const [,at] of [...days].sort(([a],[b])=>a.localeCompare(b))) await sync(db,member,new Date(at),repriceDay);
 }
 export function ppiRoutes(router){
  router.get("/ppi/settings",async(req,res)=>{assert(["owner","manager"].includes(req.user.role),403,"Office access required.");res.json(await config(pool));});
@@ -179,7 +183,9 @@ export function ppiRoutes(router){
  });
  router.post("/ppi/:member/adjust",async(req,res)=>{
   const v=z.object({points:n(-100,100).refine(x=>x!==0),reason:z.string().trim().min(3).max(1000),requestId:z.string().uuid()}).parse(req.body);
-  await transaction(async db=>{await permission(db,req.user,req.params.member,true);await eventScore(db,req.params.member,"manual","manual:"+v.requestId,v.reason,req.user.id,null,v.points);});res.json({ok:true});
+  await transaction(async db=>{await permission(db,req.user,req.params.member,true);await eventScore(db,req.params.member,"manual","manual:"+v.requestId,v.reason,req.user.id,null,v.points);
+   await syncAttendanceEarnings(db,req.params.member,[new Date()],true);
+  });res.json({ok:true});
  });
  router.post("/ppi/assignments/:id/accept",async(req,res)=>{
   assert(req.user.role==="crew",403,"Crew access required.");

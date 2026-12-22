@@ -128,5 +128,19 @@ test("PPI isolated ledger, actions, approval and duplicate prevention",async()=>
   assert.equal((await call("/ppi/crew/adjust","manager","POST",body)).status,200);
   assert.equal((await call("/ppi/crew/adjust","manager","POST",body)).status,200);
   const data=await call("/ppi/crew","crew");assert.equal(data.status,200);assert.equal(data.data.score,60);assert.equal(data.data.history.length,1);assert.equal(data.data.rank,"C3");
+  // Manual adjustments reprice the entire selected day, including approved
+  // attendance and slots originally created without a base rate.
+  await pool.query("UPDATE legalflow.ppi_member_settings SET settings=$1 WHERE member='crew'",[JSON.stringify({rank:"C1",dailyHours:8,weeklyHours:40,fraction:1,thresholdOverride:40})]);
+  await pool.query("UPDATE legalflow.crew_standing SET rank='C1' WHERE member='crew'");
+  await pool.query("UPDATE legalflow.ppi_slots SET base_amount=0 WHERE member='crew' AND day=$1",[day]);
+  const adjusted=await call("/ppi/crew/adjust","manager","POST",{points:-15,reason:"Set test score to 45",requestId:"22345678-1234-4123-8123-123456789012"});
+  assert.equal(adjusted.status,200);
+  const repriced=(await call("/ppi/crew","crew")).data;
+  assert.equal(repriced.score,45);
+  assert.equal(Number(repriced.base),60);
+  assert.equal(Number(repriced.approved_base),60);
+  assert.equal(Number(repriced.incentive),1.5);
+  assert.equal(Number(repriced.approved_incentive),1.5);
+  assert.equal((await call("/ppi/crew","crew")).data.incentive,repriced.incentive);
  }finally{if(server)await new Promise(r=>server.close(r));await pool.end();await socket.stop();await db.close();}
 });

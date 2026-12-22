@@ -1688,7 +1688,7 @@ taskboard.post("/time/:id/review", async (req, res) => {
       "UPDATE legalflow.task_time SET status='Approved',reviewed_by=$2,reviewed_at=now() WHERE id=$1",
       [t.id, req.user.id],
     );
-    if (!t.assignment_id) await syncAttendanceEarnings(db,t.user_id,[t.started_at,t.ended_at]);
+    if (!t.assignment_id) await syncAttendanceEarnings(db,t.user_id,[t.started_at,t.ended_at],true);
     await audit(db, req.user, t.id, "Time approved", t, { status: "Approved" });
   });
   res.json({ ok: true });
