@@ -168,9 +168,14 @@ async function profileAccess(db, u, key, write = false) {
   );
   return row;
 }
+const attendanceDelegate = u => ["owner","manager","staff"].includes(u.role) && can(u,"attendance.approve_all");
 taskboard.use((req, res, next) => {
-  assert(req.user.role!=='owner'||isSuper(req.user)||["crew.create","crew.edit","crew.delete"].some((key)=>can(req.user,key)),403,'Task Board access requires a crew account management permission.');
-  assert(req.user.role!=='manager'||can(req.user,'cases.details'),403,'Ask the owner to enable case-detail access before using Task Board.');
+  if(req.user.role==="staff" && attendanceDelegate(req.user)){
+    assert((req.method==="GET" && req.path==="/attendance-review") || (req.method==="POST" && /^\/time\/[^/]+\/review$/.test(req.path)),403,"This permission grants attendance review access only.");
+    return next();
+  }
+  assert(req.user.role!=='owner'||isSuper(req.user)||attendanceDelegate(req.user)||["crew.create","crew.edit","crew.delete"].some((key)=>can(req.user,key)),403,'Task Board access requires a crew account management permission.');
+  assert(req.user.role!=='manager'||(can(req.user,'cases.details') || attendanceDelegate(req.user)),403,'Ask the owner to enable case-detail access before using Task Board.');
   const crewAccountRoute = (req.path === "/crew" && req.method === "POST") || (/^\/crew\/[^/]+$/.test(req.path) && ["PATCH", "DELETE"].includes(req.method));
   if(req.user.role==='manager' && req.method!=='GET' && !(req.method==='POST' && /^\/time\/[^/]+\/review$/.test(req.path)) && !crewAccountRoute && !(req.method==='POST' && /^\/assignments\/[^/]+\/(?:private\/[^/]+\/)?messages\/read$/.test(req.path)))assert(can(req.user,'cases.edit'),403,'Your manager account is read-only. Ask the owner to enable case editing before changing Task Board records.');
   assert(
@@ -282,10 +287,10 @@ taskboard.get("/state", async (req, res) => {
          WHERE ct.user_id=t.user_id AND ct.started_at<COALESCE(t.ended_at,now())
            AND COALESCE(ct.ended_at,now())>t.started_at
        ) d ON t.assignment_id IS NULL
-       WHERE ${u.role === "owner" ? "TRUE" : u.role === "crew" ? "t.user_id=$1" :
+       WHERE ${u.role === "owner" || attendanceDelegate(u) ? "TRUE" : u.role === "crew" ? "t.user_id=$1" :
          "COALESCE(CASE WHEN t.assignment_id IS NOT NULL THEN COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) ELSE d.approver END,'')=$1"}
        ORDER BY t.started_at DESC LIMIT 3000`,
-      u.role === "owner" ? [] : [u.id],
+      u.role === "owner" || attendanceDelegate(u) ? [] : [u.id],
     )
   ).rows;
   const updates = (
@@ -1608,6 +1613,16 @@ taskboard.post("/time/:id/submit", async (req,res)=>{
   });
   res.json({ok:true});
 });
+taskboard.get("/attendance-review", async (req,res) => {
+  assert(attendanceDelegate(req.user),403,"Attendance approval permission required.");
+  const rows=(await pool.query(`SELECT t.id,t.user_id,u.name AS crew_name,t.assignment_id,
+    a.data->>'title' AS service_name,t.started_at,t.ended_at,t.submitted_at,t.status
+    FROM legalflow.task_time t JOIN legalflow.users u ON u.id=t.user_id
+    LEFT JOIN legalflow.task_assignments a ON a.id=t.assignment_id
+    WHERE t.status='Pending' AND t.ended_at IS NOT NULL
+    ORDER BY COALESCE(t.submitted_at,t.ended_at) DESC LIMIT 500`)).rows;
+  res.set("Cache-Control","private, no-store").json(rows);
+});
 taskboard.post("/time/:id/review", async (req, res) => {
   await transaction(async (db) => {
     let t = (
@@ -1627,10 +1642,10 @@ taskboard.post("/time/:id/review", async (req, res) => {
     ).rows[0];
     if (t.assignment_id) {
       const service = (await db.query("SELECT COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) AS approver FROM legalflow.task_assignments a LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE a.id=$1", [t.assignment_id])).rows[0];
-      assert(req.user.role === "manager" && service?.approver === req.user.id, 403, "Only the assigned service attendance manager can approve these hours.");
+      assert(attendanceDelegate(req.user) || (req.user.role === "manager" && service?.approver === req.user.id), 403, "Only the assigned service attendance manager can approve these hours.");
     } else {
       const approvers = (await db.query("SELECT DISTINCT COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) AS approver FROM legalflow.task_time t JOIN legalflow.task_assignments a ON a.id=t.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE t.user_id=$1 AND t.started_at<$3 AND COALESCE(t.ended_at,now())>$2", [t.user_id,t.started_at,t.ended_at || new Date()])).rows;
-      assert(req.user.role === "manager" && approvers.length > 0 && approvers.every(a => a.approver === req.user.id), 403, "Only the responsible attendance manager can approve this day. Days with multiple or no service managers need separate review.");
+      assert(attendanceDelegate(req.user) || (req.user.role === "manager" && approvers.length > 0 && approvers.every(a => a.approver === req.user.id)), 403, "Only the responsible attendance manager can approve this day. Days with multiple or no service managers need separate review.");
     }
     assert(
       t.ended_at,

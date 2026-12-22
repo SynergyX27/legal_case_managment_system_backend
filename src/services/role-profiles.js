@@ -1,4 +1,5 @@
 export const permissionActions = [
+  ["attendance.approve_all", "Approve attendance for any crew member"],
   ["ppi.manage", "Manage crew PPI settings and adjustments"],
   ["kpi.manage", "Manage crew KPI settings and adjustments"],
   ["taskboard.view", "View assigned services"],
@@ -449,6 +450,7 @@ export function eligiblePermission(base, key) {
     ].includes(key)
   )
     return base === "owner";
+  if (key === "attendance.approve_all") return ["owner", "manager", "staff"].includes(base);
   if (["ppi.manage", "kpi.manage"].includes(key)) return ["owner", "manager"].includes(base);
   if (["taskboard.view", "taskboard.view_all"].includes(key)) return ["owner", "manager"].includes(base);
   if (["team.assign", "crew.create", "crew.edit", "crew.delete"].includes(key))
