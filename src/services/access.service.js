@@ -42,7 +42,7 @@ export function effectivePermissions(u) {
       k,
       (u.permissions?.[k] ??
         u.role_permissions?.[k] ??
-        (k === "taskboard.view" ? (["owner","manager"].includes(u.role) && (u.permissions?.["cases.details"] ?? u.role_permissions?.["cases.details"] ?? !u.role_profile)) : k === "taskboard.view_all" ? false : !u.role_profile ? legacy[k] : false)) === true,
+        (k === "taskboard.create" || k === "taskboard.edit" ? ["owner","manager"].includes(u.role) && (u.permissions?.["cases.edit"] ?? u.role_permissions?.["cases.edit"] ?? !u.role_profile) === true : k === "taskboard.view" ? (["owner","manager"].includes(u.role) && (u.permissions?.["cases.details"] ?? u.role_permissions?.["cases.details"] ?? !u.role_profile)) : k === "taskboard.view_all" ? false : !u.role_profile ? legacy[k] : false)) === true,
     ]),
   );
 }

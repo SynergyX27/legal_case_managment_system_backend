@@ -1,5 +1,5 @@
 import {z} from "zod";
-import {isSuper} from "../services/access.service.js";
+import {isSuper,can} from "../services/access.service.js";
 import {env} from "../config/env.js";
 import {pool,transaction} from "../config/database.js";
 import {assert} from "../utils/errors.js";
@@ -18,14 +18,18 @@ export async function geocodeAddress(address){
  try{response=await fetch(url,{signal:AbortSignal.timeout(12000)});}catch{assert(false,503,"Google Maps could not be reached.");}
  assert(response.ok,503,"Google Maps could not be reached.");
  const body=await response.json();
- assert(body.status==="OK"&&body.results?.[0],422,"Address could not be located. Check the address or place the pin manually.");
+ if(body.status==="ZERO_RESULTS") assert(false,422,"Google could not locate this address. Add the town and country or place the pin manually.");
+ if(body.status!=="OK") assert(false,503,"Google Maps address lookup is unavailable ("+String(body.status||"unknown")+
+   "). Ask the administrator to check the server Geocoding API key, billing and API restrictions.");
+ assert(body.results?.[0]?.geometry?.location,422,"Address could not be located. Place the pin manually.");
  const r=body.results[0],p=r.geometry.location;
  return {lat:p.lat,lng:p.lng,formattedAddress:r.formatted_address,partial:!!r.partial_match};
 }
 export function locationRoutes(router,assignment){
  function owner(user){assert(isSuper(user),403,"Security is available to owners and super admins.");}
  router.post("/service-location/geocode",async(req,res)=>{
-  assert(["owner","manager"].includes(req.user.role),403,"Office access required.");
+  assert(["owner","manager"].includes(req.user.role) &&
+    (can(req.user,"taskboard.create") || can(req.user,"taskboard.edit")),403,"Service assignment permission required.");
   const {address}=z.object({address:z.string().trim().min(4).max(600)}).parse(req.body);
   res.json(await geocodeAddress(address));
  });

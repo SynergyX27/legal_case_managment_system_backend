@@ -174,10 +174,15 @@ taskboard.use((req, res, next) => {
     assert((req.method==="GET" && req.path==="/attendance-review") || (req.method==="POST" && /^\/time\/[^/]+\/review$/.test(req.path)),403,"This permission grants attendance review access only.");
     return next();
   }
-  assert(req.user.role!=='owner'||isSuper(req.user)||attendanceDelegate(req.user)||["crew.create","crew.edit","crew.delete"].some((key)=>can(req.user,key)),403,'Task Board access requires a crew account management permission.');
-  assert(req.user.role!=='manager'||(can(req.user,'cases.details') || attendanceDelegate(req.user)),403,'Ask the owner to enable case-detail access before using Task Board.');
+  assert(req.user.role!=='owner'||isSuper(req.user)||attendanceDelegate(req.user)||can(req.user,"taskboard.create")||can(req.user,"taskboard.edit")||["crew.create","crew.edit","crew.delete"].some((key)=>can(req.user,key)),403,'Task Board access requires a crew account management permission.');
+  assert(req.user.role!=='manager'||(can(req.user,'cases.details') || attendanceDelegate(req.user) || can(req.user,'taskboard.create') || can(req.user,'taskboard.edit')),403,'Ask the owner to enable case-detail access before using Task Board.');
   const crewAccountRoute = (req.path === "/crew" && req.method === "POST") || (/^\/crew\/[^/]+$/.test(req.path) && ["PATCH", "DELETE"].includes(req.method));
-  if(req.user.role==='manager' && req.method!=='GET' && !(req.method==='POST' && /^\/time\/[^/]+\/review$/.test(req.path)) && !crewAccountRoute && !(req.method==='POST' && /^\/assignments\/[^/]+\/(?:private\/[^/]+\/)?messages\/read$/.test(req.path)))assert(can(req.user,'cases.edit'),403,'Your manager account is read-only. Ask the owner to enable case editing before changing Task Board records.');
+  const serviceAction = (req.method==="POST" && (req.path==="/assignments" || /^\/assignments\/from-cases(?:\/preview)?$/.test(req.path))) ? "taskboard.create" :
+    req.method==="PUT" && /^\/assignments\/[^/]+$/.test(req.path) ? "taskboard.edit" : null;
+  if(serviceAction && ["owner","manager"].includes(req.user.role)) assert(can(req.user,serviceAction),403,"Service assignment permission required.");
+  const locationLookup=req.method==="POST" && req.path==="/service-location/geocode" &&
+    (can(req.user,"taskboard.create") || can(req.user,"taskboard.edit"));
+  if(req.user.role==='manager' && !serviceAction && !locationLookup && req.method!=='GET'  && !(req.method==='POST' && /^\/time\/[^/]+\/review$/.test(req.path)) && !crewAccountRoute && !(req.method==='POST' && /^\/assignments\/[^/]+\/(?:private\/[^/]+\/)?messages\/read$/.test(req.path)))assert(can(req.user,'cases.edit'),403,'Your manager account is read-only. Ask the owner to enable case editing before changing Task Board records.');
   assert(
     ["owner", "manager", "crew"].includes(req.user.role),
     403,
