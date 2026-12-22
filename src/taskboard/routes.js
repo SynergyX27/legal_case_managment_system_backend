@@ -230,7 +230,7 @@ taskboard.get("/state", async (req, res) => {
   const batchParameter = "$" + (jobValues.length + 2);
   const jobs = (
     await pool.query(
-      `SELECT a.*, (SELECT jsonb_object_agg(tc.user_id,worker.name) FROM legalflow.task_crew tc JOIN legalflow.users worker ON worker.id=tc.user_id WHERE tc.assignment_id=a.id) AS crew_names, (SELECT invoice_id FROM legalflow.service_invoice_assignments WHERE assignment_id=a.id) AS service_invoice_id,
+      `SELECT a.*, (SELECT u.name FROM legalflow.users u WHERE u.id=COALESCE(NULLIF(a.data->>'attendanceManagerId',''),c.manager_id,a.standalone_manager_id) AND u.deleted_at IS NULL AND u.status='Active' AND u.role IN ('manager','owner')) AS responsible_manager_name, COALESCE(NULLIF(a.data->>'attendanceManagerId',''),c.manager_id,a.standalone_manager_id) AS responsible_manager_id, (SELECT jsonb_object_agg(tc.user_id,worker.name) FROM legalflow.task_crew tc JOIN legalflow.users worker ON worker.id=tc.user_id WHERE tc.assignment_id=a.id) AS crew_names, (SELECT invoice_id FROM legalflow.service_invoice_assignments WHERE assignment_id=a.id) AS service_invoice_id,
         ARRAY(SELECT user_id FROM legalflow.task_crew tc WHERE tc.assignment_id=a.id) AS crew FROM legalflow.task_assignments a LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE ${jobCondition} ORDER BY (a.id=${focusParameter}) DESC NULLS LAST,(a.id=ANY(${batchParameter}::text[])) DESC,a.data->>'date',a.data->>'time' LIMIT 2000`,
       [...jobValues, focus ?? null, batch],
     )
@@ -346,6 +346,7 @@ taskboard.get("/state", async (req, res) => {
         workItems: jobData.workItems.map(({ priceCents: _price, ...item }) => item),
       } : {}),
       id: j.id,
+      responsibleManager: j.responsible_manager_id ? {id:j.responsible_manager_id,name:j.responsible_manager_name || "Office manager"} : null,
       caseId: j.case_id,
       managerId: j.standalone_manager_id,
       attendanceManagerId: jobData.attendanceManagerId || j.standalone_manager_id || cases.find(c => c.id === j.case_id)?.manager_id,

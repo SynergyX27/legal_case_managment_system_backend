@@ -11,7 +11,10 @@ async function contacts(db,user){
  return (await db.query(`SELECT u.id,u.name,u.avatar_version AS "avatarVersion",u.role,(u.id=p.manager_id) AS "isAttendanceManager" FROM legalflow.users u
  JOIN legalflow.crew_profiles p ON p.user_id=$1
  WHERE u.deleted_at IS NULL AND u.status='Active'
- AND (u.role='owner' OR (u.role='manager' AND u.id=p.manager_id))
+ AND (u.role='owner' OR (u.role='manager' AND (u.id=p.manager_id OR EXISTS(
+ SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id
+ LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE tc.user_id=p.user_id
+ AND COALESCE(NULLIF(a.data->>'attendanceManagerId',''),c.manager_id,a.standalone_manager_id)=u.id))))
  ORDER BY CASE WHEN u.id=p.manager_id THEN 0 ELSE 1 END,u.name`,[user.id])).rows;
 }
 async function thread(db,user,officeId){
@@ -24,17 +27,20 @@ async function thread(db,user,officeId){
   "INSERT INTO legalflow.conversation_members(conversation_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING",[id,uid]);
  return id;
 }
-async function officeMembers(db,user){
+async function officeMembers(db,user,crewId=null){
  assert(["owner","manager"].includes(user.role),403,"Office access required.");
  return (await db.query(`SELECT u.id,u.name,u.avatar_version AS "avatarVersion",c.id AS conversation,
   m.text AS preview,m.at FROM legalflow.crew_profiles p JOIN legalflow.users u ON u.id=p.user_id
   LEFT JOIN legalflow.conversations c ON c.pair=CASE WHEN u.id<$1 THEN u.id||':'||$1 ELSE $1||':'||u.id END
   LEFT JOIN LATERAL (SELECT text,at FROM legalflow.messages WHERE conversation_id=c.id ORDER BY at DESC,id DESC LIMIT 1) m ON true
-  WHERE ($2='owner' OR p.manager_id=$1) AND u.deleted_at IS NULL AND u.status='Active'
-  ORDER BY m.at DESC NULLS LAST,u.name LIMIT 500`,[user.id,user.role])).rows;
+  WHERE ($2='owner' OR p.manager_id=$1 OR EXISTS(
+   SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id
+   LEFT JOIN legalflow.cases ca ON ca.id=a.case_id WHERE tc.user_id=p.user_id
+   AND COALESCE(NULLIF(a.data->>'attendanceManagerId',''),ca.manager_id,a.standalone_manager_id)=$1)) AND u.deleted_at IS NULL AND u.status='Active' AND ($3::text IS NULL OR u.id=$3)
+  ORDER BY m.at DESC NULLS LAST,u.name LIMIT 500`,[user.id,user.role,crewId])).rows;
 }
 async function officeThread(db,user,crewId){
- const crew=(await officeMembers(db,user)).find(c=>c.id===crewId);
+ const crew=(await officeMembers(db,user,crewId)).find(c=>c.id===crewId);
  assert(crew,403,"Crew conversation unavailable.");
  const pair=[user.id,crewId].sort().join(":");
  const id=(await db.query("INSERT INTO legalflow.conversations(id,pair) VALUES($1,$2) ON CONFLICT(pair) DO UPDATE SET pair=$2 RETURNING id",[randomUUID(),pair])).rows[0].id;
