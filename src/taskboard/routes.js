@@ -1,3 +1,4 @@
+import {ppiRoutes,ppiAction,ppiArrival} from "./ppi.js";
 import {syncGaps} from "./gps-gaps.js";
 import {locationRoutes,servicePoint,geocodeAddress} from "./service-locations.js";
 import { findUser } from "../models/user.model.js";
@@ -664,12 +665,12 @@ async function saveJob(req, key) {
         "INSERT INTO legalflow.task_assignments(id,case_id,data,standalone_manager_id,standalone_client_id) VALUES($1,$2,$3,$4,$5)",
         [target, caseId, data, caseId ? null : c.manager_id, caseId ? null : v.location.clientId],
       );
-    await db.query("DELETE FROM legalflow.task_crew WHERE assignment_id=$1", [
-      target,
+    await db.query("DELETE FROM legalflow.task_crew WHERE assignment_id=$1 AND NOT(user_id=ANY($2::text[]))", [
+      target,[...new Set(crew)],
     ]);
     for (const m of [...new Set(crew)])
       await db.query(
-        "INSERT INTO legalflow.task_crew(assignment_id,user_id) VALUES($1,$2)",
+        "INSERT INTO legalflow.task_crew(assignment_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING",
         [target, m],
       );
     await audit(db, req.user, target, "Assignment saved", old?.data, data);
@@ -767,6 +768,9 @@ taskboard.post("/assignments/:id/onsite-time", async (req, res) => {
       [job.id, JSON.stringify({ ...onsiteTimes, [req.user.id]: next })],
     );
     await audit(db, req.user, job.id, "Onsite " + action, current, next);
+    if(action==="arrival"){
+      await ppiArrival(db,req.user.id,job);
+    }
     return next;
   });
   res.json({ times });
@@ -797,6 +801,7 @@ taskboard.post("/assignments/:id/duty/:kind/submit", async (req,res)=>{
     const next={...duty,submitted:new Date().toISOString()};
     await db.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,$2::text[],$3::jsonb),version=version+1,updated_at=now() WHERE id=$1",[job.id,["duties",kind],JSON.stringify(next)]);
     await audit(db,req.user,job.id,"Submit "+kind,duty,next);
+    await ppiAction(db,req.user.id,"dutySubmitted","duty:"+job.id+":"+kind+":"+req.user.id,"Property duty submitted: "+kind,req.user.id,job.id);
   });
   res.json({ok:true});
 });
@@ -1233,6 +1238,7 @@ travelComplianceRoutes(taskboard,assignment);
 reportRoutes(taskboard);
 insightRoutes(taskboard);
 standingRoutes(taskboard);
+ppiRoutes(taskboard);
 availabilityRoutes(taskboard);
 securityComplianceRoutes(taskboard);
 visitRoutes(taskboard);
@@ -1388,6 +1394,7 @@ taskboard.post("/assignments/:id/review", async (req, res) => {
       [a.id, JSON.stringify(next)],
     );
     await audit(db, req.user, a.id, "Service review", a.data, next);
+    for(const member of a.crew)await ppiAction(db,member,v.accept?"reviewAccepted":"reviewChanges","review:"+a.id+":"+member+":"+a.version,"Service review: "+(v.accept?"accepted":"changes requested"),req.user.id,a.id);
     if (a.case_id) await activity(
       db,
       req.user,

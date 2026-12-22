@@ -1,3 +1,4 @@
+import {syncPpiLedger} from "./taskboard/ppi.js";
 import {recoverCrewStanding} from "./taskboard/standing.js";
 import { startIncomingEmailWorker } from "./services/incoming-email.service.js";
 import { startEmailWorker } from "./services/email.service.js";
@@ -21,6 +22,8 @@ try {
   );
 }
 await pool.query("SELECT 1 FROM legalflow.mobile_sessions LIMIT 1");
+try { await pool.query("SELECT 1 FROM legalflow.ppi_invitations LIMIT 1"); }
+catch { throw new Error("PPI requires migration 039. Back up the database and run npm run migrate before starting this API."); }
 try {
   await pool.query("SELECT timezone,confirmed_at,reminder_at,reminded_at FROM legalflow.crew_availability LIMIT 1");
 } catch {
@@ -46,6 +49,9 @@ const runRecovery=async()=>{
 const recoveryTimer=setInterval(()=>void runRecovery(),60*60*1000);
 recoveryTimer.unref();
 void runRecovery();
+const ppiTimer=setInterval(()=>void syncPpiLedger().catch(e=>console.error("PPI ledger unavailable",e.message)),900000);
+ppiTimer.unref();
+void syncPpiLedger().catch(e=>console.error("PPI ledger unavailable",e.message));
 const incomingWorker = startIncomingEmailWorker();
 const emailWorker = startEmailWorker();
 const server = createApp().listen(env.PORT, "0.0.0.0", () =>
@@ -58,6 +64,7 @@ async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(recoveryTimer);
+  clearInterval(ppiTimer);
   const timer = setTimeout(() => process.exit(1), 15000).unref();
   server.close(async () => {
     await incomingWorker.stop();
