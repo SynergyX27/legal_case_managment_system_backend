@@ -1497,7 +1497,7 @@ taskboard.post("/clock", async (req, res) => {
         });
       await db.query(
         "UPDATE legalflow.task_time SET ended_at=$2,breaks=$3,break_started_at=NULL,status=$4 WHERE id=$1",
-        [t.id, now, JSON.stringify(breaks), t.assignment_id ? "Draft" : "Pending"],
+        [t.id, now, JSON.stringify(breaks), t.assignment_id ? "Recorded" : "Pending"],
       );
     };
     if(v.action==="day-finish" && v.extendDrive){
@@ -1514,6 +1514,7 @@ taskboard.post("/clock", async (req, res) => {
       await create(null);
     }
     if (v.action === "case-start") {
+      assert(day && !day.break_started_at,409,"Clock in and resume your workday before starting service attendance.");
       assert(
         v.assignmentId,
         422,
@@ -1612,17 +1613,14 @@ taskboard.post("/clock", async (req, res) => {
   });
   res.json({ ok: true });
 });
-taskboard.post("/time/:id/submit", async (req,res)=>{
-  assert(req.user.role==="crew",403,"Only the crew member can submit their service time.");
+// Legacy mobile clients may still submit a service record. It remains
+// reference-only and never enters the payroll approval queue.
+taskboard.post("/time/:id/submit",async(req,res)=>{
+  assert(req.user.role==="crew",403,"Crew access required.");
   await transaction(async db=>{
     const t=(await db.query("SELECT * FROM legalflow.task_time WHERE id=$1 FOR UPDATE",[req.params.id])).rows[0];
-    assert(t && t.user_id===req.user.id && t.assignment_id,404,"Service time not found.");
-    assert(t.ended_at && t.status==="Draft",409,"Only stopped draft service time can be submitted.");
-    const service=(await db.query("SELECT a.data->>'title' AS title,COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) AS approver FROM legalflow.task_assignments a LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE a.id=$1",[t.assignment_id])).rows[0];
-    assert(service?.approver,422,"Ask the office to assign an attendance manager first.");
-    await db.query("UPDATE legalflow.task_time SET status='Pending',submitted_at=now() WHERE id=$1",[t.id]);
-    await notify(db,[service.approver],"attendance_submission","Service attendance submitted: "+(service.title||"Service"),"/task-board");
-    await audit(db,req.user,t.id,"Attendance submitted",t,{status:"Pending"});
+    assert(t && t.user_id===req.user.id && t.assignment_id && t.ended_at,404,"Service time not found.");
+    await db.query("UPDATE legalflow.task_time SET status='Recorded' WHERE id=$1",[t.id]);
   });
   res.json({ok:true});
 });
