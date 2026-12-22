@@ -1520,6 +1520,8 @@ taskboard.post("/clock", async (req, res) => {
         "You must be assigned to this service to start its timer.",
       );
       await requireAssignmentAcceptance(db,req.user.id,a.id);
+      assert(a.data.onsiteTimes?.[req.user.id]?.arrival,409,
+        "Record your site arrival before starting service attendance.");
       assert(
         a.data.reviewState !== "Pending review",
         409,
