@@ -1754,6 +1754,7 @@ taskboard.patch("/time/:id", async (req, res) => {
         [t.id],
       )
     ).rows[0];
+    assert(t.status!=="Approved",409,"Approved attendance cannot be changed.");
     if (t.assignment_id) {
       assert(req.user.role!=="staff" && (req.user.role!=="manager" || can(req.user,"cases.edit")),403,"Service correction permission required.");
       await assignment(db, req.user, t.assignment_id, true);
@@ -1767,7 +1768,7 @@ taskboard.patch("/time/:id", async (req, res) => {
     );
     if (t.assignment_id)
       await db.query(
-        "UPDATE legalflow.task_time SET status='Pending',reviewed_by=NULL,reviewed_at=NULL WHERE user_id=$1 AND assignment_id IS NULL AND (started_at<$3 AND ended_at>$2 OR started_at<$5 AND ended_at>$4)",
+        "UPDATE legalflow.task_time SET status='Pending',reviewed_by=NULL,reviewed_at=NULL WHERE user_id=$1 AND assignment_id IS NULL AND status<>'Approved' AND (started_at<$3 AND ended_at>$2 OR started_at<$5 AND ended_at>$4)",
         [t.user_id, t.started_at, t.ended_at, v.start, v.end],
       );
     if (!t.assignment_id) await syncAttendanceEarnings(db,t.user_id,[t.started_at,t.ended_at,v.start,v.end]);
