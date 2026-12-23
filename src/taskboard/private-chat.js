@@ -1,3 +1,10 @@
+import multer from "multer";
+import {fileTypeFromBuffer} from "file-type";
+import {createHash} from "node:crypto";
+import {Readable} from "node:stream";
+import {pipeline} from "node:stream/promises";
+import * as dropbox from "../services/dropbox.service.js";
+import {env} from "../config/env.js";
 import {z} from "zod";
 import {pool,transaction} from "../config/database.js";
 import {assert} from "../utils/errors.js";
@@ -45,8 +52,60 @@ export function privateChat(router,assignment,signal){
  const path="/assignments/:id/private/:member/messages";
  router.get(path,async(req,res)=>{
   const before=z.string().regex(/^[1-9]\d{0,17}$/).optional().parse(req.query.before);
-  const rows=await transaction(async db=>{await allowed(db,req);return (await db.query(`SELECT m.id::text,m.user_id AS "authorId",u.name AS "authorName",u.avatar_version AS "avatarVersion",m.sent_at AS "sentAt",body FROM legalflow.task_messages m JOIN legalflow.users u ON u.id=m.user_id WHERE assignment_id=$1 AND member_id=$2 AND ($3::bigint IS NULL OR m.id<$3) ORDER BY m.id DESC LIMIT 51`,[req.params.id,req.params.member,before??null])).rows;});
+  const search=z.string().trim().max(200).default("").parse(req.query.q);
+  const rows=await transaction(async db=>{await allowed(db,req);return (await db.query(`SELECT m.id::text,m.user_id AS "authorId",u.name AS "authorName",u.avatar_version AS "avatarVersion",m.sent_at AS "sentAt",body,
+   (SELECT json_build_object('name',f.name,'mime',f.mime,'bytes',f.bytes) FROM legalflow.task_message_attachments f WHERE f.message_id=m.id) AS attachment
+   FROM legalflow.task_messages m JOIN legalflow.users u ON u.id=m.user_id WHERE assignment_id=$1 AND member_id=$2 AND ($3::bigint IS NULL OR m.id<$3) AND ($4='' OR strpos(lower(m.body),lower($4))>0) ORDER BY m.id DESC LIMIT 51`,[req.params.id,req.params.member,before??null,search])).rows;});
   res.json({messages:rows.slice(0,50).reverse(),hasOlder:rows.length>50});
+ });
+ const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:10*1024*1024,files:1,fields:2}});
+ router.post(path+"/attachment",upload.single("file"),async(req,res)=>{
+  assert(req.file?.size>0,422,"Choose a file to attach.");
+  const {clientId,body}=z.object({clientId:z.string().uuid(),body:z.string().trim().max(4000).default("")}).parse(req.body);
+  const file=req.file, detected=await fileTypeFromBuffer(file.buffer);
+  const allowedMimes=new Set(["image/jpeg","image/png","image/webp","image/gif","image/avif","application/pdf",
+   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"]);
+  const mime=detected?.mime || (["text/plain","text/csv"].includes(file.mimetype)&&!file.buffer.includes(0) ? file.mimetype : "");
+  assert(allowedMimes.has(mime)||["text/plain","text/csv"].includes(mime),422,"Unsupported attachment type.");
+  const name=file.originalname.replace(/[\\/\x00-\x1f]/g,"_").slice(0,240)||"attachment";
+  const hash=createHash("sha256").update(file.buffer).digest("hex");
+  const result=await transaction(async db=>{
+   await allowed(db,req);
+   const lockKey=JSON.stringify([req.params.id,req.user.id,clientId]);
+   await db.query("SELECT pg_advisory_xact_lock(hashtext($1))",[lockKey]);
+   const existing=(await db.query(`SELECT m.id,m.member_id,m.body,f.sha256,f.name,f.mime,f.bytes FROM legalflow.task_messages m
+    LEFT JOIN legalflow.task_message_attachments f ON f.message_id=m.id WHERE m.assignment_id=$1 AND m.user_id=$2 AND m.client_id=$3`,
+    [req.params.id,req.user.id,clientId])).rows[0];
+   const text=body||name;
+   if(existing){
+    assert(existing.member_id===req.params.member&&existing.body===text&&existing.sha256===hash&&existing.name===name,409,"Attachment identifier already used.");
+    return {id:String(existing.id),attachment:{name:existing.name,mime:existing.mime,bytes:existing.bytes},body:text};
+   }
+   const key=createHash("sha256").update(lockKey).digest("hex");
+   const location=env.DROPBOX_ROOT.replace(/\/$/,"")+"/chat-attachments/"+key+"/"+hash;
+   await dropbox.uploadReservedFile(location,file.buffer);
+   const id=(await db.query("INSERT INTO legalflow.task_messages(assignment_id,member_id,user_id,client_id,body) VALUES($1,$2,$3,$4,$5) RETURNING id::text",
+    [req.params.id,req.params.member,req.user.id,clientId,text])).rows[0].id;
+   await db.query("INSERT INTO legalflow.task_message_attachments(message_id,name,mime,bytes,sha256,dropbox_path) VALUES($1,$2,$3,$4,$5,$6)",
+    [id,name,mime,file.size,hash,location]);
+   return {id,body:text,attachment:{name,mime,bytes:file.size}};
+  });
+  signal(null,req.user.id);res.status(201).json(result);
+ });
+ router.get(path+"/:messageId/attachment",async(req,res)=>{
+  const id=z.string().regex(/^[1-9]\d{0,17}$/).parse(req.params.messageId);
+  const f=await transaction(async db=>{
+   await allowed(db,req);
+   return (await db.query(`SELECT f.* FROM legalflow.task_message_attachments f JOIN legalflow.task_messages m ON m.id=f.message_id
+    WHERE m.id=$1 AND m.assignment_id=$2 AND m.member_id=$3`,[id,req.params.id,req.params.member])).rows[0];
+  });
+  assert(f,404,"Attachment not found.");
+  const stream=await dropbox.downloadFile(f.dropbox_path);
+  res.setHeader("Content-Type",f.mime);res.setHeader("X-Content-Type-Options","nosniff");
+  res.setHeader("Cache-Control","private, no-store");
+  res.setHeader("Content-Disposition","attachment; filename*=UTF-8''"+encodeURIComponent(f.name));
+  await pipeline(Readable.fromWeb(stream),res);
  });
  router.post(path,async(req,res)=>{
   const {clientId,body}=z.object({clientId:z.string().uuid(),body:z.string().trim().min(1).max(4000)}).parse(req.body);
