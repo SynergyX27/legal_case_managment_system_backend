@@ -162,10 +162,10 @@ async function profileAccess(db, u, key, write = false) {
   ).rows[0];
   assert(row, 404, "Crew profile not found.");
   assert(
-    u.role === "owner" || (u.role === "manager" && !!(await db.query(
+    u.role === "owner" || (u.role === "manager" && (row.manager_id===u.id || !!(await db.query(
       "SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE tc.user_id=$1 AND COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id)=$2 LIMIT 1",
       [key,u.id],
-    )).rowCount) || (!write && key === u.id),
+    )).rowCount)) || (!write && key === u.id),
     403,
     "Only this crew member’s attendance manager or the owner can manage this profile.",
   );
@@ -460,6 +460,7 @@ taskboard.patch("/crew/:id", async (req, res) => {
         .optional(),
       onboarding: z.record(z.string().max(3000)).optional(),
       status: z.enum(["Active", "Inactive"]).optional(),
+      availabilityPaused: z.boolean().optional(),
       managerId: str.optional(),
       performance: z.number().min(-20).max(20).optional(),
       reviewNote: z.string().max(3000).optional(),
@@ -475,7 +476,7 @@ taskboard.patch("/crew/:id", async (req, res) => {
     if(v.status==="Active"&&registration&&registration.registration!=="Approved")
       assert(false,409,"Use employee registration approval to activate this account.");
     const admin = req.user.role === "owner" || req.user.role === "manager";
-    const accountFields = ["name", "email", "username", "password", "status", "managerId", "arrangement"];
+    const accountFields = ["name", "email", "username", "password", "status", "managerId", "arrangement", "availabilityPaused"];
     const changesAccount = accountFields.some((key) => v[key] !== undefined);
     if (changesAccount) assert(can(req.user, "crew.edit"), 403, "Crew editing permission required.");
     assert(

@@ -1,3 +1,4 @@
+import {ensureOnboardingPdf} from "../services/onboarding-pdf.service.js";
 import {withExamples} from "../taskboard/onboarding-examples.js";
 import {randomUUID} from "node:crypto";
 import {z} from "zod";
@@ -7,7 +8,8 @@ import {pool,transaction} from "../config/database.js";
 import {hashPassword} from "../services/password.service.js";
 import {can} from "../services/access.service.js";
 import {assert} from "../utils/errors.js";
-import {audit} from "../models/audit.model.js";
+import {audit,notify} from "../models/audit.model.js";
+import {findUser} from "../models/user.model.js";
 import {initializePpiMember} from "../taskboard/ppi.js";
 import {getStartingKpi} from "../taskboard/standing-policy.js";
 
@@ -24,6 +26,12 @@ const identity=z.object({
  username:z.string().trim().min(3).max(60).regex(/^[a-zA-Z0-9._-]+$/).transform(s=>s.toLowerCase()),
  area:z.string().trim().min(2).max(500),password:z.string().min(10).max(128)
 });
+async function notifyReviewers(db,permission,kind,message){
+ const ids=(await db.query("SELECT id FROM legalflow.users WHERE role IN ('owner','manager') AND status='Active' AND deleted_at IS NULL")).rows;
+ const recipients=[];
+ for(const {id} of ids){const u=await findUser(id,db);if((Array.isArray(permission)?permission:[permission]).some(k=>can(u,k)))recipients.push(id);}
+ await notify(db,recipients,kind,message,"/task-board?tab=crew");
+}
 async function photoData(file){
  assert(file?.buffer && file.buffer.length<=5*1024*1024,422,"Choose a profile photo up to 5 MB.");
  const type=await fileTypeFromBuffer(file.buffer);
@@ -43,6 +51,7 @@ export async function registerEmployee(req,res){
   await db.query("INSERT INTO legalflow.crew_standing(member,rank) VALUES($1,'C1')",[id]);
   await db.query("INSERT INTO legalflow.crew_onboarding(member,registration,initial_kpi) VALUES($1,'Pending',$2)",[id,await getStartingKpi(db)]);
   await audit(db,null,"employee.registration.submitted",id);
+  await notifyReviewers(db,"employee.approve","employee_registration",v.firstName+" "+v.lastName+" registered and needs account approval.");
  });
  res.status(201).json({ok:true,status:"Pending"});
 }
@@ -79,8 +88,17 @@ onboardingRouter.put("/mine",async(req,res)=>{
   if(v.submit)assert(row.questions.every(q=>answers[q.id].length>0),422,"Answer every question before submitting.");
   await db.query("UPDATE legalflow.crew_onboarding SET answers=$2,status=$3 WHERE member=$1",[req.user.id,JSON.stringify(answers),v.submit?"Submitted":row.status]);
   await audit(db,req.user,v.submit?"onboarding.submitted":"onboarding.saved",req.user.id);
+  if(v.submit)await notifyReviewers(db,["onboarding.approve","onboarding.review"],"employee_onboarding",req.user.name+" submitted onboarding answers for review.");
  });
  res.json({ok:true});
+});
+onboardingRouter.get("/office-counts",async(req,res)=>{
+ const registration=authorized(req.user,"employee.approve"),review=authorized(req.user,"onboarding.approve")||authorized(req.user,"onboarding.review");
+ assert(registration||review||authorized(req.user,"onboarding.review"),403,"Onboarding permission required.");
+ const r=(await pool.query(`SELECT count(*) FILTER(WHERE registration='Pending') AS registrations,
+ count(*) FILTER(WHERE status='Submitted') AS submissions FROM legalflow.crew_onboarding`)).rows[0];
+ const registrations=registration?Number(r.registrations):0,submissions=review?Number(r.submissions):0;
+ res.set("Cache-Control","private, no-store").json({registrations,submissions,total:registrations+submissions});
 });
 onboardingRouter.get("/office",async(req,res)=>{
  assert(authorized(req.user,"employee.approve")||authorized(req.user,"onboarding.review")||authorized(req.user,"onboarding.approve"),403,"Onboarding permission required.");
@@ -115,9 +133,29 @@ onboardingRouter.post("/:member/review",async(req,res)=>{
   assert(row?.status==="Submitted",409,"Only submitted forms can be reviewed.");
   await db.query("UPDATE legalflow.crew_onboarding SET status=$2,review_note=$3,onboarding_reviewer=$4,completed_at=CASE WHEN $5 THEN now() ELSE NULL END,training_completed=$6 WHERE member=$1",
    [req.params.member,v.approve?"Completed":"Changes requested",v.note,req.user.id,v.approve,JSON.stringify(trainingRequirements.filter(t=>v.training.includes(t)))]);
+  if(v.approve)await ensureOnboardingPdf(db,req.params.member);
   await audit(db,req.user,v.approve?"onboarding.approved":"onboarding.changes_requested",req.params.member);
  });
  res.json({ok:true});
+});
+function documentMember(req){
+ const member=req.params.member==="me"?req.user.id:req.params.member;
+ assert((req.user.role==="crew"&&member===req.user.id)||
+  ["onboarding.review","onboarding.approve","crew.edit"].some(k=>authorized(req.user,k)),403,"Private onboarding document access required.");
+ return member;
+}
+onboardingRouter.get("/documents/:member",async(req,res)=>{
+ const member=documentMember(req);
+ // Approved forms from before PDF storage are backfilled on first access.
+ const document=await transaction(db=>ensureOnboardingPdf(db,member));
+ res.set("Cache-Control","private, no-store").json(document?[document]:[]);
+});
+onboardingRouter.get("/documents/:member/:id",async(req,res)=>{
+ const member=documentMember(req);
+ const row=(await pool.query("SELECT filename,content FROM legalflow.crew_onboarding_documents WHERE member=$1 AND id=$2",[member,req.params.id])).rows[0];
+ assert(row,404,"Approved onboarding PDF not found.");
+ res.type("application/pdf").set("Cache-Control","private, no-store")
+  .set("Content-Disposition",'attachment; filename="'+row.filename+'"').send(row.content);
 });
 onboardingRouter.get("/templates",async(req,res)=>{
  permit(req.user,"onboarding.templates");

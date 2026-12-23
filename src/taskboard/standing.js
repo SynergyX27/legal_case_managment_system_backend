@@ -55,7 +55,8 @@ export async function standing(db,user,member){
  return {...result,metrics:report.kpi,baseScore:report.kpi.score,timeScore:report.efficiency,rank:s.rank,recovery:Number(s.recovery),inactivityDays:s.inactivity_days,violations:open,hours:report.hours,assignmentTotal:report.assignmentTotal,adjustment:Number(s.adjustment)};
 }
 export async function requireAssignable(db,member){
- assert(await onboardingReady(db,member),409,"Complete employee onboarding before assigning work.");
+ const paused=(await db.query("SELECT data->>'availabilityPaused' AS paused FROM legalflow.crew_profiles WHERE user_id=$1",[member])).rows[0]?.paused;
+ assert(paused!=="true",409,"This crew member is marked unavailable by the office.");
  const active=(await db.query("SELECT 1 FROM legalflow.users WHERE id=$1 AND status='Active' AND deleted_at IS NULL",[member])).rowCount;
  assert(active,409,"Only active crew members can receive assignments.");
  await escalateTravel(db,member);

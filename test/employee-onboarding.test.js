@@ -33,6 +33,9 @@ test("employee registration approval automatically assigns onboarding and preser
   form.append("file",new Blob([png],{type:"image/png"}),"photo.png");
   const registered=await call("/mobile/auth/employee-register","POST",form);assert.equal(registered.status,201,JSON.stringify(registered));
   assert.equal((await login("testcrew")).status,401);
+  const counts=await call("/onboarding/office-counts","GET",undefined,owner.data.token);
+  assert.equal(counts.data.registrations,1);
+  assert.equal((await pool.query("SELECT 1 FROM legalflow.notifications WHERE user_id='owner' AND kind='employee_registration'")).rowCount,1);
   const list=await call("/onboarding/office","GET",undefined,owner.data.token);
   const member=list.data[0].member;assert.equal(Number(list.data[0].initial_kpi),75);
   assert.equal((await call("/onboarding/"+member+"/registration","POST",{approve:true},owner.data.token)).status,200);
@@ -48,6 +51,9 @@ test("employee registration approval automatically assigns onboarding and preser
   assert.equal((await call("/onboarding/mine","PUT",{answers:{},submit:true},token)).status,422);
   const answers=Object.fromEntries(formData.data.questions.map(q=>[q.id,"Answer"]));
   assert.equal((await call("/onboarding/mine","PUT",{answers,submit:true},token)).status,200);
+  const submittedCounts=await call("/onboarding/office-counts","GET",undefined,owner.data.token);
+  assert.equal(submittedCounts.data.submissions,1);
+  assert.equal((await pool.query("SELECT 1 FROM legalflow.notifications WHERE user_id='owner' AND kind='employee_onboarding'")).rowCount,1);
   assert.equal((await call("/onboarding/"+member+"/review","POST",{approve:true},token)).status,403);
   assert.equal((await call("/onboarding/"+member+"/review","POST",{approve:false,note:" "},owner.data.token)).status,422);
   assert.equal((await call("/onboarding/"+member+"/review","POST",{approve:false,note:"Please clarify your safety answer."},owner.data.token)).status,200);
@@ -61,6 +67,22 @@ test("employee registration approval automatically assigns onboarding and preser
   const training=office.data[0].trainingRequirements;
   assert.equal((await call("/onboarding/"+member+"/review","POST",{approve:true,training},owner.data.token)).status,200);
   assert.equal((await call("/onboarding/mine","GET",undefined,token)).data.status,"Completed");
+  const documents=await call("/onboarding/documents/"+member,"GET",undefined,owner.data.token);
+  assert.equal(documents.status,200);assert.equal(documents.data.length,1);
+  const doc=documents.data[0];
+  const pdf=await fetch(base+"/onboarding/documents/me/"+doc.id,{headers:{Authorization:"Bearer "+token}});
+  assert.equal(pdf.status,200);assert.equal(pdf.headers.get("content-type"),"application/pdf");
+  const bytes=Buffer.from(await pdf.arrayBuffer());
+  assert.equal(bytes.subarray(0,5).toString(),"%PDF-");
+  const {PDFDocument}=await import("pdf-lib");
+  const parsed=await PDFDocument.load(bytes);
+  assert.ok(parsed.getPageCount()>1&&parsed.getPageCount()<100);
+  assert.equal((await call("/onboarding/documents/other-user","GET",undefined,token)).status,403);
+
+  assert.equal((await call("/taskboard/crew/"+member,"PATCH",{availabilityPaused:true},owner.data.token)).status,200);
+  assert.equal((await call("/taskboard/work-access","GET",undefined,token)).data.availabilityPaused,true);
+  assert.equal((await call("/taskboard/availability","PUT",availabilityBody,token)).status,409);
+  assert.equal((await call("/taskboard/crew/"+member,"PATCH",{availabilityPaused:false},owner.data.token)).status,200);
   const after=await call("/taskboard/work-access","GET",undefined,token);
   assert.equal(after.status,200);assert.equal(after.data.onboardingRequired,false);assert.equal(after.data.needsInitialAvailability,true);
   const availability=await call("/taskboard/availability","PUT",{day:new Date().toISOString().slice(0,10),start:"09:00",end:"17:00",off:false,timezone:"UTC",position:{lat:1,lng:1}},token);
