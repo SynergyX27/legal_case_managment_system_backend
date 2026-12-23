@@ -1,3 +1,4 @@
+import {allocateAttendance} from "./attendance-allocation.js";
 import {randomUUID} from "node:crypto";
 import {z} from "zod";
 import {pool,transaction} from "../config/database.js";
@@ -158,6 +159,28 @@ export function ppiRoutes(router){
  router.get("/ppi/invitations",async(req,res)=>{
   assert(req.user.role==="crew",403,"Crew access required.");
   res.json((await pool.query("SELECT assignment_id,accepted_at FROM legalflow.ppi_invitations WHERE member=$1 AND accepted_at IS NOT NULL",[req.user.id])).rows);
+ });
+ router.get("/attendance-earnings",async(req,res)=>{
+  assert(req.user.role==="crew",403,"Crew access required.");
+  const q=z.object({offset:z.coerce.number().int().min(0).max(100000).default(0)}).parse(req.query);
+  const data=await transaction(async db=>{
+   await sync(db,req.user.id);
+   const rows=(await db.query(`SELECT id,started_at,ended_at,status,breaks,break_started_at
+    FROM legalflow.task_time WHERE user_id=$1 AND assignment_id IS NULL
+    ORDER BY started_at DESC,id DESC LIMIT 101 OFFSET $2`,[req.user.id,q.offset])).rows;
+   const page=rows.slice(0,100);
+   if(!page.length)return {records:[],hasMore:false};
+   const start=new Date(Math.min(...page.map(r=>+new Date(r.started_at))));
+   const end=new Date(Math.max(...page.map(r=>+new Date(r.ended_at||new Date()))));
+   const neighbors=(await db.query(`SELECT id,started_at,ended_at,status,breaks,break_started_at
+    FROM legalflow.task_time WHERE user_id=$1 AND assignment_id IS NULL
+    AND started_at<$3 AND coalesce(ended_at,now())>$2`,[req.user.id,start,end])).rows;
+   const slots=(await db.query(`SELECT slot_start,slot_end,worked_seconds,base_amount,incentive_amount,approved
+    FROM legalflow.ppi_slots WHERE member=$1 AND slot_start<$3 AND slot_end>$2`,[req.user.id,start,end])).rows;
+   const amounts=allocateAttendance(slots,neighbors);
+   return {hasMore:rows.length>100,records:page.map(r=>({...r,earnings:amounts.get(r.id)||null}))};
+  });
+  res.set("Cache-Control","private, no-store").json(data);
  });
  router.get("/ppi/:member",async(req,res)=>{
   const q=z.object({period:z.enum(["day","week","month","quarter","year"]).default("day"),date:z.string().date().optional()}).parse(req.query);
