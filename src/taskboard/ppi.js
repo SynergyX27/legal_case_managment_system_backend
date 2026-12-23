@@ -1,3 +1,4 @@
+import {applyCrewPayDefaults,initializeCrewRank} from "../services/crew-defaults.service.js";
 import {allocateAttendance} from "./attendance-allocation.js";
 import {randomUUID} from "node:crypto";
 import {z} from "zod";
@@ -150,8 +151,9 @@ export function ppiRoutes(router){
  router.put("/ppi/settings",async(req,res)=>{
   assert(can(req.user,"ppi.manage"),403,"PPI management permission required.");
   const {settings,reason}=z.object({settings:settingsSchema.extend({startingKpi:n(0,100).optional()}),reason:z.string().trim().min(3).max(1000)}).parse(req.body);
-  await transaction(async db=>{const current=await config(db);const next={...current,...settings};await db.query("UPDATE legalflow.ppi_settings SET settings=$1,updated_by=$2,updated_at=now() WHERE id=true",[JSON.stringify(next),req.user.id]);await audit(db,null,req.user.id,reason,{type:"global settings",before:current,after:next});
-   const members=(await db.query("SELECT user_id FROM legalflow.crew_profiles ORDER BY user_id")).rows;
+  await transaction(async db=>{const current=await config(db);const next={...current,...settings};const members=(await db.query("SELECT user_id FROM legalflow.crew_profiles ORDER BY user_id")).rows;
+   for(const {user_id} of members)await fillMissingPpiDefaults(db,user_id);
+   await db.query("UPDATE legalflow.ppi_settings SET settings=$1,updated_by=$2,updated_at=now() WHERE id=true",[JSON.stringify(next),req.user.id]);await audit(db,null,req.user.id,reason,{type:"global settings",before:current,after:next});
    const change=randomUUID();
    for(const {user_id} of members)await ppiCheckpoint(db,user_id,"global-policy:"+change+":"+user_id,"Global PPI policy updated",req.user.id);
   });res.json({ok:true});
@@ -304,5 +306,15 @@ export async function ppiArrival(db,member,job){
 export async function initializePpiMember(db,member){
  const s=await config(db);
  await db.query("INSERT INTO legalflow.ppi_member_settings(member,settings) VALUES($1,$2) ON CONFLICT DO NOTHING",
-  [member,JSON.stringify({points:s.points,dutyPoints:s.dutyPoints,kpiAccept:s.kpiAccept})]);
+  [member,JSON.stringify(s)]);
+ await applyCrewPayDefaults(db,member);
+ await initializeCrewRank(db,member);
+}
+
+export async function fillMissingPpiDefaults(db,member){
+ const global=await config(db);
+ const old=(await db.query("SELECT settings FROM legalflow.ppi_member_settings WHERE member=$1",[member])).rows[0]?.settings||{};
+ const merged={...global,...old,points:{...global.points,...old.points},dutyPoints:{...global.dutyPoints,...old.dutyPoints}};
+ await db.query(`INSERT INTO legalflow.ppi_member_settings(member,settings) VALUES($1,$2)
+ ON CONFLICT(member) DO UPDATE SET settings=excluded.settings,updated_at=now()`,[member,JSON.stringify(merged)]);
 }

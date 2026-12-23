@@ -1,3 +1,4 @@
+import {getCrewPayDefaults,applyCrewPayDefaults} from "../services/crew-defaults.service.js";
 import {ensureOnboardingPdf} from "../services/onboarding-pdf.service.js";
 import {withExamples} from "../taskboard/onboarding-examples.js";
 import {randomUUID} from "node:crypto";
@@ -10,7 +11,7 @@ import {can} from "../services/access.service.js";
 import {assert} from "../utils/errors.js";
 import {audit,notify} from "../models/audit.model.js";
 import {findUser} from "../models/user.model.js";
-import {initializePpiMember} from "../taskboard/ppi.js";
+import {initializePpiMember,fillMissingPpiDefaults} from "../taskboard/ppi.js";
 import {getStartingKpi} from "../taskboard/standing-policy.js";
 
 const trainingRequirements=[
@@ -48,7 +49,7 @@ export async function registerEmployee(req,res){
   await db.query("INSERT INTO legalflow.user_avatars(user_id,content,mime,version) VALUES($1,$2,$3,$4)",[id,req.file.buffer,mime,version]);
   await db.query("INSERT INTO legalflow.crew_profiles(user_id,data) VALUES($1,$2)",[id,JSON.stringify({firstName:v.firstName,lastName:v.lastName,area:v.area,arrangement:"Individual",onboarding:{}})]);
   await initializePpiMember(db,id);
-  await db.query("INSERT INTO legalflow.crew_standing(member,rank) VALUES($1,'C1')",[id]);
+  await db.query("INSERT INTO legalflow.crew_standing(member,rank) VALUES($1,'C1') ON CONFLICT DO NOTHING",[id]);
   await db.query("INSERT INTO legalflow.crew_onboarding(member,registration,initial_kpi) VALUES($1,'Pending',$2)",[id,await getStartingKpi(db)]);
   await audit(db,null,"employee.registration.submitted",id);
   await notifyReviewers(db,"employee.approve","employee_registration",v.firstName+" "+v.lastName+" registered and needs account approval.");
@@ -156,6 +157,29 @@ onboardingRouter.get("/documents/:member/:id",async(req,res)=>{
  assert(row,404,"Approved onboarding PDF not found.");
  res.type("application/pdf").set("Cache-Control","private, no-store")
   .set("Content-Disposition",'attachment; filename="'+row.filename+'"').send(row.content);
+});
+const payDefaultsSchema=z.object({hourly:z.number().min(0).max(10000),mileage:z.number().min(0).max(1000),paidDrive:z.boolean(),paidBreak:z.boolean(),mpg:z.number().positive().max(1000).nullable().default(null),gallon:z.number().min(0).max(1000).nullable().default(null),rank:z.enum(["C1","C2","C3"]).default("C1")});
+const defaultsAdmin=u=>authorized(u,"ppi.manage")&&authorized(u,"crew.edit");
+onboardingRouter.get("/crew-defaults",async(req,res)=>{
+ assert(defaultsAdmin(req.user),403,"Crew and PPI management permissions required.");
+ res.json(await getCrewPayDefaults(pool));
+});
+onboardingRouter.put("/crew-defaults",async(req,res)=>{
+ assert(defaultsAdmin(req.user),403,"Crew and PPI management permissions required.");
+ const pay=payDefaultsSchema.parse(req.body);
+ await transaction(async db=>{
+  await db.query("UPDATE legalflow.crew_creation_defaults SET pay=$1,updated_at=now() WHERE id=true",[JSON.stringify(pay)]);
+  await audit(db,req.user,"crew.defaults.updated",req.user.id);
+ });res.json({ok:true});
+});
+onboardingRouter.post("/crew-defaults/fill-missing",async(req,res)=>{
+ assert(defaultsAdmin(req.user),403,"Crew and PPI management permissions required.");
+ const count=await transaction(async db=>{
+  const members=(await db.query("SELECT user_id FROM legalflow.crew_profiles ORDER BY user_id")).rows;
+  for(const {user_id} of members){await applyCrewPayDefaults(db,user_id);await fillMissingPpiDefaults(db,user_id);}
+  await audit(db,req.user,"crew.defaults.filled",req.user.id);
+  return members.length;
+ });res.json({count});
 });
 onboardingRouter.get("/templates",async(req,res)=>{
  permit(req.user,"onboarding.templates");
