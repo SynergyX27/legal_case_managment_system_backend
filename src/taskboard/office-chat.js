@@ -1,3 +1,9 @@
+import {chatUpload,inspectChatFile} from "./chat-file.js";
+import {createHash} from "node:crypto";
+import {Readable} from "node:stream";
+import {pipeline} from "node:stream/promises";
+import * as dropbox from "../services/dropbox.service.js";
+import {env} from "../config/env.js";
 import {randomUUID} from "node:crypto";
 import {z} from "zod";
 import {pool,transaction} from "../config/database.js";
@@ -47,7 +53,61 @@ async function officeThread(db,user,crewId){
  for(const uid of [user.id,crewId])await db.query("INSERT INTO legalflow.conversation_members(conversation_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING",[id,uid]);
  return id;
 }
+async function authorizedThread(db,req,crewView){
+ return crewView?thread(db,req.user,req.params.id):officeThread(db,req.user,req.params.id);
+}
+async function officeMessages(db,id,req){
+ const q=z.string().trim().max(200).default("").parse(req.query.q);
+ const exporting=z.enum(["0","1"]).default("0").parse(req.query.export)==="1";
+ const rows=(await db.query(`SELECT m.id,m.user_id AS "authorId",u.name AS "authorName",u.avatar_version AS "avatarVersion",
+ m.text AS body,m.at AS "sentAt",
+ (SELECT json_build_object('name',f.name,'mime',f.mime,'bytes',f.bytes) FROM legalflow.office_message_attachments f WHERE f.message_id=m.id) AS attachment
+ FROM legalflow.messages m JOIN legalflow.users u ON u.id=m.user_id
+ WHERE m.conversation_id=$1 AND ($2='' OR strpos(lower(m.text),lower($2))>0 OR EXISTS(
+ SELECT 1 FROM legalflow.office_message_attachments f WHERE f.message_id=m.id AND strpos(lower(f.name),lower($2))>0))
+ ORDER BY m.at DESC,m.id DESC LIMIT $3`,[id,q,exporting?10001:100])).rows.reverse();
+ assert(!exporting||rows.length<=10000,422,"Conversation exceeds the export limit of 10,000 messages.");
+ return rows;
+}
+function officeAttachmentRoutes(router,base,crewView){
+ router.post(base+"/:id/attachment",chatUpload.single("file"),async(req,res)=>{
+  const file=await inspectChatFile(req.file);
+  const {clientId,body}=z.object({clientId:z.string().uuid(),body:z.string().trim().max(4000).default("")}).parse(req.body);
+  await transaction(async db=>{
+   const id=await authorizedThread(db,req,crewView);
+   await db.query("SELECT pg_advisory_xact_lock(hashtext($1))",[clientId]);
+   const existing=(await db.query(`SELECT m.conversation_id,m.user_id,m.text,f.sha256,f.name FROM legalflow.messages m
+    LEFT JOIN legalflow.office_message_attachments f ON f.message_id=m.id WHERE m.id=$1`,[clientId])).rows[0];
+   const text=body||file.name;
+   if(existing){assert(existing.conversation_id===id&&existing.user_id===req.user.id&&existing.text===text&&existing.sha256===file.hash&&existing.name===file.name,409,"Message identifier already used.");return;}
+   const key=createHash("sha256").update(id+":"+req.user.id+":"+clientId).digest("hex");
+   const location=env.DROPBOX_ROOT.replace(/\/$/,"")+"/office-chat/"+key+"/"+file.hash;
+   await dropbox.uploadReservedFile(location,req.file.buffer);
+   await db.query("INSERT INTO legalflow.messages(id,conversation_id,user_id,text) VALUES($1,$2,$3,$4)",[clientId,id,req.user.id,text]);
+   await db.query("INSERT INTO legalflow.office_message_attachments(message_id,name,mime,bytes,sha256,dropbox_path) VALUES($1,$2,$3,$4,$5,$6)",
+    [clientId,file.name,file.mime,file.bytes,file.hash,location]);
+   await notify(db,[req.params.id],"message",req.user.name+" sent an attachment","/communications");
+  });
+  res.status(201).json({ok:true});
+ });
+ router.get(base+"/:id/messages/:messageId/attachment",async(req,res)=>{
+  const messageId=z.string().uuid().parse(req.params.messageId);
+  const f=await transaction(async db=>{
+   const id=await authorizedThread(db,req,crewView);
+   return (await db.query(`SELECT f.* FROM legalflow.office_message_attachments f JOIN legalflow.messages m ON m.id=f.message_id
+    WHERE m.id=$1 AND m.conversation_id=$2`,[messageId,id])).rows[0];
+  });
+  assert(f,404,"Attachment not found.");
+  const stream=await dropbox.downloadFile(f.dropbox_path);
+  res.setHeader("Content-Type",f.mime);res.setHeader("X-Content-Type-Options","nosniff");
+  res.setHeader("Cache-Control","private, no-store");
+  res.setHeader("Content-Disposition","attachment; filename*=UTF-8''"+encodeURIComponent(f.name));
+  await pipeline(Readable.fromWeb(stream),res);
+ });
+}
 export function officeChatRoutes(router){
+ officeAttachmentRoutes(router,"/office-crew",false);
+ officeAttachmentRoutes(router,"/office-inbox",true);
  // Office inbox reads are shared by web and mobile through conversation_members.
  router.get("/office-unread",async(req,res)=>{
   const u=req.user;
@@ -91,8 +151,7 @@ export function officeChatRoutes(router){
  router.get("/office-crew/:id/messages",async(req,res)=>{
   const messages=await transaction(async db=>{
    const id=await officeThread(db,req.user,req.params.id);
-   return (await db.query(`SELECT m.id,m.user_id AS "authorId",u.name AS "authorName",u.avatar_version AS "avatarVersion",m.text AS body,m.at AS "sentAt"
-    FROM legalflow.messages m JOIN legalflow.users u ON u.id=m.user_id WHERE m.conversation_id=$1 ORDER BY m.at DESC,m.id DESC LIMIT 100`,[id])).rows.reverse();
+   return await officeMessages(db,id,req);
   });res.set("Cache-Control","private, no-store").json({messages});
  });
  router.post("/office-crew/:id/messages",async(req,res)=>{
@@ -124,9 +183,7 @@ export function officeChatRoutes(router){
  router.get("/office-inbox/:officeId/messages",async(req,res)=>{
   const messages=await transaction(async db=>{
    const id=await thread(db,req.user,req.params.officeId);
-   return (await db.query(`SELECT m.id,m.user_id AS "authorId",u.name AS "authorName",u.avatar_version AS "avatarVersion",m.text AS body,m.at AS "sentAt"
-   FROM legalflow.messages m JOIN legalflow.users u ON u.id=m.user_id
-   WHERE m.conversation_id=$1 ORDER BY m.at DESC,m.id DESC LIMIT 100`,[id])).rows.reverse();
+   return await officeMessages(db,id,req);
   });
   res.set("Cache-Control","private, no-store").json({messages});
  });
