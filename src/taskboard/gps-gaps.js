@@ -6,10 +6,11 @@ import {z} from "zod";
 export async function syncGaps(db,member){
  // Evaluate closed sample intervals only. Clock breaks are excluded conservatively.
  await db.query(`WITH shifts AS (
- SELECT id,started_at,ended_at FROM legalflow.task_time WHERE user_id=$1 AND assignment_id IS NULL
- AND started_at>now()-interval '30 days' AND break_started_at IS NULL AND breaks='[]'::jsonb
+ SELECT id,shift_id,started_at,ended_at FROM legalflow.shift_location_sessions
+ WHERE member=$1 AND started_at>now()-interval '30 days'
  ), stamps AS (
- SELECT id,started_at AS at FROM shifts UNION SELECT s.id,p.at FROM shifts s JOIN legalflow.shift_positions p ON p.shift_id=s.id
+ SELECT id,started_at AS at FROM shifts UNION SELECT s.id,p.at FROM shifts s JOIN legalflow.shift_positions p ON p.shift_id=s.shift_id
+ AND p.at>=s.started_at AND (s.ended_at IS NULL OR p.at<=s.ended_at)
  UNION SELECT id,ended_at FROM shifts WHERE ended_at IS NOT NULL
  ), intervals AS (SELECT id,at,lead(at) OVER(PARTITION BY id ORDER BY at) AS next FROM stamps)
  INSERT INTO legalflow.gps_gap_reports(id,member,gap_start,gap_end)

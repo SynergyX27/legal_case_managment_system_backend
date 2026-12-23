@@ -1,3 +1,4 @@
+import {dayOverlapPredicate,dayOverlapDetails} from "./attendance-overlaps.js";
 import {requireAssignmentAcceptance} from "./assignment-acceptance.js";
 import {ppiRoutes,ppiAction,ppiArrival,syncAttendanceEarnings,initializePpiMember} from "./ppi.js";
 import {syncGaps} from "./gps-gaps.js";
@@ -171,7 +172,7 @@ async function profileAccess(db, u, key, write = false) {
 const attendanceDelegate = u => ["owner","manager","staff"].includes(u.role) && can(u,"attendance.approve_all");
 taskboard.use((req, res, next) => {
   if(req.user.role==="staff" && attendanceDelegate(req.user)){
-    assert((req.method==="GET" && req.path==="/attendance-review") || (req.method==="POST" && /^\/time\/[^/]+\/review$/.test(req.path)),403,"This permission grants attendance review access only.");
+    assert((req.method==="GET" && req.path==="/attendance-review") || (req.method==="POST" && /^\/time\/[^/]+\/review$/.test(req.path)) || (req.method==="PATCH" && /^\/time\/[^/]+$/.test(req.path)),403,"This permission grants attendance review access only.");
     return next();
   }
   assert(req.user.role!=='owner'||isSuper(req.user)||attendanceDelegate(req.user)||can(req.user,"taskboard.create")||can(req.user,"taskboard.edit")||["crew.create","crew.edit","crew.delete"].some((key)=>can(req.user,key)),403,'Task Board access requires a crew account management permission.');
@@ -182,7 +183,7 @@ taskboard.use((req, res, next) => {
   if(serviceAction && ["owner","manager"].includes(req.user.role)) assert(can(req.user,serviceAction),403,"Service assignment permission required.");
   const locationLookup=req.method==="POST" && req.path==="/service-location/geocode" &&
     (can(req.user,"taskboard.create") || can(req.user,"taskboard.edit"));
-  if(req.user.role==='manager' && !serviceAction && !locationLookup && req.method!=='GET'  && !(req.method==='POST' && /^\/time\/[^/]+\/review$/.test(req.path)) && !crewAccountRoute && !(req.method==='POST' && /^\/assignments\/[^/]+\/(?:private\/[^/]+\/)?messages\/read$/.test(req.path)))assert(can(req.user,'cases.edit'),403,'Your manager account is read-only. Ask the owner to enable case editing before changing Task Board records.');
+  if(req.user.role==='manager' && !serviceAction && !locationLookup && req.method!=='GET'  && !(req.method==='POST' && /^\/time\/[^/]+\/review$/.test(req.path)) && !(req.method==='PATCH' && /^\/time\/[^/]+$/.test(req.path)) && !crewAccountRoute && !(req.method==='POST' && /^\/assignments\/[^/]+\/(?:private\/[^/]+\/)?messages\/read$/.test(req.path)))assert(can(req.user,'cases.edit'),403,'Your manager account is read-only. Ask the owner to enable case editing before changing Task Board records.');
   assert(
     ["owner", "manager", "crew"].includes(req.user.role),
     403,
@@ -278,6 +279,7 @@ taskboard.get("/state", async (req, res) => {
     await pool.query(
       `SELECT t.*, a.case_id AS attendance_case_id,a.data->>'title' AS attendance_service_title,
           c.number AS attendance_case_number,
+          ${dayOverlapDetails("t")} AS attendance_overlaps,
           CASE WHEN t.assignment_id IS NULL THEN coalesce((
            SELECT json_agg(json_build_object('id',s.id,'title',j.data->>'title','start',s.started_at,'end',s.ended_at,'status',s.status,'breaks',s.breaks) ORDER BY s.started_at)
            FROM legalflow.task_time s JOIN legalflow.task_assignments j ON j.id=s.assignment_id
@@ -1507,6 +1509,8 @@ taskboard.post("/clock", async (req, res) => {
       assert(extended.rowCount,409,"An active office authorization is required to extend this drive.");
     }
     if(["break","case-start","day-finish","day-start"].includes(v.action) && !(v.action==="day-finish" && v.extendDrive)) await db.query("UPDATE legalflow.field_drives SET ended_at=now() WHERE user_id=$1 AND ended_at IS NULL",[req.user.id]);
+    if(["break","day-finish"].includes(v.action)) await db.query(
+      "UPDATE legalflow.shift_location_sessions SET ended_at=now() WHERE member=$1 AND ended_at IS NULL",[req.user.id]);
     if (v.action === "day-start") {
       assert(
         !day,
@@ -1630,7 +1634,8 @@ taskboard.post("/time/:id/submit",async(req,res)=>{
 taskboard.get("/attendance-review", async (req,res) => {
   assert(attendanceDelegate(req.user),403,"Attendance approval permission required.");
   const rows=(await pool.query(`SELECT t.id,t.user_id,u.name AS crew_name,t.assignment_id,
-    a.data->>'title' AS service_name,t.started_at,t.ended_at,t.submitted_at,t.status,
+    a.data->>'title' AS service_name,t.started_at,t.ended_at,t.submitted_at,t.status,t.breaks,
+    ${dayOverlapDetails("t")} AS attendance_overlaps,
     coalesce((SELECT json_agg(json_build_object('id',s.id,'title',j.data->>'title','start',s.started_at,'end',s.ended_at,'status',s.status,'breaks',s.breaks) ORDER BY s.started_at)
      FROM legalflow.task_time s JOIN legalflow.task_assignments j ON j.id=s.assignment_id
      WHERE s.user_id=t.user_id AND s.started_at<t.ended_at AND coalesce(s.ended_at,now())>t.started_at),'[]') AS services
@@ -1640,6 +1645,11 @@ taskboard.get("/attendance-review", async (req,res) => {
     ORDER BY COALESCE(t.submitted_at,t.ended_at) DESC LIMIT 500`)).rows;
   res.set("Cache-Control","private, no-store").json(rows);
 });
+async function requireDayReviewAccess(db,user,t) {
+    const approvers = (await db.query("SELECT DISTINCT COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) AS approver FROM legalflow.task_time t JOIN legalflow.task_assignments a ON a.id=t.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE t.user_id=$1 AND t.started_at<$3 AND COALESCE(t.ended_at,now())>$2", [t.user_id,t.started_at,t.ended_at || new Date()])).rows;
+    const profile=(await db.query("SELECT manager_id FROM legalflow.crew_profiles WHERE user_id=$1",[t.user_id])).rows[0];
+    assert(attendanceDelegate(user) || (user.role === "manager" && (profile?.manager_id===user.id || approvers.length > 0 && approvers.every(a => a.approver === user.id))), 403, "Only the responsible attendance manager can approve this day.");
+}
 taskboard.post("/time/:id/review", async (req, res) => {
   await transaction(async (db) => {
     let t = (
@@ -1658,9 +1668,7 @@ taskboard.post("/time/:id/review", async (req, res) => {
       )
     ).rows[0];
     assert(!t.assignment_id,409,"Service time is reference only. Approve the day attendance for payroll.");
-    const approvers = (await db.query("SELECT DISTINCT COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) AS approver FROM legalflow.task_time t JOIN legalflow.task_assignments a ON a.id=t.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE t.user_id=$1 AND t.started_at<$3 AND COALESCE(t.ended_at,now())>$2", [t.user_id,t.started_at,t.ended_at || new Date()])).rows;
-    const profile=(await db.query("SELECT manager_id FROM legalflow.crew_profiles WHERE user_id=$1",[t.user_id])).rows[0];
-    assert(attendanceDelegate(req.user) || (req.user.role === "manager" && (profile?.manager_id===req.user.id || approvers.length > 0 && approvers.every(a => a.approver === req.user.id))), 403, "Only the responsible attendance manager can approve this day.");
+    await requireDayReviewAccess(db,req.user,t);
     assert(
       t.ended_at,
       409,
@@ -1676,8 +1684,9 @@ taskboard.post("/time/:id/review", async (req, res) => {
       const standingData=await standing(db,{role:"owner"},t.user_id);
       assert(!standingData.violations.length,409,"Resolve crew restrictions before approving day time.");
       const overlap = await db.query(
-        "SELECT 1 FROM legalflow.task_time WHERE user_id=$1 AND assignment_id IS NULL AND id<>$4 AND started_at<$3 AND COALESCE(ended_at,now())>$2",
-        [t.user_id, t.started_at, t.ended_at, t.id],
+        `SELECT 1 FROM legalflow.task_time o JOIN legalflow.task_time t ON t.id=$1
+         WHERE ${dayOverlapPredicate("o","t")} LIMIT 1`,
+        [t.id],
       );
       assert(
         !overlap.rowCount,
@@ -1745,8 +1754,12 @@ taskboard.patch("/time/:id", async (req, res) => {
         [t.id],
       )
     ).rows[0];
-    if (t.assignment_id) await assignment(db, req.user, t.assignment_id, true);
-    else await profileAccess(db, req.user, t.user_id, true);
+    if (t.assignment_id) {
+      assert(req.user.role!=="staff" && (req.user.role!=="manager" || can(req.user,"cases.edit")),403,"Service correction permission required.");
+      await assignment(db, req.user, t.assignment_id, true);
+    } else {
+      await requireDayReviewAccess(db,req.user,t);
+    }
     assert(t.ended_at, 409, "Finish the running timer before correcting it.");
     await db.query(
       "UPDATE legalflow.task_time SET started_at=$2,ended_at=$3,breaks=$4,status='Pending',reviewed_by=NULL,reviewed_at=NULL WHERE id=$1",

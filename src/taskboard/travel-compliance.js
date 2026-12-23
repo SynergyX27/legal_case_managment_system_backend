@@ -69,6 +69,23 @@ export async function escalateTravel(db,member){
  }
 }
 export function travelComplianceRoutes(router,assignment){
+ router.post("/shift-gps/start",async(req,res)=>{
+  assert(req.user.role==="crew",403,"Crew access required.");
+  const session=await transaction(async db=>{
+   const shift=(await db.query("SELECT id FROM legalflow.task_time WHERE user_id=$1 AND assignment_id IS NULL AND ended_at IS NULL AND break_started_at IS NULL FOR UPDATE",[req.user.id])).rows[0];
+   assert(shift,409,"Clock in and resume work before starting location sharing.");
+   const existing=(await db.query("SELECT id,shift_id FROM legalflow.shift_location_sessions WHERE member=$1 AND ended_at IS NULL",[req.user.id])).rows[0];
+   if(existing?.shift_id===shift.id)return existing;
+   if(existing)await db.query("UPDATE legalflow.shift_location_sessions SET ended_at=now() WHERE id=$1",[existing.id]);
+   return (await db.query("INSERT INTO legalflow.shift_location_sessions(id,shift_id,member) VALUES($1,$2,$3) RETURNING id,shift_id",[randomUUID(),shift.id,req.user.id])).rows[0];
+  });
+  res.json(session);
+ });
+ router.post("/shift-gps/sessions/:id/stop",async(req,res)=>{
+  assert(req.user.role==="crew",403,"Crew access required.");
+  await pool.query("UPDATE legalflow.shift_location_sessions SET ended_at=coalesce(ended_at,now()) WHERE id=$1 AND member=$2",[z.string().uuid().parse(req.params.id),req.user.id]);
+  res.json({ok:true});
+ });
  router.get("/shift-gps",async(req,res)=>{
   assert(req.user.role==="crew",403,"Crew access required.");
   const row=(await pool.query("SELECT id FROM legalflow.task_time WHERE user_id=$1 AND assignment_id IS NULL AND ended_at IS NULL AND break_started_at IS NULL",[req.user.id])).rows[0];
@@ -80,10 +97,13 @@ export function travelComplianceRoutes(router,assignment){
   await transaction(async db=>{
    const shift=(await db.query("SELECT * FROM legalflow.task_time WHERE id=$1 AND user_id=$2 AND assignment_id IS NULL AND ended_at IS NULL FOR UPDATE",[req.params.id,req.user.id])).rows[0];
    assert(shift,409,"Workday clock has ended.");
+   const sessionId=z.string().uuid().parse(req.get("X-Location-Session"));
+   const session=(await db.query("SELECT * FROM legalflow.shift_location_sessions WHERE id=$1 AND member=$2 AND shift_id=$3 AND ended_at IS NULL FOR UPDATE",[sessionId,req.user.id,req.params.id])).rows[0];
+   assert(session,409,"Location sharing has stopped.");
    if(shift.break_started_at)return;
    await db.query(`INSERT INTO legalflow.shift_positions(shift_id,at,lat,lng,accuracy)
     SELECT $1,p.at,p.lat,p.lng,p.accuracy FROM jsonb_to_recordset($2::jsonb) AS p(at timestamptz,lat float8,lng float8,accuracy float8)
-    WHERE p.at >= $3 AND p.at <= now()+interval '10 seconds' ON CONFLICT DO NOTHING`,[shift.id,JSON.stringify(points),shift.started_at]);
+    WHERE p.at >= $3 AND p.at <= now()+interval '10 seconds' ON CONFLICT DO NOTHING`,[shift.id,JSON.stringify(points),session.started_at]);
    const accepted=(await db.query("SELECT at,lat,lng,accuracy FROM legalflow.shift_positions WHERE shift_id=$1 AND at=ANY($2::timestamptz[]) ORDER BY at",[shift.id,points.map(p=>p.at)])).rows;
    await processSiteVisits(db,req.user.id,accepted.map(p=>({...p,at:new Date(p.at).toISOString()})));
    const returns=(await db.query(`SELECT DISTINCT s.assignment_id,a.data->>'title' AS title
