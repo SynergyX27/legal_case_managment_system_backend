@@ -278,7 +278,7 @@ taskboard.get("/state", async (req, res) => {
   const jobIds = jobs.map((j) => j.id);
   const times = (
     await pool.query(
-      `SELECT t.*, coalesce(t.ended_at>clock_timestamp(),false) AS future_finish, a.case_id AS attendance_case_id,a.data->>'title' AS attendance_service_title,
+      `SELECT t.*, clock_timestamp() AS attendance_server_now, coalesce(t.ended_at>clock_timestamp(),false) AS future_finish, a.case_id AS attendance_case_id,a.data->>'title' AS attendance_service_title,
           c.number AS attendance_case_number,
           ${dayOverlapDetails("t")} AS attendance_overlaps,
           CASE WHEN t.assignment_id IS NULL THEN coalesce((
@@ -1636,7 +1636,7 @@ taskboard.get("/attendance-review", async (req,res) => {
   assert(attendanceDelegate(req.user),403,"Attendance approval permission required.");
   const rows=(await pool.query(`SELECT t.id,t.user_id,u.name AS crew_name,t.assignment_id,
     a.data->>'title' AS service_name,t.started_at,t.ended_at,t.submitted_at,t.status,t.breaks,
-    coalesce(t.ended_at>clock_timestamp(),false) AS future_finish,
+    clock_timestamp() AS attendance_server_now, coalesce(t.ended_at>clock_timestamp(),false) AS future_finish,
     ${dayOverlapDetails("t")} AS attendance_overlaps,
     coalesce((SELECT json_agg(json_build_object('id',s.id,'title',j.data->>'title','start',s.started_at,'end',s.ended_at,'status',s.status,'breaks',s.breaks) ORDER BY s.started_at)
      FROM legalflow.task_time s JOIN legalflow.task_assignments j ON j.id=s.assignment_id
