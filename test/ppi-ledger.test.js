@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {PGlite} from "@electric-sql/pglite";
 import {PGLiteSocketServer} from "@electric-sql/pglite-socket";
-test("PPI isolated ledger, actions, approval and duplicate prevention",async()=>{
+test("PPI isolated ledger, actions, approval and duplicate prevention",async t=>{
  const db=await PGlite.create(),socket=new PGLiteSocketServer({db,host:"127.0.0.1",port:0});await socket.start();
  const port=socket.getServer?.()?.address()?.port??socket.server?.address()?.port??socket.port;
  Object.assign(process.env,{NODE_ENV:"test",DATABASE_URL:`postgresql://test:test@127.0.0.1:${port}/test`,DB_SSL_MODE:"disable",DB_POOL_MAX:"2",SESSION_SECRET:"test-ppi-session-secret-abcdefghijklmnopqrstuvwxyz",APP_ENCRYPTION_KEY:"a".repeat(64),APP_ORIGIN:"http://localhost:8080",DROPBOX_APP_KEY:"test",DROPBOX_APP_SECRET:"test",DROPBOX_REFRESH_TOKEN:"test",DROPBOX_REDIRECT_URI:"http://localhost:8080/callback"});
@@ -43,6 +43,8 @@ test("PPI isolated ledger, actions, approval and duplicate prevention",async()=>
   assert.equal(state.score,25);
   assert.equal(state.history.filter(x=>x.kind==="dutySubmitted").length,1);
   assert.equal(state.history.filter(x=>x.kind==="accept30").length,1);
+  // Fixed midday keeps the 01:00–04:00 UTC attendance fixture in the past.
+  t.mock.timers.enable({apis:["Date"],now:new Date(day+"T12:00:00Z")});
   await pool.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,'{date}',to_jsonb(($1::date-1)::text)) WHERE id='job'",[day]);
   await pool.query("UPDATE legalflow.crew_standing SET adjustment=40 WHERE member='crew'");
   state=(await call("/ppi/crew","crew")).data;

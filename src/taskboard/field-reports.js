@@ -53,15 +53,34 @@ export async function summary(member,start,end,db=pool){
  const siteMinutes=sites.filter(s=>s.stamps.departure).reduce((n,s)=>n+Math.max(0,Math.min(Date.parse(end),Date.parse(s.stamps.departure))-Math.max(Date.parse(start),Date.parse(s.stamps.arrival)))/60000,0);
  const hours=partition(Date.parse(start),Date.parse(end),times,drives,sites.map(s=>s.stamps)),distance=miles(points);
  const rates=(await db.query("SELECT * FROM legalflow.field_rates WHERE member=$1",[member])).rows[0] || null;
- const pay=rates?Number(rates.hourly)*(hours.work+(rates.paid_drive?hours.drive:0)+(rates.paid_break?hours.break:0)):null;
+ const pay=rates?.hourly!=null?Number(rates.hourly)*(hours.work+(rates.paid_drive?hours.drive:0)+(rates.paid_break?hours.break:0)):null;
  let planned=0,actual=0;
  for(const s of sites)if(s.stamps.start && s.stamps.end>=start && s.stamps.end<end){planned+=Number(s.minutes)*60;actual+=(Date.parse(s.stamps.end)-Date.parse(s.stamps.start))/1000;}
  for(const d of drives)if(d.planned_seconds!=null && d.ended_at && new Date(d.ended_at)>=new Date(start)&&new Date(d.ended_at)<new Date(end)){planned+=d.planned_seconds;actual+=(new Date(d.ended_at)-new Date(d.started_at))/1000;}
  const efficiency=actual>0&&planned>0?Math.min(100,Math.round(planned/actual*100)):null;
  const kpiParts=[efficiency,quality,communications,mobile,submission,lateEdits].filter(x=>x!==null);
- return {hours,siteMinutes,assignmentTotal:assigned.length,submissionCount:submissions.length,meanSubmissionMinutes:delays.length?delays.reduce((a,b)=>a+b,0)/delays.length/60000:null,miles:distance,rates,pay,reimbursement:rates?distance*Number(rates.mileage):null,fuel:rates?distance/Number(rates.mpg)*Number(rates.gallon):null,sites:sites.length,efficiency,kpi:{score:kpiParts.length?Math.round(kpiParts.reduce((a,b)=>a+b,0)/kpiParts.length):null,efficiency,quality,communications,mobile,submission,lateEdits,weighting:"Equal weights; provisional. Submission score declines over 0–240 minutes; crew replies are measured against a 15-minute target. Crew duty edits are scored against the assignment edit window; office edits are excluded."}};
+ return {hours,siteMinutes,assignmentTotal:assigned.length,submissionCount:submissions.length,meanSubmissionMinutes:delays.length?delays.reduce((a,b)=>a+b,0)/delays.length/60000:null,miles:distance,rates,pay,reimbursement:rates?.mileage!=null?distance*Number(rates.mileage):null,fuel:Number(rates?.mpg)>0&&rates?.gallon!=null?distance/Number(rates.mpg)*Number(rates.gallon):null,sites:sites.length,efficiency,kpi:{score:kpiParts.length?Math.round(kpiParts.reduce((a,b)=>a+b,0)/kpiParts.length):null,efficiency,quality,communications,mobile,submission,lateEdits,weighting:"Equal weights; provisional. Submission score declines over 0–240 minutes; crew replies are measured against a 15-minute target. Crew duty edits are scored against the assignment edit window; office edits are excluded."}};
 }
 export function reportRoutes(router){
+ router.patch("/crew-pay/:member",async(req,res)=>{
+  assert(["owner","manager"].includes(req.user.role),403,"Office access required.");
+  assert((await validateUser(req.user,req.params.member)).financial,403,"Pay management access required.");
+  const v=z.object({hourly:money,mileage:money.nullable(),paidDrive:z.boolean(),paidBreak:z.boolean()}).strict().parse(req.body);
+  await pool.query(`INSERT INTO legalflow.field_rates(member,hourly,mileage,paid_drive,paid_break)
+   VALUES($1,$2,$3,$4,$5) ON CONFLICT(member) DO UPDATE SET hourly=excluded.hourly,
+   mileage=excluded.mileage,paid_drive=excluded.paid_drive,paid_break=excluded.paid_break`,
+   [req.params.member,v.hourly,v.mileage,v.paidDrive,v.paidBreak]);
+  res.json({ok:true});
+ });
+ router.patch("/crew-vehicle/:member",async(req,res)=>{
+  assert(["owner","manager"].includes(req.user.role),403,"Office access required.");
+  assert((await validateUser(req.user,req.params.member)).financial,403,"Vehicle management access required.");
+  const v=z.object({vehicle:z.string().trim().min(1).max(180),mpg:z.number().positive().max(1000),gallon:money}).strict().parse(req.body);
+  await pool.query(`INSERT INTO legalflow.field_rates(member,vehicle,mpg,gallon,paid_drive,paid_break)
+   VALUES($1,$2,$3,$4,false,false) ON CONFLICT(member) DO UPDATE SET
+   vehicle=excluded.vehicle,mpg=excluded.mpg,gallon=excluded.gallon`,[req.params.member,v.vehicle,v.mpg,v.gallon]);
+  res.json({ok:true});
+ });
  router.get("/site-points/:assignment",async(req,res)=>{
   const {rows}=await pool.query(`SELECT p.* FROM legalflow.field_site_points p JOIN legalflow.task_assignments a ON a.id=p.assignment_id
    LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE p.assignment_id=$1 AND ($2='owner' OR ($2='manager' AND coalesce(c.manager_id,a.standalone_manager_id)=$3) OR p.user_id=$3 OR EXISTS(SELECT 1 FROM legalflow.field_location_access la WHERE la.member=p.user_id AND la.viewer=$3)) ORDER BY p.at`,[req.params.assignment,req.user.role,req.user.id]);res.json(rows);

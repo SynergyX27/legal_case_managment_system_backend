@@ -159,7 +159,7 @@ export function ppiRoutes(router){
    const slots=(await db.query("SELECT * FROM legalflow.ppi_slots WHERE member=$1 AND day >= $2 AND day<$3 ORDER BY slot_start DESC LIMIT 500",[req.params.member,bounds.start,bounds.finish])).rows;
    const auditRows=req.user.role==="crew"?[]:(await db.query("SELECT * FROM legalflow.ppi_audit WHERE member=$1 ORDER BY created_at DESC LIMIT 100",[req.params.member])).rows;
    const selectedScore=Number((await db.query("SELECT score_after FROM legalflow.ppi_events WHERE member=$1 AND day=$2 ORDER BY occurred_at DESC,id DESC LIMIT 1",[req.params.member,day])).rows[0]?.score_after||0);
-   return {day,bounds,settings:state.s,rank:state.st.rank,kpi:state.st.score,status:state.st.status,score:selectedScore,...incentive(selectedScore,state.st.score,state.st.rank,state.s),hourly:state.rate?Number(state.rate.hourly):null,...sums,bonusRate:state.s.bonusEnabled?bonusRate(sums.average==null?null:Number(sums.average)):0,history,slots,audit:auditRows};
+   return {day,bounds,settings:state.s,rank:state.st.rank,kpi:state.st.score,status:state.st.status,score:selectedScore,...incentive(selectedScore,state.st.score,state.st.rank,state.s),hourly:state.rate?.hourly!=null?Number(state.rate.hourly):null,...sums,bonusRate:state.s.bonusEnabled?bonusRate(sums.average==null?null:Number(sums.average)):0,history,slots,audit:auditRows};
   });res.set("Cache-Control","private, no-store").json(result);
  });
  router.put("/ppi/:member/settings",async(req,res)=>{
