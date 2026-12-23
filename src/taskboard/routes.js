@@ -1,5 +1,5 @@
 import {requireAssignmentAcceptance} from "./assignment-acceptance.js";
-import {ppiRoutes,ppiAction,ppiArrival,syncAttendanceEarnings} from "./ppi.js";
+import {ppiRoutes,ppiAction,ppiArrival,syncAttendanceEarnings,initializePpiMember} from "./ppi.js";
 import {syncGaps} from "./gps-gaps.js";
 import {locationRoutes,servicePoint,geocodeAddress} from "./service-locations.js";
 import { findUser } from "../models/user.model.js";
@@ -434,6 +434,7 @@ taskboard.post("/crew", async (req, res) => {
       ],
     );
     await db.query("INSERT INTO legalflow.crew_standing(member,rank) VALUES($1,'C1') ON CONFLICT DO NOTHING",[key]);
+    await initializePpiMember(db,key);
     await audit(db, req.user, key, "Crew account created", null, {
       name: v.name,
     });
@@ -1392,7 +1393,7 @@ taskboard.post("/assignments/:id/update", async (req, res) => {
 });
 taskboard.post("/assignments/:id/review", async (req, res) => {
   const v = z
-    .object({ accept: z.boolean(), feedback: z.string().max(5000) })
+    .object({ accept: z.boolean(), feedback: z.string().max(5000), reasonCode:z.enum(["quality","missingPhotos"]).optional() })
     .parse(req.body);
   assert(
     v.accept || v.feedback.trim(),
@@ -1416,7 +1417,7 @@ taskboard.post("/assignments/:id/review", async (req, res) => {
       [a.id, JSON.stringify(next)],
     );
     await audit(db, req.user, a.id, "Service review", a.data, next);
-    for(const member of a.crew)await ppiAction(db,member,v.accept?"reviewAccepted":"reviewChanges","review:"+a.id+":"+member+":"+a.version,"Service review: "+(v.accept?"accepted":"changes requested"),req.user.id,a.id);
+    for(const member of a.crew)await ppiAction(db,member,v.accept?"reviewAccepted":v.reasonCode==="missingPhotos"?"missingPhotos":"reviewChanges","review:"+a.id+":"+member+":"+a.version,"Service review: "+(v.accept?"accepted":v.reasonCode==="missingPhotos"?"missing photos":"changes requested"),req.user.id,a.id);
     if (a.case_id) await activity(
       db,
       req.user,
@@ -1688,7 +1689,7 @@ taskboard.post("/time/:id/review", async (req, res) => {
       "UPDATE legalflow.task_time SET status='Approved',reviewed_by=$2,reviewed_at=now() WHERE id=$1",
       [t.id, req.user.id],
     );
-    if (!t.assignment_id) await syncAttendanceEarnings(db,t.user_id,[t.started_at,t.ended_at],true);
+    if (!t.assignment_id) await syncAttendanceEarnings(db,t.user_id,[t.started_at,t.ended_at]);
     await audit(db, req.user, t.id, "Time approved", t, { status: "Approved" });
   });
   res.json({ ok: true });

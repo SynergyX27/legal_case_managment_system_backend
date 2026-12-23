@@ -6,6 +6,7 @@ import {z} from "zod";
 import {pool,transaction} from "../config/database.js";
 import {assert} from "../utils/errors.js";
 import {summary} from "./field-reports.js";
+import {ppiAction,ppiCheckpoint} from "./ppi.js";
 
 export {standingState} from "./standing-policy.js";
 async function access(db,user,member,write=false){
@@ -114,15 +115,18 @@ export function standingRoutes(router){
   const v=z.object({amount:z.number().min(-20).max(20).refine(n=>n!==0),reason:z.string().trim().min(3).max(1000)}).parse(req.body);
   await transaction(async db=>{await access(db,req.user,req.params.member,true);await standing(db,req.user,req.params.member);
    await db.query("UPDATE legalflow.crew_standing SET adjustment=adjustment+$2 WHERE member=$1",[req.params.member,v.amount]);
-   await event(db,req.params.member,"adjustment",v.amount,v.reason,req.user.id);
+   const id=await event(db,req.params.member,"adjustment",v.amount,v.reason,req.user.id);
+   await ppiCheckpoint(db,req.params.member,"kpi-adjust:"+id,"KPI adjustment: "+v.reason,req.user.id);
    await notify(db,req.params.member,`KPI adjustment ${v.amount>0?"+":""}${v.amount}: ${v.reason}`);
   });res.json({ok:true});
  });
  router.post("/standing/:member/violation",async(req,res)=>{
   const v=z.object({category:z.string().trim().min(2).max(100),reason:z.string().trim().min(3).max(1000),deduction:z.number().min(0).max(20),requirements:z.array(z.string().trim().min(2).max(200)).max(20).default([])}).parse(req.body);
   await transaction(async db=>{await access(db,req.user,req.params.member,true);await standing(db,req.user,req.params.member);
-   await event(db,req.params.member,"violation",-v.deduction,v.reason,req.user.id,v.category,v.requirements);
+   const id=await event(db,req.params.member,"violation",-v.deduction,v.reason,req.user.id,v.category,v.requirements);
    await db.query("UPDATE legalflow.crew_standing SET adjustment=adjustment-$2 WHERE member=$1",[req.params.member,v.deduction]);
+   await ppiAction(db,req.params.member,"violation","violation:"+id,"Restriction: "+v.category,req.user.id);
+   await ppiCheckpoint(db,req.params.member,"violation-kpi:"+id,"Restriction KPI updated",req.user.id);
    await notify(db,req.params.member,`Restriction: ${v.category}. ${v.reason}. KPI deduction: ${v.deduction}. Review required items in your dashboard.`);
   });res.json({ok:true});
  });

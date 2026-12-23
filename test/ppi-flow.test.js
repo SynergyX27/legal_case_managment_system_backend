@@ -24,6 +24,6 @@ test("PPI permissions, settings, score and idempotency",async()=>{
   const body={points:60,reason:"Test points",requestId:"12345678-1234-4123-8123-123456789012"};
   assert.equal((await call("/ppi/crew/adjust","manager","POST",body)).status,200);
   assert.equal((await call("/ppi/crew/adjust","manager","POST",body)).status,200);
-  const data=await call("/ppi/crew","crew");assert.equal(data.status,200);assert.equal(data.data.score,60);assert.equal(data.data.history.length,1);assert.equal(data.data.rank,"C3");
+  const data=await call("/ppi/crew","crew");assert.equal(data.status,200);assert.equal(data.data.score,60);assert.equal(data.data.history.filter(e=>e.kind==="manual").length,1);assert.equal(data.data.rank,"C3");
  }finally{if(server)await new Promise(r=>server.close(r));await pool.end();await socket.stop();await db.close();}
 });

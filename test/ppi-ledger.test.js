@@ -50,6 +50,8 @@ test("PPI isolated ledger, actions, approval and duplicate prevention",async t=>
   state=(await call("/ppi/crew","crew")).data;
   assert.ok(state.kpi>=65);
   await pool.query("UPDATE legalflow.ppi_events SET occurred_at=$1::timestamptz + CASE WHEN kind='accept30' THEN interval '1 minute' ELSE interval '2 minutes' END WHERE member='crew'",[day+"T00:00:00Z"]);
+  // The fixture's historical KPI must match the eligible state at the time.
+  await pool.query("UPDATE legalflow.ppi_events SET kpi=100,earning_policy=NULL WHERE member='crew'");
   await pool.query("INSERT INTO legalflow.field_rates VALUES('crew',20,0,20,0,'test',true,true)");
   await pool.query("INSERT INTO legalflow.task_time(id,user_id,started_at,ended_at,status) VALUES('shift','crew',$1,$2,'Pending')",[day+"T01:00:00Z",day+"T04:00:00Z"]);
   state=(await call("/ppi/crew","crew")).data;
@@ -70,10 +72,10 @@ test("PPI isolated ledger, actions, approval and duplicate prevention",async t=>
   await pool.query("UPDATE legalflow.ppi_member_settings SET settings=$1 WHERE member='crew'",[JSON.stringify({rank:"C3",dailyHours:8,fraction:.25,thresholdOverride:0})]);
   await pool.query("INSERT INTO legalflow.ppi_events(id,member,day,occurred_at,kind,points,score_after,source_key,reason) VALUES('11111111-1111-4111-8111-111111111111','crew',$1,$2,'manual',60,60,'fixture','fixture')",[day,day+"T00:00:00Z"]);
   const limited=(await call("/ppi/crew","crew")).data;
-  assert.equal(Number(limited.eligible),7200);
-  assert.equal(Number(limited.incentive),24);
+  assert.equal(Number(limited.eligible),2700);
+  assert.equal(Number(limited.incentive),9);
   assert.equal((await call("/ppi/crew","crew")).data.incentive,limited.incentive);
-  for(const [fraction,seconds] of [[.5,10800],[.75,10800],[1,10800]]){
+  for(const [fraction,seconds] of [[.5,5400],[.75,8100],[1,10800]]){
    await pool.query("DELETE FROM legalflow.ppi_slots WHERE member='crew'");
    await pool.query("UPDATE legalflow.ppi_member_settings SET settings=$1 WHERE member='crew'",[JSON.stringify({rank:"C3",dailyHours:8,fraction,thresholdOverride:0})]);
    const result=(await call("/ppi/crew","crew")).data;
@@ -130,19 +132,27 @@ test("PPI isolated ledger, actions, approval and duplicate prevention",async t=>
   assert.equal((await call("/ppi/crew/adjust","manager","POST",body)).status,200);
   assert.equal((await call("/ppi/crew/adjust","manager","POST",body)).status,200);
   const data=await call("/ppi/crew","crew");assert.equal(data.status,200);assert.equal(data.data.score,60);assert.equal(data.data.history.length,1);assert.equal(data.data.rank,"C3");
-  // Manual adjustments reprice the entire selected day, including approved
-  // attendance and slots originally created without a base rate.
-  await pool.query("UPDATE legalflow.ppi_member_settings SET settings=$1 WHERE member='crew'",[JSON.stringify({rank:"C1",dailyHours:8,weeklyHours:40,fraction:1,thresholdOverride:40})]);
-  await pool.query("UPDATE legalflow.crew_standing SET rank='C1' WHERE member='crew'");
-  await pool.query("UPDATE legalflow.ppi_slots SET base_amount=0 WHERE member='crew' AND day=$1",[day]);
+  // A manual adjustment changes the live score and future intervals only.
+  const before=(await call("/ppi/crew","crew")).data;
   const adjusted=await call("/ppi/crew/adjust","manager","POST",{points:-15,reason:"Set test score to 45",requestId:"22345678-1234-4123-8123-123456789012"});
   assert.equal(adjusted.status,200);
-  const repriced=(await call("/ppi/crew","crew")).data;
-  assert.equal(repriced.score,45);
-  assert.equal(Number(repriced.base),60);
-  assert.equal(Number(repriced.approved_base),60);
-  assert.equal(Number(repriced.incentive),1.5);
-  assert.equal(Number(repriced.approved_incentive),1.5);
-  assert.equal((await call("/ppi/crew","crew")).data.incentive,repriced.incentive);
+  const after=(await call("/ppi/crew","crew")).data;
+  assert.equal(after.score,45);
+  assert.equal(after.base,before.base);
+  assert.equal(after.incentive,before.incentive);
+  assert.equal(after.approved_incentive,before.approved_incentive);
+  assert.deepEqual(after.slots.map(x=>[x.slot_start,x.ppi,x.hourly_rate]),before.slots.map(x=>[x.slot_start,x.ppi,x.hourly_rate]));
+  // An event inside a quarter applies only after its timestamp.
+  await pool.query("DELETE FROM legalflow.ppi_slots WHERE member='crew'");
+  await pool.query("DELETE FROM legalflow.ppi_events WHERE member='crew'");
+  await pool.query("UPDATE legalflow.ppi_member_settings SET settings=$1 WHERE member='crew'",[JSON.stringify({thresholdOverride:40,dailyHours:8,weeklyHours:40,fraction:1})]);
+  await pool.query("UPDATE legalflow.crew_standing SET rank='C1' WHERE member='crew'");
+  await pool.query("UPDATE legalflow.task_time SET started_at=$1,ended_at=$2,status='Approved' WHERE id='shift'",[day+"T10:00:00Z",day+"T11:00:00Z"]);
+  await pool.query("INSERT INTO legalflow.ppi_events(id,member,day,occurred_at,kind,points,score_after,kpi,source_key,reason) VALUES('33333333-3333-4333-8333-333333333333','crew',$1,$2,'manual',45,45,80,'boundary','test')",[day,day+"T10:07:00Z"]);
+  const boundary=(await call("/ppi/crew","crew")).data;
+  assert.equal(Number(boundary.base),20);
+  assert.ok(Math.abs(Number(boundary.incentive)-53/60*.5)<.00001);
+  assert.equal(Number(boundary.approved_incentive),Number(boundary.incentive));
+
  }finally{if(server)await new Promise(r=>server.close(r));await pool.end();await socket.stop();await db.close();}
 });

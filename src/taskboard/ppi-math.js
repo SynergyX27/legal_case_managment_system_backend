@@ -1,8 +1,8 @@
 export const defaults={
  startingKpi:75, timezone:"America/New_York", multiplier:[2,1.75,1.5,1.25], rob:[0.10,0.15,0.20],
  thresholdOverride:null, increment:1, rounding:"proportional", dailyHours:8, weeklyHours:40, fraction:1,
- points:{accept30:15,accept60:7,accept120:0,arrivalOnTime:0,dutySubmitted:0,reviewAccepted:15,reviewChanges:-10},
- dutyPoints:{"SET-1":0,"SET-2":0,TRA:0,VAL:0,LOC:0},
+ points:{accept30:15,accept60:7,accept120:0,arrivalOnTime:5,arrivalLate:-5,dutySubmitted:0,reviewAccepted:10,reviewChanges:-10,missingPhotos:-10,violation:-10},
+ dutyPoints:{"SET-1":2,"SET-2":2,TRA:2,VAL:2,LOC:2},
  kpiAccept:[5,2,-1], bonusEnabled:false
 };
 export function threshold(kpi,multipliers=defaults.multiplier){
@@ -27,7 +27,7 @@ export function overlapSeconds(intervals,breaks,start,end){
  return total/1000;
 }
 export function eligibleSeconds(worked,dayUsed,weekUsed,s){
- return Math.max(0,Math.min(worked,Math.min(s.dailyHours*3600,12*3600)*s.fraction-dayUsed,s.weeklyHours*3600-weekUsed));
+ return Math.max(0,Math.min(worked*s.fraction,Math.min(s.dailyHours,12)*3600*s.fraction-dayUsed,s.weeklyHours*3600-weekUsed));
 }
 export function bonusRate(avg){
  if(avg==null)return 0;
