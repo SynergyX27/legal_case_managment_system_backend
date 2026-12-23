@@ -183,7 +183,8 @@ export function ppiRoutes(router){
    const amounts=allocateAttendance(slots,neighbors);
    return {hasMore:rows.length>10,timezone,records:page.map(r=>({...r,earnings:amounts.get(r.id)||null}))};
   });
-  res.set("Cache-Control","private, no-store").json(data);
+  const serverNow=Date.now();
+  res.set("Cache-Control","private, no-store").json({...data,serverNow,nextIntervalAt:(Math.floor(serverNow/900000)+1)*900000});
  });
  router.get("/ppi/:member",async(req,res)=>{
   const q=z.object({period:z.enum(["day","week","month","quarter","year"]).default("day"),date:z.string().date().optional()}).parse(req.query);
