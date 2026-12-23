@@ -1,3 +1,4 @@
+import {withExamples} from "../taskboard/onboarding-examples.js";
 import {randomUUID} from "node:crypto";
 import {z} from "zod";
 import {Router} from "express";
@@ -65,7 +66,7 @@ export const onboardingRouter=Router();
 onboardingRouter.get("/mine",async(req,res)=>{
  assert(req.user.role==="crew",403,"Employee access required.");
  const row=(await pool.query("SELECT status,questions,answers,review_note FROM legalflow.crew_onboarding WHERE member=$1",[req.user.id])).rows[0];
- res.json(row||null);
+ res.json(row?{...row,questions:withExamples(row.questions)}:null);
 });
 const answersSchema=z.record(z.string().max(3000));
 onboardingRouter.put("/mine",async(req,res)=>{
@@ -107,7 +108,7 @@ onboardingRouter.post("/:member/registration",async(req,res)=>{
 onboardingRouter.post("/:member/review",async(req,res)=>{
  permit(req.user,"onboarding.approve");
  const v=z.object({approve:z.boolean(),note:z.string().trim().max(3000).default(""),training:z.array(z.string()).default([])}).parse(req.body);
- assert(v.approve||v.note.length>=3,422,"Provide a reason for requested changes.");
+ assert(v.approve||v.note.length>=3,422,"A rejection reason is required.");
  if(v.approve)assert(trainingRequirements.every(t=>v.training.includes(t)),422,"Confirm all supervisor training requirements before approval.");
  await transaction(async db=>{
   const row=(await db.query("SELECT status FROM legalflow.crew_onboarding WHERE member=$1 FOR UPDATE",[req.params.member])).rows[0];
@@ -120,12 +121,12 @@ onboardingRouter.post("/:member/review",async(req,res)=>{
 });
 onboardingRouter.get("/templates",async(req,res)=>{
  permit(req.user,"onboarding.templates");
- res.json((await pool.query("SELECT * FROM legalflow.onboarding_templates ORDER BY active DESC,name")).rows);
+ res.json((await pool.query("SELECT * FROM legalflow.onboarding_templates ORDER BY active DESC,name")).rows.map(t=>({...t,questions:withExamples(t.questions)})));
 });
 onboardingRouter.post("/templates",async(req,res)=>{
  permit(req.user,"onboarding.templates");
  const v=z.object({name:z.string().trim().min(2).max(200),questions:z.array(z.object({
-  id:z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),section:z.string().min(1).max(100),text:z.string().min(1).max(500)
+  id:z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),section:z.string().min(1).max(100),text:z.string().min(1).max(500),example:z.string().trim().max(1000).optional()
  })).min(1).max(200)}).parse(req.body);
  assert(new Set(v.questions.map(q=>q.id)).size===v.questions.length,422,"Question IDs must be unique.");
  await transaction(async db=>{

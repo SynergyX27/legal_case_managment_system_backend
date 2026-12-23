@@ -41,10 +41,18 @@ test("employee registration approval automatically assigns onboarding and preser
   const access=await call("/taskboard/work-access","GET",undefined,token);
   assert.equal(access.data.onboardingRequired,true);assert.equal(access.data.blocked,true);
   assert.equal(formData.data.status,"In progress");assert.equal(formData.data.questions.length,57);
+  assert.ok(formData.data.questions.every(q=>q.example?.length>0));
   assert.equal((await call("/onboarding/mine","PUT",{answers:{},submit:true},token)).status,422);
   const answers=Object.fromEntries(formData.data.questions.map(q=>[q.id,"Answer"]));
   assert.equal((await call("/onboarding/mine","PUT",{answers,submit:true},token)).status,200);
   assert.equal((await call("/onboarding/"+member+"/review","POST",{approve:true},token)).status,403);
+  assert.equal((await call("/onboarding/"+member+"/review","POST",{approve:false,note:" "},owner.data.token)).status,422);
+  assert.equal((await call("/onboarding/"+member+"/review","POST",{approve:false,note:"Please clarify your safety answer."},owner.data.token)).status,200);
+  const rejected=await call("/onboarding/mine","GET",undefined,token);
+  assert.equal(rejected.data.status,"Changes requested");
+  assert.equal(rejected.data.review_note,"Please clarify your safety answer.");
+  assert.equal((await call("/onboarding/mine","PUT",{answers,submit:false},token)).status,200);
+  assert.equal((await call("/onboarding/mine","PUT",{answers,submit:true},token)).status,200);
   const office=await call("/onboarding/office","GET",undefined,owner.data.token);
   const training=office.data[0].trainingRequirements;
   assert.equal((await call("/onboarding/"+member+"/review","POST",{approve:true,training},owner.data.token)).status,200);
