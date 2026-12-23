@@ -1,4 +1,4 @@
-import {availabilityInput,workAccess} from "./security-compliance.js";
+import {availabilityInput,workAccess,requireOnboardingComplete} from "./security-compliance.js";
 import {randomUUID} from "node:crypto";
 import {z} from "zod";
 import {pool,transaction} from "../config/database.js";
@@ -19,6 +19,7 @@ export function availabilityRoutes(router){
  });
  router.put("/availability",async(req,res)=>{
   assert(req.user.role==="crew",403,"Crew access required.");
+  await requireOnboardingComplete(pool,req.user.id);
   const v=availabilityInput.parse(req.body);
   await transaction(async db=>{
    const previous=(await db.query("SELECT off,start_time,end_time FROM legalflow.crew_availability WHERE member=$1 AND day=$2 FOR UPDATE",[req.user.id,v.day])).rows[0];
@@ -37,6 +38,7 @@ export function availabilityRoutes(router){
  });
  router.delete("/availability/:day",async(req,res)=>{
   assert(req.user.role==="crew",403,"Crew access required.");
+  await requireOnboardingComplete(pool,req.user.id);
   const day=z.string().date().parse(req.params.day);
   assert(false,409,"Use an availability change request to change a saved day.");
   await pool.query("DELETE FROM legalflow.crew_availability WHERE member=$1 AND day=$2",[req.user.id,day]);
@@ -44,6 +46,7 @@ export function availabilityRoutes(router){
  });
  router.post("/availability/:day/confirm",async(req,res)=>{
   assert(req.user.role==="crew",403,"Crew access required.");
+  await requireOnboardingComplete(pool,req.user.id);
   const day=z.string().date().parse(req.params.day);
   const result=await transaction(async db=>{
    const row=(await db.query("SELECT * FROM legalflow.crew_availability WHERE member=$1 AND day=$2 FOR UPDATE",[req.user.id,day])).rows[0];

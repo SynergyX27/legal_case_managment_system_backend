@@ -40,6 +40,9 @@ test("employee registration approval automatically assigns onboarding and preser
   const token=crew.data.token,formData=await call("/onboarding/mine","GET",undefined,token);
   const access=await call("/taskboard/work-access","GET",undefined,token);
   assert.equal(access.data.onboardingRequired,true);assert.equal(access.data.blocked,true);
+  const availabilityBody={day:new Date().toISOString().slice(0,10),start:"09:00",end:"17:00",off:false,timezone:"UTC",position:{lat:1,lng:1}};
+  assert.equal((await call("/taskboard/availability","PUT",availabilityBody,token)).status,409);
+  assert.equal((await call("/taskboard/availability-requests","POST",{...availabilityBody,reason:"Test request"},token)).status,409);
   assert.equal(formData.data.status,"In progress");assert.equal(formData.data.questions.length,57);
   assert.ok(formData.data.questions.every(q=>q.example?.length>0));
   assert.equal((await call("/onboarding/mine","PUT",{answers:{},submit:true},token)).status,422);
@@ -51,6 +54,7 @@ test("employee registration approval automatically assigns onboarding and preser
   const rejected=await call("/onboarding/mine","GET",undefined,token);
   assert.equal(rejected.data.status,"Changes requested");
   assert.equal(rejected.data.review_note,"Please clarify your safety answer.");
+  assert.equal((await call("/taskboard/availability","PUT",availabilityBody,token)).status,409);
   assert.equal((await call("/onboarding/mine","PUT",{answers,submit:false},token)).status,200);
   assert.equal((await call("/onboarding/mine","PUT",{answers,submit:true},token)).status,200);
   const office=await call("/onboarding/office","GET",undefined,owner.data.token);

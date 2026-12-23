@@ -11,6 +11,10 @@ const zone=z.string().max(100).refine(v=>{try{new Intl.DateTimeFormat("en",{time
 export const availabilityInput=z.object({day,off:z.boolean(),start:time.optional(),end:time.optional(),timezone:zone,position:gps})
  .refine(v=>v.off||v.start&&v.end&&v.end>v.start,"Choose valid availability hours.");
 async function officeIds(db){return (await db.query("SELECT id FROM legalflow.users WHERE role IN ('owner','manager') AND status='Active' AND deleted_at IS NULL")).rows.map(x=>x.id);}
+export async function requireOnboardingComplete(db,member){
+ const row=(await db.query("SELECT status FROM legalflow.crew_onboarding WHERE member=$1",[member])).rows[0];
+ assert(!row||row.status==="Completed",409,"Complete onboarding and wait for office approval before setting availability.");
+}
 export async function workAccess(db,member){
  // Registration approval grants access to onboarding, while work remains locked.
  const onboarding=(await db.query("SELECT status FROM legalflow.crew_onboarding WHERE member=$1",[member])).rows[0];
@@ -32,7 +36,7 @@ export function securityComplianceRoutes(router){
   res.set("Cache-Control","private, no-store").json({...access,gaps:access.onboardingRequired?[]:await syncGaps(pool,req.user.id)});
  });
  router.post("/availability-requests",async(req,res)=>{
-  crew(req.user);const v=availabilityInput.and(z.object({reason:z.string().trim().min(3).max(2000)})).parse(req.body);
+  crew(req.user);await requireOnboardingComplete(pool,req.user.id);const v=availabilityInput.and(z.object({reason:z.string().trim().min(3).max(2000)})).parse(req.body);
   await transaction(async db=>{
    const r=await db.query(`INSERT INTO legalflow.availability_requests(id,member,day,start_time,end_time,off,timezone,lat,lng,reason)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING RETURNING id`,[randomUUID(),req.user.id,v.day,v.off?null:v.start,v.off?null:v.end,v.off,v.timezone,v.position.lat,v.position.lng,v.reason]);

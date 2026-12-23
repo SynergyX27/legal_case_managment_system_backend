@@ -77,7 +77,7 @@ onboardingRouter.put("/mine",async(req,res)=>{
   assert(row&&row.registration==="Approved"&&["In progress","Changes requested"].includes(row.status),409,"This questionnaire cannot be edited.");
   const answers=Object.fromEntries(row.questions.map(q=>[q.id,(v.answers[q.id]||"").trim()]));
   if(v.submit)assert(row.questions.every(q=>answers[q.id].length>0),422,"Answer every question before submitting.");
-  await db.query("UPDATE legalflow.crew_onboarding SET answers=$2,status=$3 WHERE member=$1",[req.user.id,JSON.stringify(answers),v.submit?"Submitted":"In progress"]);
+  await db.query("UPDATE legalflow.crew_onboarding SET answers=$2,status=$3 WHERE member=$1",[req.user.id,JSON.stringify(answers),v.submit?"Submitted":row.status]);
   await audit(db,req.user,v.submit?"onboarding.submitted":"onboarding.saved",req.user.id);
  });
  res.json({ok:true});
