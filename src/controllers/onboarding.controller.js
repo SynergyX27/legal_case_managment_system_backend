@@ -83,8 +83,8 @@ onboardingRouter.put("/mine",async(req,res)=>{
 });
 onboardingRouter.get("/office",async(req,res)=>{
  assert(authorized(req.user,"employee.approve")||authorized(req.user,"onboarding.review")||authorized(req.user,"onboarding.approve"),403,"Onboarding permission required.");
- const rows=(await pool.query(`SELECT o.*,u.name,u.email,u.username,u.avatar_version FROM legalflow.crew_onboarding o
- JOIN legalflow.users u ON u.id=o.member WHERE u.deleted_at IS NULL ORDER BY o.registered_at DESC`)).rows;
+ const rows=(await pool.query(`SELECT o.*,u.name,u.email,u.username,u.avatar_version,p.data->>'firstName' AS first_name,p.data->>'lastName' AS last_name FROM legalflow.crew_onboarding o
+ JOIN legalflow.users u ON u.id=o.member LEFT JOIN legalflow.crew_profiles p ON p.user_id=o.member WHERE u.deleted_at IS NULL ORDER BY o.registered_at DESC`)).rows;
  const canRead=authorized(req.user,"onboarding.review")||authorized(req.user,"onboarding.approve");
  res.json(rows.map(r=>({... (canRead?r:{...r,questions:[],answers:{},review_note:""}),trainingRequirements:canRead?trainingRequirements:[]})));
 });
