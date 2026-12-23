@@ -12,17 +12,25 @@ export const availabilityInput=z.object({day,off:z.boolean(),start:time.optional
  .refine(v=>v.off||v.start&&v.end&&v.end>v.start,"Choose valid availability hours.");
 async function officeIds(db){return (await db.query("SELECT id FROM legalflow.users WHERE role IN ('owner','manager') AND status='Active' AND deleted_at IS NULL")).rows.map(x=>x.id);}
 export async function workAccess(db,member){
+ // Registration approval grants access to onboarding, while work remains locked.
+ const onboarding=(await db.query("SELECT status FROM legalflow.crew_onboarding WHERE member=$1",[member])).rows[0];
+ if(onboarding&&onboarding.status!=="Completed")return {blocked:true,onboardingRequired:true,onboardingStatus:onboarding.status,availability:null};
  const r=(await db.query(`SELECT off, (off OR NOT (now() AT TIME ZONE timezone >= day+start_time AND now() AT TIME ZONE timezone < day+end_time)) AS blocked,
  to_char(day,'YYYY-MM-DD') AS day,left(start_time::text,5) AS start,left(end_time::text,5) AS end,timezone
  FROM legalflow.crew_availability WHERE member=$1 AND day=(now() AT TIME ZONE timezone)::date
  ORDER BY day DESC LIMIT 1`,[member])).rows[0];
- return {blocked:!r||!!r.blocked,availability:r||null};
+ const needsInitialAvailability=onboarding?.status==="Completed"&&!r&&
+  !(await db.query("SELECT 1 FROM legalflow.crew_availability WHERE member=$1 LIMIT 1",[member])).rowCount;
+ return {blocked:!r||!!r.blocked,onboardingRequired:false,needsInitialAvailability:!!needsInitialAvailability,availability:r||null};
 }
 export function securityComplianceRoutes(router){
  gapRoutes(router);
  const crew=u=>assert(u.role==="crew",403,"Crew access required.");
  const owner=u=>assert(isSuper(u),403,"Owner access required.");
- router.get("/work-access",async(req,res)=>{crew(req.user);res.set("Cache-Control","private, no-store").json({...await workAccess(pool,req.user.id),gaps:await syncGaps(pool,req.user.id)});});
+ router.get("/work-access",async(req,res)=>{
+  crew(req.user);const access=await workAccess(pool,req.user.id);
+  res.set("Cache-Control","private, no-store").json({...access,gaps:access.onboardingRequired?[]:await syncGaps(pool,req.user.id)});
+ });
  router.post("/availability-requests",async(req,res)=>{
   crew(req.user);const v=availabilityInput.and(z.object({reason:z.string().trim().min(3).max(2000)})).parse(req.body);
   await transaction(async db=>{

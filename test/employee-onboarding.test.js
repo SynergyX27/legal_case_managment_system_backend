@@ -38,6 +38,8 @@ test("employee registration approval automatically assigns onboarding and preser
   assert.equal((await call("/onboarding/"+member+"/registration","POST",{approve:true},owner.data.token)).status,200);
   const crew=await login("testcrew");assert.equal(crew.status,200);
   const token=crew.data.token,formData=await call("/onboarding/mine","GET",undefined,token);
+  const access=await call("/taskboard/work-access","GET",undefined,token);
+  assert.equal(access.data.onboardingRequired,true);assert.equal(access.data.blocked,true);
   assert.equal(formData.data.status,"In progress");assert.equal(formData.data.questions.length,57);
   assert.equal((await call("/onboarding/mine","PUT",{answers:{},submit:true},token)).status,422);
   const answers=Object.fromEntries(formData.data.questions.map(q=>[q.id,"Answer"]));
@@ -47,5 +49,11 @@ test("employee registration approval automatically assigns onboarding and preser
   const training=office.data[0].trainingRequirements;
   assert.equal((await call("/onboarding/"+member+"/review","POST",{approve:true,training},owner.data.token)).status,200);
   assert.equal((await call("/onboarding/mine","GET",undefined,token)).data.status,"Completed");
+  const after=await call("/taskboard/work-access","GET",undefined,token);
+  assert.equal(after.status,200);assert.equal(after.data.onboardingRequired,false);assert.equal(after.data.needsInitialAvailability,true);
+  const availability=await call("/taskboard/availability","PUT",{day:new Date().toISOString().slice(0,10),start:"09:00",end:"17:00",off:false,timezone:"UTC",position:{lat:1,lng:1}},token);
+  assert.equal(availability.status,200,JSON.stringify(availability));
+  const saved=await call("/taskboard/work-access","GET",undefined,token);
+  assert.equal(saved.data.needsInitialAvailability,false);
  }finally{if(server)await new Promise(r=>server.close(r));await pool.end();await socket.stop();await db.close();}
 });
