@@ -1,3 +1,4 @@
+import {workdayGpsRoutes} from "./workday-gps.js";
 import {requireAssignmentAcceptance} from "./assignment-acceptance.js";
 import {can} from "../services/access.service.js";
 import {processSiteVisits} from "./security-visits.js";
@@ -69,6 +70,7 @@ export async function escalateTravel(db,member){
  }
 }
 export function travelComplianceRoutes(router,assignment){
+ workdayGpsRoutes(router);
  router.post("/shift-gps/start",async(req,res)=>{
   assert(req.user.role==="crew",403,"Crew access required.");
   const session=await transaction(async db=>{
