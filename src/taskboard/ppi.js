@@ -166,7 +166,7 @@ export function ppiRoutes(router){
   const data=await transaction(async db=>{
    await sync(db,req.user.id);
    const timezone=(await config(db,req.user.id)).timezone;
-   const rows=(await db.query(`SELECT id,started_at,ended_at,status,breaks,break_started_at
+   const rows=(await db.query(`SELECT id,started_at,ended_at,status,breaks,break_started_at,reviewed_at
     FROM legalflow.task_time WHERE user_id=$1 AND assignment_id IS NULL
     AND ($3::date IS NULL OR (started_at >= ($3::date::timestamp AT TIME ZONE $4)
       AND started_at < (($3::date + 1)::timestamp AT TIME ZONE $4)))
@@ -181,7 +181,20 @@ export function ppiRoutes(router){
    const slots=(await db.query(`SELECT slot_start,slot_end,worked_seconds,base_amount,incentive_amount,approved
     FROM legalflow.ppi_slots WHERE member=$1 AND slot_start<$3 AND slot_end>$2`,[req.user.id,start,end])).rows;
    const amounts=allocateAttendance(slots,neighbors);
-   return {hasMore:rows.length>10,timezone,records:page.map(r=>({...r,earnings:amounts.get(r.id)||null}))};
+   const activation=(await db.query(`SELECT coalesce(
+    (SELECT applied_at FROM legalflow.migrations WHERE name='039_crew_ppi.sql'),
+    (SELECT updated_at FROM legalflow.ppi_settings WHERE id=true)) AS at`)).rows[0]?.at;
+   const now=Date.now();
+   return {hasMore:rows.length>10,timezone,records:page.map(r=>{
+    const earnings=amounts.get(r.id)||null;
+    const start=+new Date(r.started_at),end=r.ended_at?+new Date(r.ended_at):now;
+    const reason=earnings?.worked>0?null:
+     start>now||end>now?"future_time":
+     activation&&end<=+new Date(activation)?"before_activation":
+     neighbors.some(n=>n.id!==r.id&&+new Date(n.started_at)<end&&+new Date(n.ended_at||now)>start)?"possible_overlap":
+     "unlinked";
+    return {...r,earnings,allocationReason:reason,approvedAt:r.reviewed_at||null};
+   })};
   });
   const serverNow=Date.now();
   res.set("Cache-Control","private, no-store").json({...data,serverNow,nextIntervalAt:(Math.floor(serverNow/900000)+1)*900000});
