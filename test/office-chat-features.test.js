@@ -20,9 +20,9 @@ test("office message search and export respect conversation access",async()=>{
   CREATE TABLE legalflow.task_crew(user_id text,assignment_id text);
   CREATE TABLE legalflow.task_assignments(id text,case_id text,data jsonb,standalone_manager_id text);
   CREATE TABLE legalflow.cases(id text,manager_id text);
-  CREATE TABLE legalflow.conversations(id uuid PRIMARY KEY,pair text UNIQUE);
-  CREATE TABLE legalflow.conversation_members(conversation_id uuid,user_id text,last_read_id uuid,PRIMARY KEY(conversation_id,user_id));
-  CREATE TABLE legalflow.messages(id uuid PRIMARY KEY,conversation_id uuid,user_id text,text text,at timestamptz DEFAULT now());
+  CREATE TABLE legalflow.conversations(id text PRIMARY KEY,pair text UNIQUE);
+  CREATE TABLE legalflow.conversation_members(conversation_id text,user_id text,last_read_id text,PRIMARY KEY(conversation_id,user_id));
+  CREATE TABLE legalflow.messages(id text PRIMARY KEY,conversation_id text,user_id text,text text,at timestamptz DEFAULT now());
   INSERT INTO legalflow.users VALUES ('m','Manager',null,'manager','Active',null),('c','Crew',null,'crew','Active',null),('other','Other',null,'manager','Active',null);
   INSERT INTO legalflow.crew_profiles VALUES ('c','m');
   INSERT INTO legalflow.conversations VALUES ('00000000-0000-4000-8000-000000000001','c:m');

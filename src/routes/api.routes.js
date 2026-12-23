@@ -1,3 +1,4 @@
+import {registerEmployee,onboardingRouter} from "../controllers/onboarding.controller.js";
 import * as avatars from "../controllers/avatar.controller.js";
 import {guestEvidence} from "../taskboard/evidence-sharing.js";
 import { taskboard } from "../taskboard/routes.js";
@@ -41,6 +42,8 @@ const mobileAuthLimit = rateLimit({
   legacyHeaders: false,
   message: { error: "Too many sign-in attempts" },
 });
+const employeePhoto=multer({storage:multer.memoryStorage(),limits:{fileSize:5*1024*1024,files:1,fields:6,fieldSize:4096}});
+api.post("/mobile/auth/employee-register",mobileAuthLimit,authThrottle(10),employeePhoto.single("file"),registerEmployee);
 api.post("/mobile/auth/login", mobileAuthLimit, authThrottle(), mobile.login);
 api.post(
   "/mobile/auth/register",
@@ -96,6 +99,7 @@ const ipAuth = rateLimit({
 api.post("/auth/login", ipAuth, authThrottle(), auth.login);
 api.post("/auth/register", ipAuth, authThrottle(10), auth.register);
 api.use(requireAuth);
+api.use("/onboarding",onboardingRouter);
 const avatarUpload=multer({storage:multer.memoryStorage(),limits:{fileSize:5*1024*1024,files:1,fields:0}});
 api.post("/profile/avatar",avatarUpload.single("file"),avatars.uploadAvatar);
 api.delete("/profile/avatar",avatars.removeAvatar);

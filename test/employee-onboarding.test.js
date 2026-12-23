@@ -1,0 +1,51 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {PGlite} from "@electric-sql/pglite";
+import {PGLiteSocketServer} from "@electric-sql/pglite-socket";
+
+test("employee registration approval automatically assigns onboarding and preserves starting KPI",async()=>{
+ const db=await PGlite.create(),socket=new PGLiteSocketServer({db,host:"127.0.0.1",port:0});
+ await socket.start();
+ const port=socket.getServer?.()?.address()?.port??socket.server?.address()?.port??socket.port;
+ Object.assign(process.env,{NODE_ENV:"test",DATABASE_URL:`postgresql://test:test@127.0.0.1:${port}/test`,DB_SSL_MODE:"disable",DB_POOL_MAX:"1",
+ SESSION_SECRET:"test-onboarding-session-secret-abcdefghijklmnopqrstuvwxyz",APP_ENCRYPTION_KEY:"a".repeat(64),APP_ORIGIN:"http://localhost:8080",
+ DROPBOX_REDIRECT_URI:"http://localhost:8080/callback"});
+ const {pool}=await import("../src/config/database.js"),{migrate}=await import("../scripts/migrate.js"),
+ {createApp}=await import("../src/app.js"),{hashPassword}=await import("../src/services/password.service.js");
+ let server;
+ try{
+  await migrate();
+  const password="Test-password-12345",hash=await hashPassword(password);
+  await pool.query("INSERT INTO legalflow.users(id,name,email,username,password_hash,role) VALUES('owner','Owner','owner@test.invalid','owner',$1,'owner')",[hash]);
+  server=createApp().listen(0,"127.0.0.1");await new Promise(r=>server.once("listening",r));
+  const base=`http://127.0.0.1:${server.address().port}/api`;
+  async function call(path,method="GET",body,token){
+   const form=body instanceof FormData;
+   const r=await fetch(base+path,{method,headers:{...(!form&&body?{"Content-Type":"application/json"}:{}),...(token?{Authorization:"Bearer "+token}:{})},
+    body:body?(form?body:JSON.stringify(body)):undefined});
+   return {status:r.status,data:await r.json()};
+  }
+  const login=identity=>call("/mobile/auth/login","POST",{identity,password});
+  const owner=await login("owner");assert.equal(owner.status,200);
+  const form=new FormData();
+  for(const [k,v] of Object.entries({firstName:"Test",lastName:"Crew",email:"crew@test.invalid",username:"testcrew",area:"New York",password}))form.append(k,v);
+  const png=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a1cAAAAASUVORK5CYII=","base64");
+  form.append("file",new Blob([png],{type:"image/png"}),"photo.png");
+  const registered=await call("/mobile/auth/employee-register","POST",form);assert.equal(registered.status,201,JSON.stringify(registered));
+  assert.equal((await login("testcrew")).status,401);
+  const list=await call("/onboarding/office","GET",undefined,owner.data.token);
+  const member=list.data[0].member;assert.equal(Number(list.data[0].initial_kpi),75);
+  assert.equal((await call("/onboarding/"+member+"/registration","POST",{approve:true},owner.data.token)).status,200);
+  const crew=await login("testcrew");assert.equal(crew.status,200);
+  const token=crew.data.token,formData=await call("/onboarding/mine","GET",undefined,token);
+  assert.equal(formData.data.status,"In progress");assert.equal(formData.data.questions.length,57);
+  assert.equal((await call("/onboarding/mine","PUT",{answers:{},submit:true},token)).status,422);
+  const answers=Object.fromEntries(formData.data.questions.map(q=>[q.id,"Answer"]));
+  assert.equal((await call("/onboarding/mine","PUT",{answers,submit:true},token)).status,200);
+  assert.equal((await call("/onboarding/"+member+"/review","POST",{approve:true},token)).status,403);
+  const office=await call("/onboarding/office","GET",undefined,owner.data.token);
+  const training=office.data[0].trainingRequirements;
+  assert.equal((await call("/onboarding/"+member+"/review","POST",{approve:true,training},owner.data.token)).status,200);
+  assert.equal((await call("/onboarding/mine","GET",undefined,token)).data.status,"Completed");
+ }finally{if(server)await new Promise(r=>server.close(r));await pool.end();await socket.stop();await db.close();}
+});

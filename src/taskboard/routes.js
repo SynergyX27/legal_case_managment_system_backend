@@ -1,3 +1,4 @@
+import {assignOnboarding} from "../controllers/onboarding.controller.js";
 import {requireElapsedAttendance} from "./attendance-approval.js";
 import {dayOverlapPredicate,dayOverlapDetails} from "./attendance-overlaps.js";
 import {requireAssignmentAcceptance} from "./assignment-acceptance.js";
@@ -438,6 +439,7 @@ taskboard.post("/crew", async (req, res) => {
     );
     await db.query("INSERT INTO legalflow.crew_standing(member,rank) VALUES($1,'C1') ON CONFLICT DO NOTHING",[key]);
     await initializePpiMember(db,key);
+    await assignOnboarding(db,key,req.user.id);
     await audit(db, req.user, key, "Crew account created", null, {
       name: v.name,
     });
@@ -469,6 +471,9 @@ taskboard.patch("/crew/:id", async (req, res) => {
       req.params.id,
     ]);
     const p = await profileAccess(db, req.user, req.params.id);
+    const registration=(await db.query("SELECT registration FROM legalflow.crew_onboarding WHERE member=$1",[req.params.id])).rows[0];
+    if(v.status==="Active"&&registration&&registration.registration!=="Approved")
+      assert(false,409,"Use employee registration approval to activate this account.");
     const admin = req.user.role === "owner" || req.user.role === "manager";
     const accountFields = ["name", "email", "username", "password", "status", "managerId", "arrangement"];
     const changesAccount = accountFields.some((key) => v[key] !== undefined);

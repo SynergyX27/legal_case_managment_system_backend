@@ -1,3 +1,4 @@
+import {onboardingReady} from "../controllers/onboarding.controller.js";
 import {escalateTravel} from "./travel-compliance.js";
 import {can} from "../services/access.service.js";
 import {standingState,getStartingKpi} from "./standing-policy.js";
@@ -38,7 +39,8 @@ export async function standing(db,user,member){
  const elapsed=Math.max(0,Number(s.elapsed));
  const now=new Date(), start=new Date(+now-30*86400000);
  const report=await summary(member,start,now,db);
- const startingKpi=await getStartingKpi(db);
+ const initial=(await db.query("SELECT initial_kpi FROM legalflow.crew_onboarding WHERE member=$1",[member])).rows[0];
+ const startingKpi=initial?Number(initial.initial_kpi):await getStartingKpi(db);
  const legacy=(await db.query("SELECT data->>'performance' AS adjustment FROM legalflow.crew_profiles WHERE user_id=$1",[member])).rows[0];
  if(elapsed){
   const current=(report.kpi.score??startingKpi)+Number(s.adjustment)+(Number(legacy?.adjustment)||0);
@@ -53,6 +55,9 @@ export async function standing(db,user,member){
  return {...result,metrics:report.kpi,baseScore:report.kpi.score,timeScore:report.efficiency,rank:s.rank,recovery:Number(s.recovery),inactivityDays:s.inactivity_days,violations:open,hours:report.hours,assignmentTotal:report.assignmentTotal,adjustment:Number(s.adjustment)};
 }
 export async function requireAssignable(db,member){
+ assert(await onboardingReady(db,member),409,"Complete employee onboarding before assigning work.");
+ const active=(await db.query("SELECT 1 FROM legalflow.users WHERE id=$1 AND status='Active' AND deleted_at IS NULL",[member])).rowCount;
+ assert(active,409,"Only active crew members can receive assignments.");
  await escalateTravel(db,member);
  const r=await standing(db,{role:"owner"},member);
  assert(r.status!=="Deactivated" && r.status!=="Restricted",409,"Resolve this crew member’s KPI or restrictions before assigning new work.");

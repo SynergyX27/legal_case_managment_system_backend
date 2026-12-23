@@ -1,4 +1,8 @@
 export const permissionActions = [
+  ["employee.approve", "Approve employee registrations"],
+  ["onboarding.review", "View submitted onboarding answers"],
+  ["onboarding.approve", "Approve onboarding or request changes"],
+  ["onboarding.templates", "Publish onboarding questionnaire templates"],
   ["attendance.approve_all", "Approve attendance for any crew member"],
   ["ppi.manage", "Manage crew PPI settings and adjustments"],
   ["kpi.manage", "Manage crew KPI settings and adjustments"],
@@ -442,6 +446,7 @@ export const profileFor = (id) => roleProfiles.find((p) => p.id === id);
 
 export function eligiblePermission(base, key) {
   if (key === "permissions.manage") return false;
+  if (key.startsWith("employee.") || key.startsWith("onboarding.")) return ["owner","manager"].includes(base);
   if (
     [
       "users.manage",
