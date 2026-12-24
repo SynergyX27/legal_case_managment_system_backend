@@ -1,3 +1,4 @@
+import {enqueuePush} from "../services/push.service.js";
 import { randomUUID } from "node:crypto";
 export async function audit(db, u, action, id) {
   await db.query(
@@ -11,10 +12,11 @@ export async function activity(db, u, caseId, text, kind = "update") {
     [randomUUID(), caseId, u.id, text, kind],
   );
 }
-export async function notify(db, users, kind, text, link) {
+export async function notify(db, users, kind, text, link, push=null) {
   for (const id of [...new Set(users.filter(Boolean))])
     await db.query(
       "INSERT INTO legalflow.notifications(id,user_id,kind,text,link) VALUES($1,$2,$3,$4,$5)",
       [randomUUID(), id, kind, text, link],
     );
+  if(push) await enqueuePush(db,users,push.key,push.payload);
 }

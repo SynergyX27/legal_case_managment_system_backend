@@ -34,6 +34,7 @@ import { pool, transaction } from "../config/database.js";
 import { hashPassword } from "../services/password.service.js";
 import { assert } from "../utils/errors.js";
 import { activity, notify } from "../models/audit.model.js";
+import {enqueuePush} from "../services/push.service.js";
 import * as dropbox from "../services/dropbox.service.js";
 import {
   access,
@@ -716,6 +717,8 @@ async function saveJob(req, key) {
       "Assignment updated: " + v.title,
       "/task-board",
     );
+    await enqueuePush(db,[...new Set(crew)].filter(m=>m!==req.user.id&&!old?.crew.includes(m)),"assignment:"+target+":"+(old?old.version+1:1),
+      {title:"New assignment",body:"You have been assigned new work.",channelId:"assignments",data:{type:"assignment",assignmentId:target}});
     return target;
   });
 }
@@ -931,6 +934,8 @@ taskboard.post(["/assignments/from-cases", "/assignments/from-cases/preview"], a
         await activity(db, req.user, c.id, "Task Board assignment created: " + data.title);
         await notify(db, [...crew, c.manager_id], "task_assignment", "Assignment created: " + data.title,
           "/task-board?assignment=" + encodeURIComponent(key));
+        await enqueuePush(db,crew.filter(m=>m!==req.user.id),"assignment:"+key,
+          {title:"New assignment",body:"You have been assigned new work.",channelId:"assignments",data:{type:"assignment",assignmentId:key}});
       }
       assignments.push({ id: key, number: c.number, title: data.title, date: data.date, created: !!inserted.rowCount });
     }

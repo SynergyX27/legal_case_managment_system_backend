@@ -1,3 +1,4 @@
+import {enqueuePush} from "../services/push.service.js";
 import multer from "multer";
 import {fileTypeFromBuffer} from "file-type";
 import {createHash} from "node:crypto";
@@ -13,6 +14,17 @@ const scope=`($2='owner' OR ($2='manager' AND coalesce(c.manager_id,a.standalone
  (a.data->>'leadId'=$1 AND a.data->'chatGrants'->($1::text) ? tc.user_id AND EXISTS(SELECT 1 FROM legalflow.task_crew lc WHERE lc.assignment_id=a.id AND lc.user_id=$1)))`;
 const reads=`LEFT JOIN legalflow.field_reads r ON r.assignment_id=a.id AND r.member_id=tc.user_id AND r.reader=$1`;
 async function allowed(db,req){const result=await db.query(`SELECT a.id ${joins} WHERE ${scope} AND a.id=$3 AND tc.user_id=$4 FOR SHARE OF a,tc`,[req.user.id,req.user.role,req.params.id,req.params.member]);assert(result.rowCount,403,"Conversation access unavailable.");}
+async function pushPropertyMessage(db,req,messageId){
+ const target=req.params.member;
+ let recipient=target;
+ if(req.user.id===target){
+  recipient=(await db.query(`SELECT coalesce(c.manager_id,a.standalone_manager_id) AS id
+   FROM legalflow.task_assignments a LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE a.id=$1`,[req.params.id])).rows[0]?.id;
+ }
+ if(!recipient||recipient===req.user.id)return;
+ await enqueuePush(db,[recipient],"property-message:"+messageId,{title:"New message",body:"You have a new property message.",
+  channelId:"messages",data:{type:"property",assignmentId:req.params.id,memberId:target}});
+}
 export function privateChat(router,assignment,signal){
  router.get("/inbox",async(req,res)=>{
   const q=z.string().trim().max(200).parse(req.query.q??"").toLowerCase(), filter=z.string().max(200).optional().parse(req.query.assignment);
@@ -21,7 +33,7 @@ export function privateChat(router,assignment,signal){
    count(m.id) FILTER(WHERE m.user_id<>$1 AND m.id>coalesce(r.through,0))::int AS unread,max(m.sent_at) AS "lastAt",
    (array_agg(m.body ORDER BY m.id DESC) FILTER(WHERE m.id IS NOT NULL))[1] AS preview ${joins} ${reads}
    LEFT JOIN legalflow.task_messages m ON m.assignment_id=a.id AND m.member_id=tc.user_id
-   WHERE ${scope} AND ($4::text IS NULL OR a.id=$4) GROUP BY a.id,tc.user_id,u.name,u.avatar_version,c.id
+   WHERE ${scope} AND ($4::text IS NULL OR a.id=$4) AND ($7::text IS NULL OR tc.user_id=$7) GROUP BY a.id,tc.user_id,u.name,u.avatar_version,c.id
    HAVING $3='' OR strpos(lower(concat_ws(' ',u.name,a.data->>'title',c.number,c.data->>'residentAddress',c.data->>'address',a.data->'location'->>'address')),$3)>0 OR bool_or(strpos(lower(m.body),$3)>0)
    ORDER BY max(m.id) DESC NULLS LAST,a.id,tc.user_id LIMIT $5 OFFSET $6`,[req.user.id,req.user.role,q,filter??null,limit+1,offset]);
   const items=rows.slice(0,limit);res.json({items,hasMore:rows.length>limit,nextOffset:offset+items.length});
@@ -89,6 +101,7 @@ export function privateChat(router,assignment,signal){
     [req.params.id,req.params.member,req.user.id,clientId,text])).rows[0].id;
    await db.query("INSERT INTO legalflow.task_message_attachments(message_id,name,mime,bytes,sha256,dropbox_path) VALUES($1,$2,$3,$4,$5,$6)",
     [id,name,mime,file.size,hash,location]);
+   await pushPropertyMessage(db,req,id);
    return {id,body:text,attachment:{name,mime,bytes:file.size}};
   });
   signal(null,req.user.id);res.status(201).json(result);
@@ -110,7 +123,7 @@ export function privateChat(router,assignment,signal){
  router.post(path,async(req,res)=>{
   const {clientId,body}=z.object({clientId:z.string().uuid(),body:z.string().trim().min(1).max(4000)}).parse(req.body);
   const result=await transaction(async db=>{const a=await assignment(db,req.user,req.params.id);await allowed(db,req);
-   const r=await db.query(`INSERT INTO legalflow.task_messages(assignment_id,member_id,user_id,client_id,body) VALUES($1,$2,$3,$4,$5) ON CONFLICT(assignment_id,user_id,client_id) DO UPDATE SET client_id=excluded.client_id WHERE task_messages.member_id=excluded.member_id AND task_messages.body=excluded.body RETURNING id::text,user_id AS "authorId",body,sent_at AS "sentAt"`,[a.id,req.params.member,req.user.id,clientId,body]);assert(r.rowCount,409,"Duplicate message identifier.");return {a,msg:r.rows[0]};});
+   const r=await db.query(`INSERT INTO legalflow.task_messages(assignment_id,member_id,user_id,client_id,body) VALUES($1,$2,$3,$4,$5) ON CONFLICT(assignment_id,user_id,client_id) DO UPDATE SET client_id=excluded.client_id WHERE task_messages.member_id=excluded.member_id AND task_messages.body=excluded.body RETURNING id::text,user_id AS "authorId",body,sent_at AS "sentAt"`,[a.id,req.params.member,req.user.id,clientId,body]);assert(r.rowCount,409,"Duplicate message identifier.");await pushPropertyMessage(db,req,r.rows[0].id);return {a,msg:r.rows[0]};});
   signal(result.a);res.json({...result.msg,authorName:req.user.name});
  });
  router.post(path+"/read",async(req,res)=>{

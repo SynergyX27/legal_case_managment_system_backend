@@ -80,9 +80,10 @@ export async function sendMessage(req, res) {
   const v = schema.messageInput.parse(req.body);
   await transaction(async (db) => {
     const other = await authorizeConversation(req, db);
+    const messageId=randomUUID();
     await db.query(
       "INSERT INTO legalflow.messages(id,conversation_id,user_id,text) VALUES($1,$2,$3,$4)",
-      [randomUUID(), req.params.id, req.user.id, v.text],
+      [messageId, req.params.id, req.user.id, v.text],
     );
     await notify(
       db,
@@ -90,6 +91,8 @@ export async function sendMessage(req, res) {
       "message",
       `${req.user.name} sent a message`,
       "/communications",
+      {key:"direct:"+messageId,payload:{title:"New message",body:"You have a new message.",channelId:"messages",
+       data:{type:"direct",conversationId:req.params.id}}},
     );
   });
   res.status(201).json({ ok: true });

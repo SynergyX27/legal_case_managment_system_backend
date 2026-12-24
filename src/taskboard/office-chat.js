@@ -86,7 +86,9 @@ function officeAttachmentRoutes(router,base,crewView){
    await db.query("INSERT INTO legalflow.messages(id,conversation_id,user_id,text) VALUES($1,$2,$3,$4)",[clientId,id,req.user.id,text]);
    await db.query("INSERT INTO legalflow.office_message_attachments(message_id,name,mime,bytes,sha256,dropbox_path) VALUES($1,$2,$3,$4,$5,$6)",
     [clientId,file.name,file.mime,file.bytes,file.hash,location]);
-   await notify(db,[req.params.id],"message",req.user.name+" sent an attachment","/communications");
+   await notify(db,[req.params.id],"message",req.user.name+" sent an attachment","/communications",
+    {key:"office:"+clientId,payload:{title:"New message",body:"You have a new office message.",channelId:"messages",
+     data:{type:"office",contactId:req.user.id}}});
   });
   res.status(201).json({ok:true});
  });
@@ -159,7 +161,9 @@ export function officeChatRoutes(router){
   await transaction(async db=>{
    const id=await officeThread(db,req.user,req.params.id);
    const inserted=await db.query("INSERT INTO legalflow.messages(id,conversation_id,user_id,text) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING RETURNING id",[clientId,id,req.user.id,body]);
-   if(inserted.rowCount)await notify(db,[req.params.id],"message",req.user.name+" sent a message","/communications");
+   if(inserted.rowCount)await notify(db,[req.params.id],"message",req.user.name+" sent a message","/communications",
+    {key:"office:"+clientId,payload:{title:"New message",body:"You have a new office message.",channelId:"messages",
+     data:{type:"office",contactId:req.user.id}}});
    else assert((await db.query("SELECT 1 FROM legalflow.messages WHERE id=$1 AND conversation_id=$2 AND user_id=$3 AND text=$4",[clientId,id,req.user.id,body])).rowCount,409,"Message identifier already used.");
   });res.json({ok:true});
  });
@@ -194,7 +198,9 @@ export function officeChatRoutes(router){
    // The client-generated ID makes retries safe.
    const inserted=await db.query(`INSERT INTO legalflow.messages(id,conversation_id,user_id,text) VALUES($1,$2,$3,$4)
     ON CONFLICT(id) DO NOTHING RETURNING id`,[clientId,id,req.user.id,body]);
-   if(inserted.rowCount) await notify(db,[req.params.officeId],"message",req.user.name+" sent an office message","/communications");
+   if(inserted.rowCount) await notify(db,[req.params.officeId],"message",req.user.name+" sent an office message","/communications",
+    {key:"office:"+clientId,payload:{title:"New message",body:"You have a new office message.",channelId:"messages",
+     data:{type:"office",contactId:req.user.id}}});
    else {
     const existing=(await db.query("SELECT 1 FROM legalflow.messages WHERE id=$1 AND conversation_id=$2 AND user_id=$3 AND text=$4",[clientId,id,req.user.id,body])).rowCount;
     assert(existing,409,"Message identifier already used.");

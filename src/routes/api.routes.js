@@ -1,3 +1,6 @@
+import {registration,expoToken,registerDevice,unregisterDevice} from "../services/push.service.js";
+import {pool} from "../config/database.js";
+import {z} from "zod";
 import {registerEmployee,onboardingRouter} from "../controllers/onboarding.controller.js";
 import * as avatars from "../controllers/avatar.controller.js";
 import {guestEvidence} from "../taskboard/evidence-sharing.js";
@@ -99,6 +102,15 @@ const ipAuth = rateLimit({
 api.post("/auth/login", ipAuth, authThrottle(), auth.login);
 api.post("/auth/register", ipAuth, authThrottle(10), auth.register);
 api.use(requireAuth);
+api.post("/push/devices",async(req,res)=>{
+ if(!req.nativeSession)return res.status(403).json({error:"Mobile session required"});
+ const v=registration.parse(req.body);
+ await registerDevice(pool,req.user.id,req.nativeSession.id,v);res.json({ok:true});
+});
+api.delete("/push/devices",async(req,res)=>{
+ const {token}=z.object({token:expoToken}).parse(req.body);
+ await unregisterDevice(pool,req.user.id,token);res.json({ok:true});
+});
 api.use("/onboarding",onboardingRouter);
 const avatarUpload=multer({storage:multer.memoryStorage(),limits:{fileSize:5*1024*1024,files:1,fields:0}});
 api.post("/profile/avatar",avatarUpload.single("file"),avatars.uploadAvatar);
