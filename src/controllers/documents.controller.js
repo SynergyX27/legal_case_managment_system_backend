@@ -70,6 +70,7 @@ const allowed = new Set([
   "video/quicktime",
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
   "application/msword",
   "application/vnd.ms-excel",
   "text/plain",
@@ -122,7 +123,7 @@ export async function upload(req, res) {
   assert(
     allowed.has(mime),
     422,
-    "Supported files: PDF, images, MP4/MOV, MP3/WAV/M4A/AAC/OGG audio, Word, Excel, TXT and CSV",
+    "Supported files: PDF, images, MP4/MOV, MP3/WAV/M4A/AAC/OGG audio, Word, Excel, PowerPoint, TXT and CSV",
   );
   const collectionId = caseId
     ? req.body.collectionId ||
