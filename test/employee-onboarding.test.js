@@ -86,6 +86,17 @@ test("employee registration approval automatically assigns onboarding and preser
   assert.ok(parsed.getPageCount()>1&&parsed.getPageCount()<100);
   assert.equal((await call("/onboarding/documents/other-user","GET",undefined,token)).status,403);
 
+  // A legacy account can be started explicitly without fabricating approval or overwriting forms.
+  await pool.query("INSERT INTO legalflow.users(id,name,email,username,password_hash,role,status) VALUES('legacy','Legacy Crew','legacy@test.invalid','legacy',$1,'crew','Active')",[hash]);
+  await pool.query("INSERT INTO legalflow.crew_profiles(user_id,manager_id,data) VALUES('legacy','owner','{}')");
+  assert.equal((await call("/taskboard/crew/legacy/start-onboarding","POST",{},token)).status,403);
+  const started=await call("/taskboard/crew/legacy/start-onboarding","POST",{},owner.data.token);
+  assert.equal(started.status,201,JSON.stringify(started));
+  const legacy=(await pool.query("SELECT registration,status,questions FROM legalflow.crew_onboarding WHERE member='legacy'")).rows[0];
+  assert.equal(legacy.registration,"Approved");assert.equal(legacy.status,"In progress");assert.ok(legacy.questions.length>0);
+  assert.equal((await call("/taskboard/crew/legacy/start-onboarding","POST",{},owner.data.token)).status,409);
+  assert.deepEqual((await call("/onboarding/documents/legacy","GET",undefined,owner.data.token)).data,[]);
+
   assert.equal((await call("/taskboard/crew/"+member,"PATCH",{availabilityPaused:true},owner.data.token)).status,200);
   assert.equal((await call("/taskboard/work-access","GET",undefined,token)).data.availabilityPaused,true);
   assert.equal((await call("/taskboard/availability","PUT",availabilityBody,token)).status,409);

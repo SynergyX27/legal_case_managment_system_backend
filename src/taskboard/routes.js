@@ -180,7 +180,7 @@ taskboard.use((req, res, next) => {
   }
   assert(req.user.role!=='owner'||isSuper(req.user)||attendanceDelegate(req.user)||can(req.user,"taskboard.create")||can(req.user,"taskboard.edit")||["crew.create","crew.edit","crew.delete"].some((key)=>can(req.user,key)),403,'Task Board access requires a crew account management permission.');
   assert(req.user.role!=='manager'||(can(req.user,'cases.details') || attendanceDelegate(req.user) || can(req.user,'taskboard.create') || can(req.user,'taskboard.edit')),403,'Ask the owner to enable case-detail access before using Task Board.');
-  const crewAccountRoute = (req.path === "/crew" && req.method === "POST") || (/^\/crew\/[^/]+$/.test(req.path) && ["PATCH", "DELETE"].includes(req.method));
+  const crewAccountRoute = (req.method === "POST" && /^\/crew\/[^/]+\/start-onboarding$/.test(req.path)) || (req.path === "/crew" && req.method === "POST") || (/^\/crew\/[^/]+$/.test(req.path) && ["PATCH", "DELETE"].includes(req.method));
   const serviceAction = (req.method==="POST" && (req.path==="/assignments" || /^\/assignments\/from-cases(?:\/preview)?$/.test(req.path))) ? "taskboard.create" :
     req.method==="PUT" && /^\/assignments\/[^/]+$/.test(req.path) ? "taskboard.edit" : null;
   if(serviceAction && ["owner","manager"].includes(req.user.role)) assert(can(req.user,serviceAction),403,"Service assignment permission required.");
@@ -416,6 +416,20 @@ taskboard.get("/state", async (req, res) => {
     onboardingQuestions,
     limits: { jobs: 2000, times: 3000, files: 500 },
   });
+});
+// Existing crew created before onboarding was introduced may have no form.
+taskboard.post("/crew/:id/start-onboarding", async (req,res)=>{
+  assert(office(req.user) && can(req.user,"crew.edit"),403,"Crew editing permission required.");
+  await transaction(async db=>{
+    await profileAccess(db,req.user,req.params.id,true);
+    const user=(await db.query("SELECT id FROM legalflow.users WHERE id=$1 AND role='crew' AND status='Active' AND deleted_at IS NULL FOR UPDATE",[req.params.id])).rows[0];
+    assert(user,404,"Active crew account not found.");
+    assert(!(await db.query("SELECT 1 FROM legalflow.crew_onboarding WHERE member=$1",[user.id])).rowCount,409,
+      "An onboarding record already exists. Open the pending employee reviews to check its status.");
+    await assignOnboarding(db,user.id,req.user.id);
+    await audit(db,req.user,user.id,"Crew onboarding started");
+  });
+  res.status(201).json({ok:true});
 });
 taskboard.post("/crew", async (req, res) => {
   assert(office(req.user), 403, "Only the office can add crew accounts.");
