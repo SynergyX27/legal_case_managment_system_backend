@@ -10,6 +10,18 @@ const zone=z.string().max(100).refine(v=>{try{new Intl.DateTimeFormat("en",{time
 const range=z.object({start:z.string().date(),end:z.string().date()}).refine(v=>v.end>=v.start&&Date.parse(v.end)-Date.parse(v.start)<=366*86400000);
 const columns="to_char(day,'YYYY-MM-DD') AS day,left(start_time::text,5) AS start,left(end_time::text,5) AS end,off,timezone,confirmed_at";
 
+// A missing daily entry is unknown. Only an explicit day off or office pause
+// prevents scheduling here. Work access has its own checks at clock-in.
+export async function requireAvailableOnDay(db,members,day){
+ if(!members.length)return;
+ const blocked=(await db.query(`SELECT u.name FROM legalflow.crew_profiles p
+  JOIN legalflow.users u ON u.id=p.user_id
+  LEFT JOIN legalflow.crew_availability a ON a.member=p.user_id AND a.day=$2::date
+  WHERE p.user_id=ANY($1::text[]) AND (p.data->>'availabilityPaused'='true' OR a.off=true)
+  ORDER BY u.name`,[members,day])).rows;
+ assert(!blocked.length,409,"Unavailable on "+day+": "+blocked.map(r=>r.name).join(", ")+". Choose another date or crew member.");
+}
+
 // Interpret a wall-clock date in the crew member's chosen time zone in PostgreSQL.
 export function availabilityRoutes(router){
  router.get("/availability",async(req,res)=>{
@@ -60,7 +72,8 @@ export function availabilityRoutes(router){
  router.get("/crew-availability",async(req,res)=>{
   assert(["owner","manager"].includes(req.user.role),403,"Office access required.");
   const v=z.object({day:z.string().date()}).parse(req.query);
-  const rows=(await pool.query(`SELECT p.user_id AS member,to_char(a.day,'YYYY-MM-DD') AS day,
+  const rows=(await pool.query(`SELECT p.user_id AS member,to_char($1::date,'YYYY-MM-DD') AS day,
+   coalesce(p.data->>'availabilityPaused'='true',false) AS paused,
    left(a.start_time::text,5) AS start,left(a.end_time::text,5) AS end,a.off,a.timezone,a.confirmed_at
    FROM legalflow.crew_profiles p JOIN legalflow.users u ON u.id=p.user_id
    LEFT JOIN legalflow.crew_availability a ON a.member=p.user_id AND a.day=$1
@@ -69,6 +82,23 @@ export function availabilityRoutes(router){
     LEFT JOIN legalflow.cases c ON c.id=j.case_id WHERE tc.user_id=p.user_id
     AND coalesce(c.manager_id,j.standalone_manager_id)=$3))
    ORDER BY p.user_id`,[v.day,req.user.role,req.user.id])).rows;
+  res.set("Cache-Control","private, no-store").json(rows);
+ });
+ router.get("/crew-availability/calendar",async(req,res)=>{
+  assert(["owner","manager"].includes(req.user.role),403,"Office access required.");
+  const v=range.parse(req.query);
+  assert(Date.parse(v.end)-Date.parse(v.start)<=41*86400000,422,"Choose at most 42 days.");
+  const rows=(await pool.query(`SELECT p.user_id AS member,u.name,
+   coalesce(p.data->>'availabilityPaused'='true',false) AS paused,
+   to_char(a.day,'YYYY-MM-DD') AS day,left(a.start_time::text,5) AS start,
+   left(a.end_time::text,5) AS end,a.off,a.timezone,a.confirmed_at
+   FROM legalflow.crew_profiles p JOIN legalflow.users u ON u.id=p.user_id
+   LEFT JOIN legalflow.crew_availability a ON a.member=p.user_id AND a.day BETWEEN $1::date AND $2::date
+   WHERE u.status='Active' AND u.deleted_at IS NULL AND ($3='owner' OR p.manager_id=$4 OR EXISTS(
+    SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments j ON j.id=tc.assignment_id
+    LEFT JOIN legalflow.cases c ON c.id=j.case_id WHERE tc.user_id=p.user_id
+    AND coalesce(c.manager_id,j.standalone_manager_id)=$4))
+   ORDER BY u.name,p.user_id,a.day`,[v.start,v.end,req.user.role,req.user.id])).rows;
   res.set("Cache-Control","private, no-store").json(rows);
  });
 }

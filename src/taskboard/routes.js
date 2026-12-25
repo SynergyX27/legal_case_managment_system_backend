@@ -8,7 +8,7 @@ import {locationRoutes,servicePoint,geocodeAddress} from "./service-locations.js
 import { findUser } from "../models/user.model.js";
 import {visitRoutes} from "./security-visits.js";
 import {securityComplianceRoutes,workAccess} from "./security-compliance.js";
-import {availabilityRoutes} from "./availability.js";
+import {availabilityRoutes,requireAvailableOnDay} from "./availability.js";
 import {standingRoutes,requireAssignable,standing} from "./standing.js";
 import {insightRoutes} from "./insights.js";
 import {reportRoutes} from "./field-reports.js";
@@ -658,6 +658,9 @@ async function saveJob(req, key) {
       v.date = c.data.serviceDate;
       v.time = c.data.serviceTime || "09:00";
     }
+    const schedulingMembers = [...new Set(v.crew)].filter(member =>
+      !old?.crew.includes(member) || old.data.date !== v.date);
+    await requireAvailableOnDay(db,schedulingMembers,v.date);
     if(old && !v.dutyMembers) assert(Object.values(old.data.duties ?? {}).every(d=>d.submitted || v.crew.includes(d.member)),409,"Reassign outstanding property tasks before removing a crew member.");
     if (old && v.workItems) {
       const used = await db.query("SELECT DISTINCT work_item_id::text AS id FROM legalflow.task_files WHERE assignment_id=$1 AND work_item_id IS NOT NULL AND state<>'deleted'", [old.id]);
@@ -922,6 +925,7 @@ taskboard.post(["/assignments/from-cases", "/assignments/from-cases/preview"], a
       const override = overrides.get(c.id) ?? details?.schedule;
       const caseDate = date.safeParse(c.data.serviceDate).data;
       assert(!details || override || caseDate, 422, "Choose a date for case " + c.number + ".");
+      if (crew.length) await requireAvailableOnDay(db,crew,override?.date ?? caseDate ?? fallbackDate);
       const data = {
         attendanceManagerId: c.manager_id,
         title: details?.title ?? (c.data.type || c.data.title || "Case service"),
