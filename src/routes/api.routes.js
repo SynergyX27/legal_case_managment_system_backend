@@ -1,3 +1,4 @@
+import * as signing from "../controllers/signing.controller.js";
 import {registration,expoToken,registerDevice,unregisterDevice} from "../services/push.service.js";
 import {pool} from "../config/database.js";
 import {z} from "zod";
@@ -89,6 +90,12 @@ api.post(
 );
 api.post("/public/invoices/status", publicInvoice.status);
 api.post("/public/invoices/checkout", publicPayLimit, publicInvoice.checkout);
+const signingPublicLimit = rateLimit({ windowMs: 60000, limit: 45, standardHeaders: "draft-8", legacyHeaders: false });
+const signingSubmitLimit = rateLimit({ windowMs: 60000, limit: 5, standardHeaders: "draft-8", legacyHeaders: false });
+api.use("/public/signing", signingPublicLimit, signing.publicOrigin);
+api.get("/public/signing", signing.publicView);
+api.get("/public/signing/pdf", signing.publicPdf);
+api.post("/public/signing/complete", signingSubmitLimit, signing.publicComplete);
 api.use(nativeIdentity);
 api.get("/auth/session", auth.session);
 api.use(csrf);
@@ -117,9 +124,17 @@ api.post("/profile/avatar",avatarUpload.single("file"),avatars.uploadAvatar);
 api.delete("/profile/avatar",avatars.removeAvatar);
 api.get("/profile/avatar/:id",avatars.getAvatar);
 api.use((req,res,next)=>{
- if(req.user.role==='crew' && !(/^\/file-manager\/cases\/[^/]+\/(collections|files)$/.test(req.path) && req.method==='GET') && !(req.path==='/file-manager/folders' && req.method==='GET') && !(/^\/crew-case-files\/[^/]+\/collections$/.test(req.path) && req.method==='POST') && !(req.path==='/documents' && req.method==='POST') && !(/^\/documents\/[^/]+\/(content|thumbnail)$/.test(req.path) && req.method==='GET') && !req.path.startsWith('/taskboard') && !['/auth/profile','/auth/logout','/auth/password','/mobile/auth/me','/mobile/auth/logout','/workspace','/notifications/read'].includes(req.path)) return res.status(403).json({error:'Your crew account can access assigned work through Task Board. Ask the case manager for help with other records.'});
+ if(req.user.role==='crew' && !(/^\/file-manager\/cases\/[^/]+\/(collections|files)$/.test(req.path) && req.method==='GET') && !(req.path==='/file-manager/folders' && req.method==='GET') && !(/^\/crew-case-files\/[^/]+\/collections$/.test(req.path) && req.method==='POST') && !(req.path==='/documents' && req.method==='POST') && !(/^\/documents\/[^/]+\/(content|thumbnail)$/.test(req.path) && req.method==='GET') && !req.path.startsWith('/signing/inbox') && !req.path.startsWith('/taskboard') && !['/auth/profile','/auth/logout','/auth/password','/mobile/auth/me','/mobile/auth/logout','/workspace','/notifications/read'].includes(req.path)) return res.status(403).json({error:'Your crew account can access assigned work through Task Board. Ask the case manager for help with other records.'});
  next();
 });
+const signingUpload=multer({storage:multer.memoryStorage(),limits:{fileSize:12*1024*1024,files:1,fields:2,fieldSize:1024}});
+api.post("/signing/send",rateLimit({windowMs:60000,limit:10}),signingUpload.single("file"),signing.sendRequest);
+api.get("/signing/sent",signing.sent);
+api.get("/signing/sent/:id/pdf",signing.sentPdf);
+api.get("/signing/inbox",signing.inbox);
+api.get("/signing/inbox/:id",signing.accountView);
+api.get("/signing/inbox/:id/pdf",signing.accountPdf);
+api.post("/signing/inbox/:id/complete",rateLimit({windowMs:60000,limit:10}),signing.accountComplete);
 api.use('/taskboard',taskboard);
 api.get("/file-manager/folders",(req,res,next)=>req.user.role==="crew" ? fileManager.crewFolders(req,res).catch(next) : next());
 api.post("/crew-case-files/:id/collections",fileManager.crewCollection);
