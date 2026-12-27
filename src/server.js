@@ -27,6 +27,8 @@ try {
   await pool.query("SELECT studio_envelope_id FROM legalflow.documents LIMIT 1");
   await pool.query("SELECT studio_agreements FROM legalflow.file_collections LIMIT 1");
 } catch { throw new Error("Automatic agreement archives require migration 053. Back up the database and run npm run migrate before starting this API."); }
+try { await pool.query("SELECT case_id,client_id FROM legalflow.studio_envelopes LIMIT 1"); }
+catch { throw new Error("Agreement-level case links require migration 054. Back up the database and run npm run migrate before starting this API."); }
 await pool.query("SELECT 1 FROM legalflow.mobile_sessions LIMIT 1");
 if (!(await pool.query("SELECT 1 FROM legalflow.migrations WHERE name='040_service_time_reference.sql'")).rowCount)
   throw new Error("Run npm run migrate for service attendance reference support before starting this API.");

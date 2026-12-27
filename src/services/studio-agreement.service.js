@@ -36,8 +36,8 @@ export async function ensureAgreementFolder(db,caseId){
  return folder.id;
 }
 export async function archiveCompletedAgreement(db,envelopeId){
- const e=(await db.query(`SELECT e.id,e.title,e.created_by,e.completed_hash,e.completed_at,octet_length(e.working_pdf) AS bytes,w.case_id
- FROM legalflow.studio_envelopes e JOIN legalflow.studio_workspaces w ON w.id=e.workspace_id WHERE e.id=$1 AND e.status='completed'`,[envelopeId])).rows[0];
+ const e=(await db.query(`SELECT e.id,e.title,e.created_by,e.completed_hash,e.completed_at,octet_length(e.working_pdf) AS bytes,e.case_id
+ FROM legalflow.studio_envelopes e WHERE e.id=$1 AND e.status='completed'`,[envelopeId])).rows[0];
  if(!e?.case_id)return null;
  assert(e.completed_hash&&e.completed_at,409,"Completed agreement metadata is missing.");
  const folder=await ensureAgreementFolder(db,e.case_id);

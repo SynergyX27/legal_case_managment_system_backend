@@ -19,7 +19,7 @@ export function studioAccess(req, _res, next) {
 const id = z.string().trim().min(1).max(128);
 const name = z.string().trim().min(1).max(150).refine(v=>!/[\x00-\x1f\x7f]/.test(v),"Invalid name");
 const email = z.string().trim().email().max(254).transform(v=>v.toLowerCase());
-const workspaceInput = z.object({name,clientId:id.nullable().optional(),caseId:id.nullable().optional()}).strict();
+const workspaceInput = z.object({name}).strict();
 const signerInput = z.object({userId:id.optional(),email:email.optional(),name:name.optional(),fields:z.array(name).min(1).max(100)}).strict()
   .refine(s=>!!s.userId !== !!s.email,"Choose an account or enter an email.");
 const settingsSchema=z.object({
@@ -29,13 +29,13 @@ const settingsSchema=z.object({
   emailSubject:z.string().trim().max(150).refine(v=>!/[\x00-\x1f\x7f]/.test(v),"Invalid email subject").default(""),
   emailMessage:z.string().trim().max(2000).default("")
 }).strict();
-const sendInput=settingsSchema.extend({workspaceId:id,title:name,signers:z.array(signerInput).min(1).max(10)}).strict();
+const sendInput=settingsSchema.extend({workspaceId:id,title:name,caseId:id.nullable().optional(),signers:z.array(signerInput).min(1).max(10)}).strict();
 const completion=z.object({name:z.string().trim().min(2).max(120).refine(v=>!/[\x00-\x1f\x7f]/.test(v),"Invalid signer name"),consent:z.literal(true),signature:z.string().max(850000),initials:z.string().trim().min(1).max(12).refine(v=>!/[\x00-\x1f\x7f]/.test(v),"Invalid initials").optional()}).strict();
 const templateInput=settingsSchema.extend({name,title:name,roles:z.array(z.object({name,fields:z.array(name).min(1).max(100)}).strict()).min(1).max(10)}).strict();
-const workspaceCols = `w.id,w.name,w.client_id AS "clientId",w.case_id AS "caseId",cl.data->>'name' AS "clientName",c.number AS "caseNumber",w.created_at AS "createdAt",w.updated_at AS "updatedAt",
+const workspaceCols = `w.id,w.name,w.created_at AS "createdAt",w.updated_at AS "updatedAt",
  (SELECT count(*)::int FROM legalflow.studio_files f WHERE f.workspace_id=w.id) AS "fileCount",
  (SELECT count(*)::int FROM legalflow.studio_envelopes e WHERE e.workspace_id=w.id AND e.status='pending' AND e.expires_at>now()) AS "pendingCount"`;
-const workspaceFrom = " FROM legalflow.studio_workspaces w LEFT JOIN legalflow.clients cl ON cl.id=w.client_id LEFT JOIN legalflow.cases c ON c.id=w.case_id";
+const workspaceFrom = " FROM legalflow.studio_workspaces w";
 async function workspaceExists(db, wid) {
   assert((await db.query("SELECT id FROM legalflow.studio_workspaces WHERE id=$1",[wid])).rows.length,404,"Workspace not found.");
 }
@@ -52,23 +52,9 @@ export async function options(req,res) {
 }
 export async function createWorkspace(req,res) {
   const data=workspaceInput.parse(req.body);
-  let clientId=data.clientId||null,caseId=data.caseId||null;
   const wid=randomUUID();
   await transaction(async db=>{
-    if(caseId){
-      const scope=caseScope(req.user);
-      const c=(await db.query(`SELECT c.client_id FROM legalflow.cases c WHERE ${scope.sql} AND c.id=$${scope.values.length+1} AND c.data->>'deleted' IS DISTINCT FROM 'true'`,[...scope.values,caseId])).rows[0];
-      assert(c,422,"Select an accessible case.");
-      assert(!clientId||clientId===c.client_id,422,"Case does not belong to the selected client.");
-      clientId=c.client_id;
-    }
-    if(clientId){
-      const scope=caseScope(req.user);
-      const c=(await db.query(`SELECT id FROM legalflow.clients WHERE id=$${scope.values.length+1} AND data->>'deleted' IS DISTINCT FROM 'true' AND (${can(req.user,"cases.view_all")?"TRUE":`EXISTS(SELECT 1 FROM legalflow.cases c WHERE c.client_id=clients.id AND ${scope.sql})`})`,[...scope.values,clientId])).rows[0];
-      assert(c,422,"Select an accessible client.");
-    }
-    await db.query("INSERT INTO legalflow.studio_workspaces(id,name,client_id,case_id,created_by) VALUES($1,$2,$3,$4,$5)",[wid,data.name,clientId,caseId,req.user.id]);
-    if(caseId)await ensureAgreementFolder(db,caseId);
+    await db.query("INSERT INTO legalflow.studio_workspaces(id,name,created_by) VALUES($1,$2,$3)",[wid,data.name,req.user.id]);
     await audit(db,req.user,"studio.workspace.created",wid);
   });
   res.status(201).json({id:wid});
@@ -104,12 +90,17 @@ async function eventHistory(db,e,all,throughCompletion=false){
 }
 async function summary(db,e){
   const all=(await db.query("SELECT * FROM legalflow.studio_signers WHERE envelope_id=$1 ORDER BY position",[e.id])).rows;
-  return {id:e.id,title:e.title,status:envelopeStatus(e),ordered:e.ordered,expiresAt:e.expires_at,createdAt:e.created_at,completedAt:e.completed_at,sourceHash:e.source_hash,completedHash:e.completed_hash,reminderDays:e.reminder_days,notifyNext:e.notify_next,notifyComplete:e.notify_complete,signers:all.map(s=>signerSummary(s,e,all)),events:await eventHistory(db,e,all)};
+  return {id:e.id,title:e.title,caseId:e.visible_case_id||null,caseNumber:e.case_number||null,caseLinked:!!e.case_linked,status:envelopeStatus(e),ordered:e.ordered,expiresAt:e.expires_at,createdAt:e.created_at,completedAt:e.completed_at,sourceHash:e.source_hash,completedHash:e.completed_hash,reminderDays:e.reminder_days,notifyNext:e.notify_next,notifyComplete:e.notify_complete,signers:all.map(s=>signerSummary(s,e,all)),events:await eventHistory(db,e,all)};
 }
 export async function workspaceDetail(req,res){
   const w=(await pool.query("SELECT "+workspaceCols+workspaceFrom+" WHERE w.id=$1",[req.params.id])).rows[0];
   assert(w,404,"Workspace not found.");
-  const [files,envelopes]=await Promise.all([pool.query(filesQuery,[w.id]),pool.query("SELECT id,title,status,ordered,source_hash,completed_hash,expires_at,created_at,completed_at,reminder_days,notify_next,notify_complete FROM legalflow.studio_envelopes WHERE workspace_id=$1 ORDER BY created_at DESC",[w.id])]);
+  const scope=caseScope(req.user);
+  const [files,envelopes]=await Promise.all([pool.query(filesQuery,[w.id]),pool.query(
+    `SELECT e.id,e.title,e.status,e.ordered,e.source_hash,e.completed_hash,e.expires_at,e.created_at,e.completed_at,
+      e.reminder_days,e.notify_next,e.notify_complete,e.case_id IS NOT NULL AS case_linked,c.id AS visible_case_id,c.number AS case_number
+      FROM legalflow.studio_envelopes e LEFT JOIN legalflow.cases c ON c.id=e.case_id AND (${scope.sql}) AND c.data->>'deleted' IS DISTINCT FROM 'true'
+      WHERE e.workspace_id=$${scope.values.length+1} ORDER BY e.created_at DESC`,[...scope.values,w.id])]);
   res.json({workspace:w,files:files.rows,envelopes:await Promise.all(envelopes.rows.map(e=>summary(pool,e)))});
 }
 const mimes={"relmm.json":"application/json",pdf:"application/pdf",docx:"application/vnd.openxmlformats-officedocument.wordprocessingml.document",xlsx:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",pptx:"application/vnd.openxmlformats-officedocument.presentationml.presentation"};
@@ -159,6 +150,12 @@ export async function sendEnvelope(req,res){
   const eid=randomUUID();
   const {signers,envelope}=await transaction(async db=>{
     await workspaceExists(db,data.workspaceId);
+    let linkedCase=null;
+    if(data.caseId){
+      const scope=caseScope(req.user);
+      linkedCase=(await db.query(`SELECT c.id,c.client_id FROM legalflow.cases c WHERE (${scope.sql}) AND c.id=$${scope.values.length+1} AND c.data->>'deleted' IS DISTINCT FROM 'true'`,[...scope.values,data.caseId])).rows[0];
+      assert(linkedCase,422,"Select an accessible case for this agreement.");
+    }
     const resolved=[];
     for(const [i,s] of data.signers.entries()){
       let u=null;
@@ -174,8 +171,9 @@ export async function sendEnvelope(req,res){
       resolved.push({id:randomUUID(),userId:u?.id||null,email:address,name:u?.name||s.name||address,position:i+1,fields:s.fields,token:token()});
     }
     const fid=await storeFile(db,data.workspaceId,req.user,{...req.file,originalname:data.title.replace(/\.pdf$/i,"").slice(0,146)+".pdf"});
-    const envelope=(await db.query("INSERT INTO legalflow.studio_envelopes(id,workspace_id,file_id,title,created_by,ordered,source_hash,working_pdf,expires_at,reminder_days,notify_next,notify_complete,email_subject,email_message) VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+($9::int*interval '1 day'),$10,$11,$12,$13,$14) RETURNING id,title,ordered,expires_at,email_subject,email_message",[eid,data.workspaceId,fid,data.title,req.user.id,data.ordered,digest(source),source,data.expirationDays,data.reminderDays,data.notifyNext,data.notifyComplete,data.emailSubject||null,data.emailMessage||null])).rows[0];
+    const envelope=(await db.query("INSERT INTO legalflow.studio_envelopes(id,workspace_id,file_id,title,created_by,ordered,source_hash,working_pdf,expires_at,reminder_days,notify_next,notify_complete,email_subject,email_message,case_id,client_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+($9::int*interval '1 day'),$10,$11,$12,$13,$14,$15,$16) RETURNING id,title,ordered,expires_at,email_subject,email_message",[eid,data.workspaceId,fid,data.title,req.user.id,data.ordered,digest(source),source,data.expirationDays,data.reminderDays,data.notifyNext,data.notifyComplete,data.emailSubject||null,data.emailMessage||null,linkedCase?.id||null,linkedCase?.client_id||null])).rows[0];
     for(const s of resolved)await db.query("INSERT INTO legalflow.studio_signers(id,envelope_id,user_id,email,display_name,position,field_names,token_hash,next_reminder_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,CASE WHEN $9::int>0 THEN now()+($9::int*interval '1 day') ELSE NULL END)",[s.id,eid,s.userId,s.email,s.name,s.position,JSON.stringify(s.fields),hash(s.token),(!data.ordered||s.position===1)?data.reminderDays:0]);
+    if(linkedCase)await ensureAgreementFolder(db,linkedCase.id);
     await audit(db,req.user,"studio.envelope.sent",eid);
     await studioEvent(db,eid,null,"request_created");
     return {signers:resolved,envelope};
@@ -380,7 +378,7 @@ export async function profileAgreements(req,res){
  const member=agreementProfileMember(req);
  const rows=(await pool.query(`SELECT e.id,e.title,e.completed_at AS "completedAt",w.name AS "workspaceName",c.number AS "caseNumber",
  octet_length(e.working_pdf) AS bytes FROM legalflow.studio_envelopes e
- JOIN legalflow.studio_workspaces w ON w.id=e.workspace_id LEFT JOIN legalflow.cases c ON c.id=w.case_id
+ JOIN legalflow.studio_workspaces w ON w.id=e.workspace_id LEFT JOIN legalflow.cases c ON c.id=e.case_id
  WHERE e.status='completed' AND EXISTS(SELECT 1 FROM legalflow.studio_signers s WHERE s.envelope_id=e.id AND s.user_id=$1 AND s.signed_at IS NOT NULL)
  ORDER BY e.completed_at DESC,e.id`,[member])).rows;
  res.set("Cache-Control","private, no-store").json({agreements:rows});
