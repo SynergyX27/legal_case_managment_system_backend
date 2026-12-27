@@ -142,11 +142,25 @@ export async function completePdf(source, png, fieldNames = null, details=null) 
       assert(typeof value==="string",422,"Complete every assigned signing field.");
       if(!value)continue;
       font ||= await doc.embedFont(StandardFonts.Helvetica);
-      let size=Math.min(14,r.height-4);
-      try{const w=font.widthOfTextAtSize(value,size);size=Math.min(size,(r.width-4)*size/Math.max(w,1));}
-      catch{assert(false,422,"This PDF field font cannot display the entered name or initials. Contact the sender to adjust the document.");}
-      assert(size>=5,422,"The name or initials do not fit the assigned field. Ask the sender to resize it.");
-      pages[page].drawText(value,{x:r.x+2,y:r.y+(r.height-size)/2+1,size,font,color:rgb(.09,.16,.26)});
+      let size=Math.min(14,r.height-4),lines=[];
+      try {
+        // Wrap long form values, including multiple selected checkboxes, at
+        // word boundaries (or characters for a single long word).
+        for(;size>=5;size-=.5){
+          const result=[];let line="";
+          for(const word of value.split(/\s+/)){
+            const candidate=line?line+" "+word:word;
+            if(font.widthOfTextAtSize(candidate,size)<=r.width-4){line=candidate;continue;}
+            if(line)result.push(line);line="";
+            for(const char of word){if(line&&font.widthOfTextAtSize(line+char,size)>r.width-4){result.push(line);line="";}line+=char;}
+          }
+          if(line)result.push(line);
+          if(result.length*size*1.12<=r.height-4&&result.every(v=>font.widthOfTextAtSize(v,size)<=r.width-4)){lines=result;break;}
+        }
+      }catch{assert(false,422,"This PDF field font cannot display the entered value. Contact the sender to adjust the document.");}
+      assert(size>=5&&lines.length,422,"The entered value does not fit the assigned field. Ask the sender to resize it.");
+      const leading=size*1.12,top=r.y+(r.height+lines.length*leading)/2-size;
+      lines.forEach((line,i)=>pages[page].drawText(line,{x:r.x+2,y:top-i*leading,size,font,color:rgb(.09,.16,.26)}));
       continue;
     }
     if(!image){

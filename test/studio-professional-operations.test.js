@@ -46,11 +46,11 @@ test("professional agreement operations, draft, secure correction, reports and n
   assert.ok(!(await employee(root+"/workspaces")).data.workspaces.some(w=>w.id===wid));
   assert.equal((await employee(wpath+"/policy","PUT",{restricted:false,members:[],retentionDays:0})).status,404);
   const pdf=await PDFDocument.create(),page=pdf.addPage([612,792]);page.drawText("Original agreement terms",{x:40,y:730});
-  const kinds={Sig:"signature",Company:"company",Role:"jobTitle",Choice:"dropdown",Plan:"radio",Optional:"signerText",Check:"signerCheckbox"};
+  const kinds={Sig:"signature",Company:"company",Role:"jobTitle",Choice:"dropdown",Plan:"radio",Optional:"signerText",Check:"signerCheckbox",Extras:"signerCheckbox"};
   Object.entries(kinds).forEach(([name,kind],i)=>{const f=pdf.getForm().createTextField(name);f.addToPage(page,{x:40,y:650-i*68,width:220,height:36});if(kind==="signature"){f.acroField.dict.set(PDFName.of("FT"),PDFName.of("Sig"));f.acroField.dict.delete(PDFName.of("V"));}else f.acroField.dict.set(PDFName.of("RelmmSigningKind"),PDFName.of(kind));});
   const bytes=await pdf.save({updateFieldAppearances:false});
   const form=data=>{const f=new FormData();f.append("file",new Blob([bytes],{type:"application/pdf"}),"Professional.pdf");f.append("request",JSON.stringify(data));return f;};
-  const fields=Object.keys(kinds),rules={Company:{required:true,source:"signer.name"},Role:{required:true},Choice:{required:true,options:["Yes","No"]},Plan:{required:true,options:["A","B"]},Optional:{required:false},Check:{required:true}};
+  const fields=Object.keys(kinds),rules={Company:{required:true,source:"signer.name"},Role:{required:true},Choice:{required:true,options:["Yes","No"]},Plan:{required:true,options:["A","B"]},Optional:{required:false},Check:{required:true,label:"I agree"},Extras:{required:true,label:"Choose extras",options:["Washing","Sweeping","Repairs"]}};
   const settings={ordered:true,expirationDays:7,expirationWarningDays:2,attachCompletedPdf:true,fieldRules:rules};
   const template=await office(root+"/templates","POST",form({...settings,name:"Professional template",title:"Professional contract",roles:[{name:"Signer",fields}]}));
   assert.equal(template.status,201,JSON.stringify(template.data));
@@ -74,7 +74,7 @@ test("professional agreement operations, draft, secure correction, reports and n
   await processStudioMail();assert.ok((await pool.query("SELECT 1 FROM legalflow.push_outbox WHERE user_id=$1 AND event_key=$2",[crew.id,"studio-invite:"+eid])).rowCount);assert.ok(mails.some(m=>m.subject.startsWith("Signature requested")));assert.ok(mails.some(m=>m.subject.startsWith("Signing deadline approaching")));
   const view=await native(sp,"GET",undefined,auth);assert.equal(view.data.canSign,true);assert.equal(view.data.fields.find(f=>f.name==="Company").prefill,"Test Crew");
   assert.equal((await native(sp+"/pdf","GET",undefined,auth)).status,200);
-  const data={name:"Test Crew",typedSignature:"Test Crew",signatureStyle:"modern",values:{Role:"Technician",Choice:"Yes",Plan:"B",Check:true}};
+  const data={name:"Test Crew",typedSignature:"Test Crew",signatureStyle:"modern",values:{Role:"Technician",Choice:"Yes",Plan:"B",Check:true,Extras:["Washing","Sweeping"]}};
   assert.equal((await native(sp+"/draft","POST",data,auth)).status,200);
   assert.equal((await native(sp,"GET",undefined,auth)).data.draft.values.Role,"Technician");
   assert.equal((await native(sp+"/comments","POST",{message:"Please confirm the role."},auth)).status,200);
@@ -83,6 +83,9 @@ test("professional agreement operations, draft, secure correction, reports and n
   assert.equal((await native(sp+"/comments","GET",undefined,auth)).data.comments.length,2);
   assert.equal((await native(sp+"/complete","POST",{...data,consent:true,values:{...data.values,Choice:"invalid"}},auth)).status,422);
   assert.equal((await native(sp+"/complete","POST",{...data,consent:true,values:{...data.values,Role:""}},auth)).status,422);
+  assert.deepEqual((await native(sp,"GET",undefined,auth)).data.draft.values.Extras,["Washing","Sweeping"]);
+  assert.equal((await native(sp+"/complete","POST",{...data,consent:true,values:{...data.values,Extras:["invalid"]}},auth)).status,422);
+  assert.equal((await native(sp+"/complete","POST",{...data,consent:true,values:{...data.values,Extras:[]}},auth)).status,422);
   const finished=await native(sp+"/complete","POST",{...data,consent:true}, {...auth,"User-Agent":"RELMM mobile test Android"});assert.equal(finished.status,200,JSON.stringify(finished.data));
   const details=(await office(wpath)).data.envelopes.find(e=>e.id===eid);
   assert.ok((await pool.query("SELECT 1 FROM legalflow.push_outbox WHERE user_id=$1 AND event_key=$2",[crew.id,"studio-completed:"+eid])).rowCount);
