@@ -50,15 +50,17 @@ export function signaturePng(value) {
     422, "Signature image dimensions are too large.");
   return bytes;
 }
-export async function completePdf(source, png) {
+export async function completePdf(source, png, fieldNames = null) {
   const { doc, form, pages, signatures, fields } = await inspect(source);
   let image;
   try { image = await doc.embedPng(png); } catch { assert(false, 422, "Could not read the signature image."); }
-  for (const { page, rect: r } of fields) {
+  const selected = fieldNames ? new Set(fieldNames) : new Set(fields.map(f => f.name));
+  assert(selected.size > 0 && [...selected].every(name => fields.some(f => f.name === name)), 422, "Assigned signature fields are unavailable.");
+  for (const { page, rect: r } of fields.filter(f => selected.has(f.name))) {
     const scale = Math.min(r.width / image.width, r.height / image.height);
     pages[page].drawImage(image, { x: r.x + (r.width-image.width*scale)/2,
       y: r.y + (r.height-image.height*scale)/2, width: image.width*scale, height: image.height*scale });
   }
-  for (const field of signatures) form.removeField(field);
+  for (const field of signatures) if (selected.has(field.getName())) form.removeField(field);
   return new Uint8Array(await doc.save({ updateFieldAppearances: false }));
 }
