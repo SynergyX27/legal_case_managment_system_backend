@@ -1,11 +1,11 @@
-import { PDFDocument, PDFName, PDFDict, PDFSignature } from "pdf-lib";
+import { PDFDocument, PDFName, PDFDict, PDFSignature, PDFArray, PDFRef, PDFStream } from "pdf-lib";
 import { createHash } from "node:crypto";
 import { assert } from "../utils/errors.js";
 
 export const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 async function inspect(bytes) {
   let doc;
-  try { doc = await PDFDocument.load(bytes, { updateMetadata: false }); }
+  try { doc = await PDFDocument.load(new Uint8Array(bytes), { updateMetadata: false }); }
   catch { assert(false, 422, "Choose a valid, unencrypted PDF."); }
   const acro = doc.catalog.lookup(PDFName.of("AcroForm"));
   assert(!(acro instanceof PDFDict && acro.has(PDFName.of("XFA"))), 422, "XFA PDFs are unsupported.");
@@ -50,8 +50,76 @@ export function signaturePng(value) {
     422, "Signature image dimensions are too large.");
   return bytes;
 }
+// pdf-lib PDFForm.removeField() removes an appearance reference instead of
+// the widget reference on separate widget annotations. It also deletes the
+// widget object, leaving a dangling /Annots reference. Detach actual widgets
+// and remove the field from the AcroForm tree without deleting shared objects.
+function detachSignature(doc, form, pages, field) {
+  const dictionaries = new Set([field.acroField.dict, ...field.acroField.getWidgets().map(w => w.dict)]);
+  for (const page of pages) {
+    const annots = page.node.Annots();
+    if (!annots) continue;
+    for (let i = annots.size() - 1; i >= 0; i--) {
+      const entry = annots.get(i);
+      if (entry === field.ref || dictionaries.has(doc.context.lookup(entry))) annots.remove(i);
+    }
+  }
+  form.acroForm.removeField(field.acroField);
+}
+
+// Earlier RELMM releases could leave deleted widget references in pending
+// PDFs. Remove only unresolved annotation references, never page contents
+// or valid widgets. The stored PDF and earlier signature hashes stay intact
+// until the next successful signing transaction.
+function removeDanglingAnnotations(doc) {
+  let changed = false;
+  for (const page of doc.getPages()) {
+    const annots = page.node.Annots();
+    if (!annots) continue;
+    for (let i = annots.size() - 1; i >= 0; i--) {
+      const entry = annots.get(i);
+      if (entry instanceof PDFRef && !doc.context.lookup(entry)) {
+        annots.remove(i);
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+function contentStreams(doc) {
+  return doc.getPages().map(page => {
+    const contents = page.node.Contents();
+    if (!contents) return [];
+    const streams = contents instanceof PDFArray ? contents.asArray().map(ref => doc.context.lookup(ref)) : [contents];
+    assert(streams.every(stream => stream instanceof PDFStream), 422, "A document page has damaged content. Ask the office to review the PDF.");
+    return streams.map(stream => digest(stream.getContents()));
+  });
+}
+function assertPreserved(original, output) {
+  const before = contentStreams(original), after = contentStreams(output);
+  assert(before.length === after.length, 422, "Document page count changed. Signing was stopped to protect the original.");
+  for (let i = 0; i < before.length; i++) {
+    let cursor = 0;
+    for (const stream of after[i]) if (stream === before[i][cursor]) cursor++;
+    assert(cursor === before[i].length, 422, "Original page content could not be verified. Signing was stopped; ask the office to review the PDF.");
+  }
+}
+async function loadPdf(bytes) {
+  try { return await PDFDocument.load(new Uint8Array(bytes), { updateMetadata: false }); }
+  catch { assert(false, 422, "The PDF could not be read. Ask the office to review the document."); }
+}
+export async function preparePendingPdf(source, working) {
+  const original = await loadPdf(source), current = await loadPdf(working);
+  assertPreserved(original, current);
+  if (!removeDanglingAnnotations(current)) return working;
+  const repaired = await current.save({ updateFieldAppearances: false, useObjectStreams: false });
+  assertPreserved(original, await loadPdf(repaired));
+  return repaired;
+}
 export async function completePdf(source, png, fieldNames = null) {
   const { doc, form, pages, signatures, fields } = await inspect(source);
+  removeDanglingAnnotations(doc);
   let image;
   try { image = await doc.embedPng(png); } catch { assert(false, 422, "Could not read the signature image."); }
   const selected = fieldNames ? new Set(fieldNames) : new Set(fields.map(f => f.name));
@@ -61,6 +129,10 @@ export async function completePdf(source, png, fieldNames = null) {
     pages[page].drawImage(image, { x: r.x + (r.width-image.width*scale)/2,
       y: r.y + (r.height-image.height*scale)/2, width: image.width*scale, height: image.height*scale });
   }
-  for (const field of signatures) if (selected.has(field.getName())) form.removeField(field);
-  return new Uint8Array(await doc.save({ updateFieldAppearances: false }));
+  for (const field of signatures) if (selected.has(field.getName())) detachSignature(doc, form, pages, field);
+  const result = await doc.save({ updateFieldAppearances: false, useObjectStreams: false });
+  const output = await loadPdf(result);
+  assertPreserved(await loadPdf(source), output);
+  assert(!removeDanglingAnnotations(output), 422, "The signed PDF has invalid annotations. Signing was stopped.");
+  return new Uint8Array(result);
 }

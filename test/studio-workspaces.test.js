@@ -4,6 +4,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import { PDFDocument,PDFName } from "pdf-lib";
 import { png } from "./fixtures/signing-png.js";
+import { digest } from "../src/services/signing-pdf.service.js";
 
 test("studio permissions, optional links, persistent files, all-recipient delivery and strict order",async()=>{
  const db=await PGlite.create(),socket=new PGLiteSocketServer({db,host:"127.0.0.1",port:0});await socket.start();
@@ -46,7 +47,9 @@ test("studio permissions, optional links, persistent files, all-recipient delive
   const grant=await office("/permissions/manager","PUT",{permissions:{...role.permissions,"document_studio.manage":true},updatedAt:role.updated_at.toISOString()});assert.equal(grant.status,200,JSON.stringify(grant.data));
   assert.equal((await employee(root+"/workspaces")).status,200);
   const list=await employee(root+"/workspaces");assert.equal(list.data.workspaces.length,2);assert.equal(list.data.workspaces.find(w=>w.id===wid).clientId,customer.client_id);assert.equal(list.data.workspaces.find(w=>w.id===wid).caseNumber,"STUDIO-001");
-  const doc=await PDFDocument.create(),page=doc.addPage([612,792]);
+  const doc=await PDFDocument.create();
+  for(let i=0;i<11;i++)doc.addPage([612,792]).drawText("Agreement page "+(i+1),{x:50,y:700,size:20});
+  const page=doc.getPages()[10];
   for(const [i,n] of ["OwnerSignature","ClientSignature"].entries()){
    const field=doc.getForm().createTextField(n);field.addToPage(page,{x:50,y:100+i*90,width:190,height:48});field.acroField.dict.set(PDFName.of("FT"),PDFName.of("Sig"));field.acroField.dict.delete(PDFName.of("V"));
   }
@@ -70,11 +73,27 @@ test("studio permissions, optional links, persistent files, all-recipient delive
   assert.equal((await external("/signing/inbox-v2/"+signerId)).status,404);
   assert.equal((await office("/signing/inbox-v2/"+signerId+"/complete","POST",payload)).status,200);
   assert.equal((await guest(route+"/complete","POST",payload,first)).status,409);
-  const next=await guest(route,"GET",undefined,second);assert.equal(next.data.canSign,true);
-  const partial=await guest(route+"/pdf","GET",undefined,second);assert.deepEqual((await PDFDocument.load(partial.data)).getForm().getFields().map(f=>f.getName()),["ClientSignature"]);
+  // Simulate the exact previous-release pending state after the first signer.
+  const legacy=await PDFDocument.load(bytes), oldField=legacy.getForm().getField("OwnerSignature");
+  const oldImage=await legacy.embedPng(png());
+  legacy.getPages()[10].drawImage(oldImage,{x:50,y:100,width:96,height:48});
+  legacy.getForm().removeField(oldField);
+  const old=Buffer.from(await legacy.save({updateFieldAppearances:false}));
+  const before=(await PDFDocument.load(old)).getPages()[10];
+  assert.ok(before.node.Annots().asArray().some(ref=>!before.doc.context.lookup(ref)));
+  await pool.query("UPDATE legalflow.studio_envelopes SET working_pdf=$2 WHERE id=$1",[req.data.id,old]);
+  await pool.query("UPDATE legalflow.studio_signers SET signed_hash=$2 WHERE id=$1",[signerId,digest(old)]);
+  const next=await guest(route,"GET",undefined,second);assert.equal(next.data.canSign,true);assert.equal(next.data.pageCount,11);
+  const partial=await guest(route+"/pdf","GET",undefined,second);assert.equal(partial.status,200);
+  const preview=await PDFDocument.load(partial.data);
+  assert.deepEqual(preview.getForm().getFields().map(f=>f.getName()),["ClientSignature"]);
+  assert.ok(preview.getPages()[10].node.Annots().asArray().every(ref=>preview.context.lookup(ref)));
+  const stored=(await pool.query("SELECT working_pdf FROM legalflow.studio_envelopes WHERE id=$1",[req.data.id])).rows[0].working_pdf;
+  assert.equal(digest(stored),digest(old),"preview does not rewrite the signed artifact");
   assert.equal((await guest(route+"/complete","POST",payload,second)).status,200);
   const result=await employee(root+"/envelopes/"+req.data.id+"/pdf");assert.equal(result.status,200);
-  assert.equal((await PDFDocument.load(result.data)).getForm().getFields().length,0);
+  const final=await PDFDocument.load(result.data);assert.equal(final.getForm().getFields().length,0);assert.equal(final.getPageCount(),11);
+  assert.equal((await pool.query("SELECT signed_hash FROM legalflow.studio_signers WHERE id=$1",[signerId])).rows[0].signed_hash,digest(old),"first signature audit hash remains intact");
   const detail=await office(root+"/workspaces/"+wid);
   assert.equal(detail.data.envelopes[0].status,"completed");assert.equal(detail.data.envelopes[0].signers.every(s=>s.signedAt&&s.consentAt&&s.signedHash),true);
   assert.equal(detail.data.files.length,2);

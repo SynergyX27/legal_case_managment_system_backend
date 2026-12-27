@@ -6,7 +6,7 @@ import { can, permit, caseScope } from "../services/access.service.js";
 import { audit } from "../models/audit.model.js";
 import { assert } from "../utils/errors.js";
 import { smtpTransport, safeMailError } from "../services/email.service.js";
-import { digest, signingFields, signaturePng, completePdf } from "../services/signing-pdf.service.js";
+import { digest, signingFields, signaturePng, completePdf, preparePendingPdf } from "../services/signing-pdf.service.js";
 import { PDFDocument } from "pdf-lib";
 
 export function studioAccess(req, _res, next) {
@@ -188,6 +188,12 @@ function maySign(e,s,all){
   const state=signerStatus(s,e,all);
   assert(["pending","viewed"].includes(state),409,state==="waiting"?"An earlier signer must finish first.":"This request is no longer open for signing.");
 }
+async function pendingPdf(db,e,all){
+  if(!all.some(s=>s.signed_at)) return e.working_pdf;
+  const source=(await db.query("SELECT contents FROM legalflow.studio_files WHERE id=$1 AND workspace_id=$2",[e.file_id,e.workspace_id])).rows[0]?.contents;
+  assert(source&&digest(source)===e.source_hash,409,"The original document could not be verified. Ask the office to review this request.");
+  return Buffer.from(await preparePendingPdf(source,e.working_pdf));
+}
 async function signerView(req,res,account){
   const {e,s,all}=await lookup(req,pool,false,account);
   const state=signerStatus(s,e,all);
@@ -198,21 +204,23 @@ async function signerView(req,res,account){
   const canView=["pending","viewed","waiting","signed"].includes(state)&&["pending","completed"].includes(status);
   let pageCount=0,fields=[];
   if(canView){
-    const doc=await PDFDocument.load(e.working_pdf,{updateMetadata:false});pageCount=doc.getPageCount();
-    if(!s.signed_at&&status==="pending")fields=(await signingFields(e.working_pdf)).fields.filter(f=>s.field_names.includes(f.name));
+    const bytes=status==="pending"?await pendingPdf(pool,e,all):e.working_pdf;
+    const doc=await PDFDocument.load(bytes,{updateMetadata:false});pageCount=doc.getPageCount();
+    if(!s.signed_at&&status==="pending")fields=(await signingFields(bytes)).fields.filter(f=>s.field_names.includes(f.name));
   }
   res.set("Cache-Control","no-store").json({id:s.id,title:e.title,status:state,requestStatus:status,recipientEmail:s.email,name:s.display_name,position:s.position,signerCount:all.length,expiresAt:e.expires_at,createdAt:e.created_at,pageCount,fields,canSign:["pending","viewed"].includes(state),canView,canDownload:status==="completed"});
 }
 async function signerPdf(req,res,account){
   const {e,s,all}=await lookup(req,pool,false,account);
   assert(["pending","completed"].includes(envelopeStatus(e))&&["pending","viewed","waiting","signed"].includes(signerStatus(s,e,all)),403,"Document unavailable.");
-  sendFile(res,e.working_pdf,"application/pdf",e.title+(e.status==="completed"?" - signed":"")+".pdf");
+  sendFile(res,e.status==="pending"?await pendingPdf(pool,e,all):e.working_pdf,"application/pdf",e.title+(e.status==="completed"?" - signed":"")+".pdf");
 }
 async function finish(req,res,account){
   const data=completion.parse(req.body),png=signaturePng(data.signature);
   await transaction(async db=>{
     const {e,s,all}=await lookup(req,db,true,account);maySign(e,s,all);
-    const result=Buffer.from(await completePdf(e.working_pdf,png,s.field_names));
+    const current=await pendingPdf(db,e,all);
+    const result=Buffer.from(await completePdf(current,png,s.field_names));
     const checksum=digest(result), done=all.every(p=>p.id===s.id||p.signed_at);
     await db.query("UPDATE legalflow.studio_signers SET signed_at=now(),consent_at=now(),signer_name=$2,signed_hash=$3 WHERE id=$1",[s.id,data.name,checksum]);
     await db.query("UPDATE legalflow.studio_envelopes SET working_pdf=$2,status=$3,completed_hash=$4,completed_at=CASE WHEN $3='completed' THEN now() ELSE NULL END WHERE id=$1",[e.id,result,done?"completed":"pending",done?checksum:null]);
