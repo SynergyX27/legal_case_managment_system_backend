@@ -9,6 +9,13 @@ if (process.env.NODE_ENV !== "test")
   });
 import { z } from "zod";
 const schema = z.object({
+  TWILIO_SMS_ENABLED: z.enum(["true","false"]).default("false").transform(v=>v==="true"),
+  TWILIO_ACCOUNT_SID: z.string().trim().default(""),
+  TWILIO_API_KEY_SID: z.string().trim().default(""),
+  TWILIO_API_KEY_SECRET: z.string().default(""),
+  TWILIO_AUTH_TOKEN: z.string().default(""),
+  TWILIO_MESSAGING_SERVICE_SID: z.string().trim().default(""),
+  TWILIO_FROM_NUMBER: z.string().trim().default(""),
   IMAP_ENABLED: z
     .enum(["true", "false"])
     .default("false")
@@ -99,3 +106,14 @@ if (env.IMAP_ENABLED && (!env.IMAP_USER || !env.IMAP_PASSWORD))
   throw new Error(
     "Set IMAP_USER and IMAP_PASSWORD before enabling incoming email",
   );
+
+if(env.TWILIO_SMS_ENABLED){
+ const credentials=env.TWILIO_API_KEY_SID
+  ? /^SK[0-9a-f]{32}$/i.test(env.TWILIO_API_KEY_SID)&&!!env.TWILIO_API_KEY_SECRET
+  : !!env.TWILIO_AUTH_TOKEN;
+ const sender=env.TWILIO_MESSAGING_SERVICE_SID
+  ? /^MG[0-9a-f]{32}$/i.test(env.TWILIO_MESSAGING_SERVICE_SID)
+  : /^\+1[2-9]\d{2}[2-9]\d{6}$/.test(env.TWILIO_FROM_NUMBER);
+ if(!/^AC[0-9a-f]{32}$/i.test(env.TWILIO_ACCOUNT_SID)||!credentials||!sender)
+  throw new Error("Enabled Twilio SMS requires a valid account SID, API key credentials or auth token, and a messaging service SID or US-format SMS sender number");
+}

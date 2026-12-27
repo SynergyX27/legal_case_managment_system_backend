@@ -65,7 +65,7 @@ const ppiTimer=setInterval(()=>void syncPpiLedger().catch(e=>console.error("PPI 
 ppiTimer.unref();
 void syncPpiLedger().catch(e=>console.error("PPI ledger unavailable",e.message));
 await pool.query("SELECT 1 FROM legalflow.push_outbox LIMIT 1");
-await pool.query("SELECT 1 FROM legalflow.studio_mail_jobs LIMIT 1");
+await pool.query("SELECT channel FROM legalflow.studio_mail_jobs LIMIT 1");
 const studioMailWorker=startStudioMailWorker();
 const pushWorker=startPushWorker(pool);
 const incomingWorker = startIncomingEmailWorker();

@@ -21,7 +21,7 @@ export async function completionCertificate(e,signers,events){
  for(const s of signers){
   if(doc.y>650)doc.addPage();
   doc.moveDown(.45).font("Bold").fontSize(11).fillColor("#172b45").text(s.position+". "+(s.signer_name||s.display_name));
-  line("Recipient",s.email);line("First viewed",iso(s.viewed_at));line("Signed",iso(s.signed_at));line("Consent recorded",iso(s.consent_at));line("Access method",s.authentication_method||"Not recorded (legacy request)");
+  line("Recipient",s.email||s.phone);if(s.phone&&s.delivery_method!=="email")line("SMS number",s.phone);if(s.delivery_method)line("Delivery channel",s.delivery_method);line("First viewed",iso(s.viewed_at));line("Signed",iso(s.signed_at));line("Consent recorded",iso(s.consent_at));line("Access method",s.authentication_method||"Not recorded (legacy request)");
   if(s.initials)line("Initials",s.initials);
   if(s.signed_ip)line("Network IP",s.signed_ip);
   if(s.signed_agent)line("Browser / device (reported)",s.signed_agent);
@@ -29,7 +29,7 @@ export async function completionCertificate(e,signers,events){
  }
  heading("Recorded activity through completion");
  for(const event of events){line(iso(event.at),event.label+(event.signer?" — "+event.signer:""));}
- doc.moveDown().font("Regular").fontSize(9).fillColor("#475569").text("To check the integrity of the downloaded signed document, compare its SHA-256 digest with the completed PDF fingerprint above. Email access is not proof of legal identity. Times are UTC.");
+ doc.moveDown().font("Regular").fontSize(9).fillColor("#475569").text("To check the integrity of the downloaded signed document, compare its SHA-256 digest with the completed PDF fingerprint above. Access to a private signing link is not proof of legal identity. Times are UTC.");
  const range=doc.bufferedPageRange();
  for(let i=range.start;i<range.start+range.count;i++){doc.switchToPage(i);const margin=doc.page.margins.bottom;doc.page.margins.bottom=0;doc.font("Regular").fontSize(8).fillColor("#64748b").text("RELMM • "+(i+1)+" / "+range.count,48,doc.page.height-34,{lineBreak:false,width:doc.page.width-96,align:"right"});doc.page.margins.bottom=margin;}
  doc.end();return finished;
