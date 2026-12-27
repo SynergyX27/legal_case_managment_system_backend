@@ -1,3 +1,4 @@
+import {startStudioMailWorker} from "./services/studio-notifications.service.js";
 import {startPushWorker} from "./services/push-worker.js";
 import {syncPpiLedger} from "./taskboard/ppi.js";
 import {recoverCrewStanding} from "./taskboard/standing.js";
@@ -57,6 +58,8 @@ const ppiTimer=setInterval(()=>void syncPpiLedger().catch(e=>console.error("PPI 
 ppiTimer.unref();
 void syncPpiLedger().catch(e=>console.error("PPI ledger unavailable",e.message));
 await pool.query("SELECT 1 FROM legalflow.push_outbox LIMIT 1");
+await pool.query("SELECT 1 FROM legalflow.studio_mail_jobs LIMIT 1");
+const studioMailWorker=startStudioMailWorker();
 const pushWorker=startPushWorker(pool);
 const incomingWorker = startIncomingEmailWorker();
 const emailWorker = startEmailWorker();
@@ -73,6 +76,7 @@ async function shutdown() {
   clearInterval(ppiTimer);
   const timer = setTimeout(() => process.exit(1), 15000).unref();
   server.close(async () => {
+    await studioMailWorker.stop();
     await pushWorker.stop();
     await incomingWorker.stop();
     await emailWorker.stop();

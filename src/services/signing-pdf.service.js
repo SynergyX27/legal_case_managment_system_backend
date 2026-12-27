@@ -1,9 +1,17 @@
-import { PDFDocument, PDFName, PDFDict, PDFSignature, PDFArray, PDFRef, PDFStream } from "pdf-lib";
+import { PDFDocument, PDFName, PDFDict, PDFSignature, PDFTextField, StandardFonts, rgb, PDFArray, PDFRef, PDFStream } from "pdf-lib";
 import { createHash } from "node:crypto";
 import { assert } from "../utils/errors.js";
 
 export const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
-async function inspect(bytes) {
+const extraKinds=["date","name","initials"];
+function fieldKind(field){
+  if(field instanceof PDFSignature)return "signature";
+  if(!(field instanceof PDFTextField))return null;
+  const tag=field.acroField.dict.get(PDFName.of("RelmmSigningKind"));
+  const kind=tag instanceof PDFName?tag.asString().slice(1):"";
+  return extraKinds.includes(kind)?kind:null;
+}
+async function inspect(bytes,extended=false) {
   let doc;
   try { doc = await PDFDocument.load(new Uint8Array(bytes), { updateMetadata: false }); }
   catch { assert(false, 422, "Choose a valid, unencrypted PDF."); }
@@ -14,10 +22,12 @@ async function inspect(bytes) {
   const pages = doc.getPages();
   assert(pages.length > 0 && pages.length <= 100, 422, "Use a PDF with at most 100 pages.");
   const form = doc.getForm();
-  const signatures = form.getFields().filter(f => f instanceof PDFSignature);
+  const signatures = form.getFields().filter(f => fieldKind(f));
+  assert(extended||signatures.every(f=>fieldKind(f)==="signature"),422,"Use Document Studio multi-signer for these signing fields.");
   const fields = [];
   for (const field of signatures) {
-    assert(!field.acroField.dict.has(PDFName.of("V")), 422, "Use an unsigned PDF.");
+    const kind=fieldKind(field);
+    assert(kind==="signature"?!field.acroField.dict.has(PDFName.of("V")):!field.getText(), 422, "Use unfilled signing fields.");
     assert(!field.isReadOnly(), 422, "Signature fields must be editable.");
     for (const widget of field.acroField.getWidgets()) {
       const page = pages.findIndex(p => p.ref.toString() === widget.P()?.toString() ||
@@ -29,14 +39,14 @@ async function inspect(bytes) {
       assert(rect.x >= box.x - 1 && rect.y >= box.y - 1 &&
         rect.x + rect.width <= box.x + box.width + 1 &&
         rect.y + rect.height <= box.y + box.height + 1, 422, "A signature field is outside the page.");
-      fields.push({ name: field.getName(), page, rect });
+      fields.push({ name: field.getName(), page, rect, ...(extended?{kind}:{}) });
     }
   }
-  assert(fields.length > 0 && fields.length <= 20, 422, "Place between 1 and 20 signature fields first.");
+  assert(fields.length > 0 && fields.length <= (extended?100:20), 422, extended?"Place between 1 and 100 signing fields first.":"Place between 1 and 20 signature fields first.");
   return { doc, form, pages, signatures, fields };
 }
-export async function signingFields(bytes) {
-  const { fields, pages } = await inspect(bytes);
+export async function signingFields(bytes,extended=false) {
+  const { fields, pages } = await inspect(bytes,extended);
   return { fields, pageCount: pages.length };
 }
 export function signaturePng(value) {
@@ -117,14 +127,26 @@ export async function preparePendingPdf(source, working) {
   assertPreserved(original, await loadPdf(repaired));
   return repaired;
 }
-export async function completePdf(source, png, fieldNames = null) {
-  const { doc, form, pages, signatures, fields } = await inspect(source);
+export async function completePdf(source, png, fieldNames = null, details=null) {
+  const { doc, form, pages, signatures, fields } = await inspect(source,!!details);
   removeDanglingAnnotations(doc);
   let image;
   try { image = await doc.embedPng(png); } catch { assert(false, 422, "Could not read the signature image."); }
   const selected = fieldNames ? new Set(fieldNames) : new Set(fields.map(f => f.name));
   assert(selected.size > 0 && [...selected].every(name => fields.some(f => f.name === name)), 422, "Assigned signature fields are unavailable.");
-  for (const { page, rect: r } of fields.filter(f => selected.has(f.name))) {
+  let font;
+  for (const { page, rect: r, kind } of fields.filter(f => selected.has(f.name))) {
+    if(kind&&kind!=="signature"){
+      const value=kind==="date"?details?.signedAt?.toISOString().slice(0,10):kind==="name"?details?.name:details?.initials;
+      assert(value&&typeof value==="string",422,"Complete every assigned signing field.");
+      font ||= await doc.embedFont(StandardFonts.Helvetica);
+      let size=Math.min(14,r.height-4);
+      try{const w=font.widthOfTextAtSize(value,size);size=Math.min(size,(r.width-4)*size/Math.max(w,1));}
+      catch{assert(false,422,"This PDF field font cannot display the entered name or initials. Contact the sender to adjust the document.");}
+      assert(size>=5,422,"The name or initials do not fit the assigned field. Ask the sender to resize it.");
+      pages[page].drawText(value,{x:r.x+2,y:r.y+(r.height-size)/2+1,size,font,color:rgb(.09,.16,.26)});
+      continue;
+    }
     const scale = Math.min(r.width / image.width, r.height / image.height);
     pages[page].drawImage(image, { x: r.x + (r.width-image.width*scale)/2,
       y: r.y + (r.height-image.height*scale)/2, width: image.width*scale, height: image.height*scale });

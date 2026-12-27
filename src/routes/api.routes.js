@@ -101,6 +101,7 @@ const studioSubmitLimit=rateLimit({windowMs:60000,limit:20,standardHeaders:"draf
 api.use("/public/studio-signing", signingPublicLimit, signing.publicOrigin);
 api.get("/public/studio-signing", studio.publicView);
 api.get("/public/studio-signing/pdf", studio.publicPdf);
+api.get("/public/studio-signing/certificate",studio.publicCertificate);
 api.post("/public/studio-signing/complete", studioSubmitLimit, studio.publicComplete);
 api.post("/public/studio-signing/decline", studioSubmitLimit, studio.publicDecline);
 
@@ -146,6 +147,7 @@ api.post("/signing/inbox/:id/complete",rateLimit({windowMs:60000,limit:10}),sign
 api.get("/signing/inbox-v2",studio.inbox);
 api.get("/signing/inbox-v2/:id",studio.accountView);
 api.get("/signing/inbox-v2/:id/pdf",studio.accountPdf);
+api.get("/signing/inbox-v2/:id/certificate",studio.accountCertificate);
 api.post("/signing/inbox-v2/:id/complete",studioSubmitLimit,studio.accountComplete);
 api.post("/signing/inbox-v2/:id/decline",studioSubmitLimit,studio.accountDecline);
 const studioUpload=multer({storage:multer.memoryStorage(),limits:{fileSize:12*1024*1024,files:1,fields:1,fieldSize:65536}});
@@ -158,6 +160,12 @@ api.post("/document-studio/workspaces/:id/files",studioUpload.single("file"),stu
 api.get("/document-studio/workspaces/:id/files/:fileId",studio.downloadFile);
 api.post("/document-studio/send",rateLimit({windowMs:60000,limit:10}),studioUpload.single("file"),studio.sendEnvelope);
 api.get("/document-studio/envelopes/:id/pdf",studio.finalPdf);
+api.get("/document-studio/envelopes/:id/certificate",studio.officeCertificate);
+api.get("/document-studio/templates",studio.listTemplates);
+api.post("/document-studio/templates",rateLimit({windowMs:60000,limit:10}),studioUpload.single("file"),studio.createTemplate);
+api.get("/document-studio/templates/:id",studio.templateDetail);
+api.get("/document-studio/templates/:id/pdf",studio.templatePdf);
+api.delete("/document-studio/templates/:id",studio.deleteTemplate);
 api.post("/document-studio/envelopes/:id/cancel",studio.cancel);
 api.post("/document-studio/envelopes/:id/signers/:signerId/remind",rateLimit({windowMs:60000,limit:10}),studio.remind);
 

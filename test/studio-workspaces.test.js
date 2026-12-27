@@ -107,6 +107,64 @@ test("studio permissions, optional links, persistent files, all-recipient delive
   assert.equal((await guest(route,"GET",undefined,h)).data.canSign,true);
   assert.equal((await guest(route+"/decline","POST",{},h)).status,200);
   assert.equal((await guest(route+"/complete","POST",payload,h)).status,409);
+  // Extended workflow: template roles, custom emails/deadline, automatic reminders,
+  // next signer notification, completion email, audit history and certificate.
+  const {processStudioMail}=await import("../src/services/studio-notifications.service.js");
+  await processStudioMail(); // drain old test's completion notices
+  const advancedDoc=await PDFDocument.load(bytes),advancedPage=advancedDoc.getPages()[10];
+  for(const [i,kind] of ["name","date","initials"].entries()){
+    const f=advancedDoc.getForm().createTextField("Client_"+kind);
+    f.addToPage(advancedPage,{x:50,y:320+i*38,width:180,height:25});
+    f.acroField.dict.set(PDFName.of("RelmmSigningKind"),PDFName.of(kind));
+  }
+  const advancedBytes=await advancedDoc.save({updateFieldAppearances:false});
+  const advancedForm=(data,file=advancedBytes)=>{const f=new FormData();f.append("file",new Blob([file],{type:"application/pdf"}),"Advanced.pdf");f.append("request",JSON.stringify(data));return f;};
+  const advancedSettings={ordered:true,expirationDays:14,reminderDays:1,notifyNext:true,notifyComplete:true,emailSubject:"Custom agreement subject",emailMessage:"Please review all pages."};
+  const roles=[{name:"Company",fields:["OwnerSignature"]},{name:"Client",fields:["ClientSignature","Client_name","Client_date","Client_initials"]}];
+  const saved=await office(root+"/templates","POST",advancedForm({...advancedSettings,name:"Reusable agreement",title:"Advanced agreement",roles}));
+  assert.equal(saved.status,201,JSON.stringify(saved.data));
+  assert.equal((await external(root+"/templates")).status,403);
+  const templates=await employee(root+"/templates");assert.equal(templates.status,200);assert.equal(templates.data.templates[0].name,"Reusable agreement");
+  const tmpl=await employee(root+"/templates/"+saved.data.id);assert.equal(tmpl.status,200);assert.deepEqual(tmpl.data.roles,roles);
+  assert.equal(tmpl.data.fields.find(f=>f.name==="Client_date").kind,"date");
+  const templatePdf=await employee(root+"/templates/"+saved.data.id+"/pdf");assert.equal(templatePdf.status,200);assert.equal(digest(Buffer.from(templatePdf.data)),digest(advancedBytes));
+  const advanced=await employee(root+"/send","POST",advancedForm({...tmpl.data.settings,title:tmpl.data.title,workspaceId:wid,signers:[{email:"alpha@example.com",fields:roles[0].fields},{email:"beta@example.com",fields:roles[1].fields}]},templatePdf.data));
+  assert.equal(advanced.status,201,JSON.stringify(advanced.data));
+  const aHeader={"X-Signing-Token":tokenFor("alpha@example.com")},bHeader={"X-Signing-Token":tokenFor("beta@example.com")};
+  const aView=await guest(route,"GET",undefined,aHeader);
+  assert.equal(aView.status,200);assert.ok(new Date(aView.data.expiresAt)-Date.now()>13.9*86400000);
+  assert.equal(mails.find(m=>m.to==="alpha@example.com").subject,"Custom agreement subject");
+  assert.ok(mails.find(m=>m.to==="beta@example.com").text.includes("Please review all pages."));
+  assert.equal((await guest(route+"/certificate","GET",undefined,bHeader)).status,403);
+  await pool.query("UPDATE legalflow.studio_signers SET next_reminder_at=now()-interval '1 minute' WHERE envelope_id=$1 AND position=1",[advanced.data.id]);
+  const beforeReminders=mails.length;await processStudioMail();
+  assert.equal(mails.length,beforeReminders+1);assert.equal(mails.at(-1).to,"alpha@example.com");assert.match(mails.at(-1).subject,/Reminder/);
+  const reminderHeader={"X-Signing-Token":new URL(mails.at(-1).text.match(/http[^\s]+/)[0]).hash.slice(1)};
+  assert.equal((await guest(route,"GET",undefined,reminderHeader)).status,200);
+  assert.equal((await guest(route+"/complete","POST",{...payload,name:"Alpha Signer"},aHeader)).status,200,"original invitation survives reminder");
+  const beforeReady=mails.length;rejectEmail="beta@example.com";await processStudioMail();assert.equal(mails.length,beforeReady+1);assert.equal(mails.at(-1).to,"beta@example.com");assert.match(mails.at(-1).subject,/Your turn/);
+  const pendingJob=(await pool.query("SELECT state,attempts FROM legalflow.studio_mail_jobs WHERE envelope_id=$1 AND kind='ready'",[advanced.data.id])).rows[0];assert.equal(pendingJob.state,"pending");assert.equal(pendingJob.attempts,1);
+  rejectEmail=null;await pool.query("UPDATE legalflow.studio_mail_jobs SET next_at=now()-interval '1 minute' WHERE envelope_id=$1 AND kind='ready'",[advanced.data.id]);await processStudioMail();
+  assert.equal(mails.length,beforeReady+2);assert.equal((await pool.query("SELECT state FROM legalflow.studio_mail_jobs WHERE envelope_id=$1 AND kind='ready'",[advanced.data.id])).rows[0].state,"sent");
+  const bView=await guest(route,"GET",undefined,bHeader);assert.equal(bView.status,200);
+  assert.deepEqual(new Set(bView.data.fields.map(f=>f.kind)),new Set(["signature","name","date","initials"]));
+  assert.equal((await guest(route+"/complete","POST",payload,bHeader)).status,422,"initials required");
+  assert.equal((await guest(route+"/complete","POST",{...payload,name:"Beta Signer",initials:"BS"},bHeader)).status,200);
+  const beforeComplete=mails.length;await processStudioMail();assert.equal(mails.length,beforeComplete+2);assert.ok(mails.slice(-2).every(m=>m.subject.startsWith("Completed: ")));
+  const beforeRepeat=mails.length;await processStudioMail();assert.equal(mails.length,beforeRepeat,"jobs are not sent twice in normal worker operation");
+  const certificate=await guest(route+"/certificate","GET",undefined,bHeader);assert.equal(certificate.status,200);
+  const certDoc=await PDFDocument.load(certificate.data);assert.ok(certDoc.getPageCount()>=1&&certDoc.getPageCount()<20);
+  const officeCert=await office(root+"/envelopes/"+advanced.data.id+"/certificate");assert.equal(officeCert.status,200);
+  assert.equal((await external(root+"/envelopes/"+advanced.data.id+"/certificate")).status,403);
+  const advancedFinal=await guest(route+"/pdf","GET",undefined,bHeader);assert.equal(advancedFinal.status,200);
+  const advancedFinalDoc=await PDFDocument.load(advancedFinal.data);assert.equal(advancedFinalDoc.getPageCount(),11);assert.equal(advancedFinalDoc.getForm().getFields().length,0);
+  const finalDetail=await office(root+"/workspaces/"+wid);
+  const adv=finalDetail.data.envelopes.find(e=>e.id===advanced.data.id);
+  assert.equal(adv.completedHash,digest(Buffer.from(advancedFinal.data)));
+  assert.equal(adv.signers[1].initials,"BS");assert.ok(adv.events.some(e=>e.kind==="ready_sent")&&adv.events.some(e=>e.kind==="reminder_sent")&&adv.events.filter(e=>e.kind==="completed_sent").length===2);
+  assert.equal((await office(root+"/templates/"+saved.data.id,"DELETE")).status,200);
+  assert.equal((await office(root+"/templates/"+saved.data.id)).status,404);
+  assert.equal((await guest(route+"/pdf","GET",undefined,bHeader)).status,200,"deleting template does not modify completed document");
   const updatedRole=(await pool.query("SELECT permissions,updated_at FROM legalflow.role_permissions WHERE role='manager'")).rows[0];
   const revoke=await office("/permissions/manager","PUT",{permissions:{...updatedRole.permissions,"document_studio.manage":false},updatedAt:updatedRole.updated_at.toISOString()});assert.equal(revoke.status,200);
   assert.equal((await employee(root+"/workspaces/"+wid)).status,403);
