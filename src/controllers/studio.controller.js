@@ -10,6 +10,9 @@ import {ensureAgreementFolder,archiveCompletedAgreement,canManageAgreements,read
 import {completionCertificate} from "../services/studio-certificate.service.js";
 import { digest, signingFields, signaturePng, completePdf, preparePendingPdf } from "../services/signing-pdf.service.js";
 import { PDFDocument } from "pdf-lib";
+import {workspaceScope,accessibleWorkspace,accessibleEnvelope} from "../services/studio-access.service.js";
+import {fieldRulesSchema,fieldValuesSchema,validateRules,pickPrefill,validateValues} from "../services/studio-fields.service.js";
+import {enqueuePush} from "../services/push.service.js";
 
 export function studioAccess(req, _res, next) {
   permit(req.user, "document_studio.manage");
@@ -27,12 +30,13 @@ const settingsSchema=z.object({
   reminderDays:z.number().int().min(0).max(30).default(0),
   notifyNext:z.boolean().default(true),notifyComplete:z.boolean().default(true),
   emailSubject:z.string().trim().max(150).refine(v=>!/[\x00-\x1f\x7f]/.test(v),"Invalid email subject").default(""),
-  emailMessage:z.string().trim().max(2000).default("")
+  emailMessage:z.string().trim().max(2000).default(""), expirationWarningDays:z.number().int().min(0).max(30).default(0), attachCompletedPdf:z.boolean().default(false)
 }).strict();
-const sendInput=settingsSchema.extend({workspaceId:id,title:name,caseId:id.nullable().optional(),signers:z.array(signerInput).min(1).max(10)}).strict();
-const completion=z.object({name:z.string().trim().min(2).max(120).refine(v=>!/[\x00-\x1f\x7f]/.test(v),"Invalid signer name"),consent:z.literal(true),signature:z.string().max(850000),initials:z.string().trim().min(1).max(12).refine(v=>!/[\x00-\x1f\x7f]/.test(v),"Invalid initials").optional()}).strict();
-const templateInput=settingsSchema.extend({name,title:name,roles:z.array(z.object({name,fields:z.array(name).min(1).max(100)}).strict()).min(1).max(10)}).strict();
-const workspaceCols = `w.id,w.name,w.created_at AS "createdAt",w.updated_at AS "updatedAt",
+const sendInput=settingsSchema.extend({workspaceId:id,title:name,caseId:id.nullable().optional(),scheduledAt:z.string().datetime({offset:true}).nullable().optional(),fieldRules:fieldRulesSchema,signers:z.array(signerInput).min(1).max(10)}).strict();
+const draftSchema=z.object({name:z.string().trim().max(120).default(""),signature:z.string().max(850000).optional(),typedSignature:z.string().trim().max(120).optional(),signatureStyle:z.enum(["classic","modern","bold"]).optional(),initials:z.string().trim().max(12).optional(),values:fieldValuesSchema}).strict();
+const completion=z.object({name:z.string().trim().min(2).max(120).refine(v=>!/[\x00-\x1f\x7f]/.test(v),"Invalid signer name"),consent:z.literal(true),signature:z.string().max(850000).optional(),typedSignature:z.string().trim().min(2).max(120).optional(),signatureStyle:z.enum(["classic","modern","bold"]).optional(),values:fieldValuesSchema,initials:z.string().trim().min(1).max(12).refine(v=>!/[\x00-\x1f\x7f]/.test(v),"Invalid initials").optional()}).strict();
+const templateInput=settingsSchema.extend({name,title:name,fieldRules:fieldRulesSchema,roles:z.array(z.object({name,fields:z.array(name).min(1).max(100)}).strict()).min(1).max(10)}).strict();
+const workspaceCols = `w.id,w.name,w.restricted,w.retention_days AS "retentionDays",w.created_at AS "createdAt",w.updated_at AS "updatedAt",
  (SELECT count(*)::int FROM legalflow.studio_files f WHERE f.workspace_id=w.id) AS "fileCount",
  (SELECT count(*)::int FROM legalflow.studio_envelopes e WHERE e.workspace_id=w.id AND e.status='pending' AND e.expires_at>now()) AS "pendingCount"`;
 const workspaceFrom = " FROM legalflow.studio_workspaces w";
@@ -40,7 +44,8 @@ async function workspaceExists(db, wid) {
   assert((await db.query("SELECT id FROM legalflow.studio_workspaces WHERE id=$1",[wid])).rows.length,404,"Workspace not found.");
 }
 export async function listWorkspaces(req,res) {
-  const rows=(await pool.query("SELECT "+workspaceCols+workspaceFrom+" ORDER BY w.updated_at DESC")).rows;
+  const scope=workspaceScope(req.user);
+  const rows=(await pool.query("SELECT "+workspaceCols+workspaceFrom+" WHERE "+scope.sql+" ORDER BY w.updated_at DESC",scope.values)).rows;
   res.json({workspaces:rows});
 }
 export async function options(req,res) {
@@ -60,7 +65,7 @@ export async function createWorkspace(req,res) {
   res.status(201).json({id:wid});
 }
 const filesQuery = `SELECT id,name,mime,created_at AS "createdAt",octet_length(contents) AS bytes FROM legalflow.studio_files WHERE workspace_id=$1 ORDER BY created_at DESC`;
-const envelopeStatus = row=>row.status==="pending"&&new Date(row.expires_at).getTime()<=Date.now()?"expired":row.status;
+export const envelopeStatus = row=>row.status==="pending"?(new Date(row.expires_at).getTime()<=Date.now()?"expired":row.scheduled_at&&!row.dispatched_at?"scheduled":"pending"):row.status;
 const signerStatus=(s,e,all)=>{
   if(s.signed_at)return "signed";
   if(s.declined_at)return "declined";
@@ -69,9 +74,9 @@ const signerStatus=(s,e,all)=>{
   if(e.ordered&&all.some(p=>p.position<s.position&&!p.signed_at))return "waiting";
   return s.viewed_at?"viewed":"pending";
 };
-const signerSummary=(s,e,all)=>({id:s.id,name:s.display_name,email:s.email,position:s.position,status:signerStatus(s,e,all),delivery:s.delivery,fields:s.field_names,viewedAt:s.viewed_at,signedAt:s.signed_at,consentAt:s.consent_at,signerName:s.signer_name,signedHash:s.signed_hash,initials:s.initials,authenticationMethod:s.authentication_method,nextReminderAt:s.next_reminder_at});
+const signerSummary=(s,e,all)=>({id:s.id,name:s.display_name,email:s.email,position:s.position,status:signerStatus(s,e,all),delivery:s.delivery,fields:s.field_names,viewedAt:s.viewed_at,signedAt:s.signed_at,consentAt:s.consent_at,signerName:s.signer_name,signedHash:s.signed_hash,initials:s.initials,authenticationMethod:s.authentication_method,nextReminderAt:s.next_reminder_at,signedIp:s.signed_ip,signedAgent:s.signed_agent});
 const eventLabels={
- request_created:"Signing request created",invitation_sent:"Invitation accepted by mail server",invitation_failed:"Invitation email failed",
+ request_created:"Signing request created", corrected:"Recipient corrected",scheduled:"Scheduled for delivery",expiration_sent:"Expiration warning sent",comment:"Comment added",archived:"Archived under retention policy",invitation_sent:"Invitation accepted by mail server",invitation_failed:"Invitation email failed",
  manual_sent:"Manual reminder accepted by mail server",manual_failed:"Manual reminder failed",viewed:"Signing page opened",signed:"Signature and consent recorded",
  declined:"Declined",cancelled:"Request cancelled",completed:"All signatures completed",expired:"Signing deadline elapsed",
  ready_sent:"Next signer email accepted by mail server",ready_retry:"Next signer email retry scheduled",ready_failed:"Next signer email failed",ready_skipped:"Next signer notification no longer needed",
@@ -90,15 +95,16 @@ async function eventHistory(db,e,all,throughCompletion=false){
 }
 async function summary(db,e){
   const all=(await db.query("SELECT * FROM legalflow.studio_signers WHERE envelope_id=$1 ORDER BY position",[e.id])).rows;
-  return {id:e.id,title:e.title,caseId:e.visible_case_id||null,caseNumber:e.case_number||null,caseLinked:!!e.case_linked,status:envelopeStatus(e),ordered:e.ordered,expiresAt:e.expires_at,createdAt:e.created_at,completedAt:e.completed_at,sourceHash:e.source_hash,completedHash:e.completed_hash,reminderDays:e.reminder_days,notifyNext:e.notify_next,notifyComplete:e.notify_complete,signers:all.map(s=>signerSummary(s,e,all)),events:await eventHistory(db,e,all)};
+  return {id:e.id,title:e.title,caseId:e.visible_case_id||null,caseNumber:e.case_number||null,caseLinked:!!e.case_linked,status:envelopeStatus(e),ordered:e.ordered,expiresAt:e.expires_at,createdAt:e.created_at,completedAt:e.completed_at,sourceHash:e.source_hash,completedHash:e.completed_hash,reminderDays:e.reminder_days,notifyNext:e.notify_next,notifyComplete:e.notify_complete,signers:all.map(s=>signerSummary(s,e,all)),scheduledAt:e.scheduled_at,archivedAt:e.archived_at,terminalReason:e.terminal_reason,events:await eventHistory(db,e,all)};
 }
 export async function workspaceDetail(req,res){
+  await accessibleWorkspace(pool,req.user,req.params.id);
   const w=(await pool.query("SELECT "+workspaceCols+workspaceFrom+" WHERE w.id=$1",[req.params.id])).rows[0];
   assert(w,404,"Workspace not found.");
   const scope=caseScope(req.user);
   const [files,envelopes]=await Promise.all([pool.query(filesQuery,[w.id]),pool.query(
     `SELECT e.id,e.title,e.status,e.ordered,e.source_hash,e.completed_hash,e.expires_at,e.created_at,e.completed_at,
-      e.reminder_days,e.notify_next,e.notify_complete,e.case_id IS NOT NULL AS case_linked,c.id AS visible_case_id,c.number AS case_number
+      e.reminder_days,e.notify_next,e.notify_complete,e.scheduled_at,e.dispatched_at,e.archived_at,e.terminal_reason,e.case_id IS NOT NULL AS case_linked,c.id AS visible_case_id,c.number AS case_number
       FROM legalflow.studio_envelopes e LEFT JOIN legalflow.cases c ON c.id=e.case_id AND (${scope.sql}) AND c.data->>'deleted' IS DISTINCT FROM 'true'
       WHERE e.workspace_id=$${scope.values.length+1} ORDER BY e.created_at DESC`,[...scope.values,w.id])]);
   res.json({workspace:w,files:files.rows,envelopes:await Promise.all(envelopes.rows.map(e=>summary(pool,e)))});
@@ -121,7 +127,7 @@ async function storeFile(db,wid,user,file){
   return fid;
 }
 export async function saveFile(req,res){
-  const fid=await transaction(async db=>{await workspaceExists(db,req.params.id);return storeFile(db,req.params.id,req.user,req.file);});
+  const fid=await transaction(async db=>{await accessibleWorkspace(db,req.user,req.params.id);return storeFile(db,req.params.id,req.user,req.file);});
   res.status(201).json({id:fid});
 }
 function sendFile(res,buffer,mime,filename){
@@ -129,6 +135,7 @@ function sendFile(res,buffer,mime,filename){
   res.set("Cache-Control","no-store").set("X-Content-Type-Options","nosniff").type(mime).set("Content-Disposition",'attachment; filename="'+safe+'"').send(buffer);
 }
 export async function downloadFile(req,res){
+  await accessibleWorkspace(pool,req.user,req.params.id);
   const f=(await pool.query("SELECT name,mime,contents FROM legalflow.studio_files WHERE id=$1 AND workspace_id=$2",[req.params.fileId,req.params.id])).rows[0];
   assert(f,404,"Document not found.");sendFile(res,f.contents,f.mime,f.name);
 }
@@ -146,38 +153,52 @@ export async function sendEnvelope(req,res){
   const data=sendInput.parse(raw);
   assert(req.file?.buffer?.length,422,"Choose a PDF.");
   const source=req.file.buffer, info=await signingFields(source,true);
-  validateAssignment(info.fields,data.signers);
+  validateAssignment(info.fields,data.signers);validateRules(info.fields,data.fieldRules);
+  const scheduled=data.scheduledAt?new Date(data.scheduledAt):null;
+  assert(!scheduled||(scheduled.getTime()>Date.now()&&scheduled.getTime()<Date.now()+365*86400000),422,"Select a future send time within one year.");
+  assert(!data.expirationWarningDays||data.expirationWarningDays<data.expirationDays,422,"Expiration warning must be before the deadline.");
   const eid=randomUUID();
   const {signers,envelope}=await transaction(async db=>{
-    await workspaceExists(db,data.workspaceId);
+    await accessibleWorkspace(db,req.user,data.workspaceId);
     let linkedCase=null;
     if(data.caseId){
       const scope=caseScope(req.user);
-      linkedCase=(await db.query(`SELECT c.id,c.client_id FROM legalflow.cases c WHERE (${scope.sql}) AND c.id=$${scope.values.length+1} AND c.data->>'deleted' IS DISTINCT FROM 'true'`,[...scope.values,data.caseId])).rows[0];
+      linkedCase=(await db.query(`SELECT c.id,c.client_id,c.number FROM legalflow.cases c WHERE (${scope.sql}) AND c.id=$${scope.values.length+1} AND c.data->>'deleted' IS DISTINCT FROM 'true'`,[...scope.values,data.caseId])).rows[0];
       assert(linkedCase,422,"Select an accessible case for this agreement.");
     }
+    const client=linkedCase?.client_id?(await db.query("SELECT data FROM legalflow.clients WHERE id=$1",[linkedCase.client_id])).rows[0]?.data:{};
     const resolved=[];
     for(const [i,s] of data.signers.entries()){
       let u=null;
       if(s.userId){
-        u=(await db.query("SELECT id,name,email FROM legalflow.users WHERE id=$1 AND status='Active' AND deleted_at IS NULL AND role<>'customer'",[s.userId])).rows[0];
+        u=(await db.query("SELECT id,name,email,role,role_profile,phone,title FROM legalflow.users WHERE id=$1 AND status='Active' AND deleted_at IS NULL AND role<>'customer'",[s.userId])).rows[0];
         assert(u,422,"The selected company user is not active.");
       } else {
-        const matches=(await db.query("SELECT id,name,email FROM legalflow.users WHERE lower(email)=$1 AND status='Active' AND deleted_at IS NULL LIMIT 2",[s.email])).rows;
+        const matches=(await db.query("SELECT id,name,email,role,role_profile,phone,title FROM legalflow.users WHERE lower(email)=$1 AND status='Active' AND deleted_at IS NULL LIMIT 2",[s.email])).rows;
         if(matches.length===1)u=matches[0];
       }
       const address=email.parse(u?.email||s.email);
       assert(!resolved.some(r=>r.email===address),422,"Each signer must have a different email address.");
-      resolved.push({id:randomUUID(),userId:u?.id||null,email:address,name:u?.name||s.name||address,position:i+1,fields:s.fields,token:token()});
+      const signerName=u?.name||s.name||address;
+      const prefill=pickPrefill(info.fields,data.fieldRules,s.fields,{"client.name":client?.name||client?.company,"client.email":client?.email,"client.phone":client?.phone,"client.address":client?.address,"client.company":client?.company,"case.number":linkedCase?.number,"signer.name":signerName,"signer.email":address,"signer.role":u?.role,"signer.phone":u?.phone,"signer.title":u?.title});
+      resolved.push({id:randomUUID(),userId:u?.id||null,email:address,name:signerName,position:i+1,fields:s.fields,token:token(),prefill});
     }
     const fid=await storeFile(db,data.workspaceId,req.user,{...req.file,originalname:data.title.replace(/\.pdf$/i,"").slice(0,146)+".pdf"});
-    const envelope=(await db.query("INSERT INTO legalflow.studio_envelopes(id,workspace_id,file_id,title,created_by,ordered,source_hash,working_pdf,expires_at,reminder_days,notify_next,notify_complete,email_subject,email_message,case_id,client_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+($9::int*interval '1 day'),$10,$11,$12,$13,$14,$15,$16) RETURNING id,title,ordered,expires_at,email_subject,email_message",[eid,data.workspaceId,fid,data.title,req.user.id,data.ordered,digest(source),source,data.expirationDays,data.reminderDays,data.notifyNext,data.notifyComplete,data.emailSubject||null,data.emailMessage||null,linkedCase?.id||null,linkedCase?.client_id||null])).rows[0];
+    let envelope=(await db.query("INSERT INTO legalflow.studio_envelopes(id,workspace_id,file_id,title,created_by,ordered,source_hash,working_pdf,expires_at,reminder_days,notify_next,notify_complete,email_subject,email_message,case_id,client_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+($9::int*interval '1 day'),$10,$11,$12,$13,$14,$15,$16) RETURNING id,title,ordered,expires_at,email_subject,email_message",[eid,data.workspaceId,fid,data.title,req.user.id,data.ordered,digest(source),source,data.expirationDays,data.reminderDays,data.notifyNext,data.notifyComplete,data.emailSubject||null,data.emailMessage||null,linkedCase?.id||null,linkedCase?.client_id||null])).rows[0];
     for(const s of resolved)await db.query("INSERT INTO legalflow.studio_signers(id,envelope_id,user_id,email,display_name,position,field_names,token_hash,next_reminder_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,CASE WHEN $9::int>0 THEN now()+($9::int*interval '1 day') ELSE NULL END)",[s.id,eid,s.userId,s.email,s.name,s.position,JSON.stringify(s.fields),hash(s.token),(!data.ordered||s.position===1)?data.reminderDays:0]);
+    const updated=await db.query(`UPDATE legalflow.studio_envelopes SET field_rules=$2,scheduled_at=$3,dispatched_at=CASE WHEN $3::timestamptz IS NULL THEN now() ELSE NULL END,
+      expires_at=COALESCE($3::timestamptz,now())+($4::int*interval '1 day'),expiration_warning_days=$5,attach_completed_pdf=$6 WHERE id=$1 RETURNING expires_at`,
+      [eid,JSON.stringify(data.fieldRules),scheduled,data.expirationDays,data.expirationWarningDays,data.attachCompletedPdf]);
+    envelope={...envelope,...updated.rows[0]};
+    for(const r of resolved)await db.query("UPDATE legalflow.studio_signers SET prefill=$2,next_reminder_at=CASE WHEN $3::timestamptz IS NOT NULL AND next_reminder_at IS NOT NULL THEN $3::timestamptz+($4::int*interval '1 day') ELSE next_reminder_at END WHERE id=$1",[r.id,JSON.stringify(r.prefill),scheduled,data.reminderDays]);
     if(linkedCase)await ensureAgreementFolder(db,linkedCase.id);
     await audit(db,req.user,"studio.envelope.sent",eid);
     await studioEvent(db,eid,null,"request_created");
+    if(scheduled)await studioEvent(db,eid,null,"scheduled",scheduled.toISOString());
+    else await enqueuePush(db,resolved.map(s=>s.userId),"studio-invite:"+eid,{title:"New signing request",body:"An agreement is available to review.",data:{type:"agreement"},channelId:"agreements"});
     return {signers:resolved,envelope};
   });
+  if(scheduled)return res.status(201).json({id:eid,sent:0,failed:0,scheduled:true});
   const results=[];for(const s of signers)results.push(await inviteStudioSigner(s,envelope,s.token));
   res.status(201).json({id:eid,sent:results.filter(Boolean).length,failed:results.filter(v=>!v).length});
 }
@@ -196,6 +217,7 @@ async function lookup(req,db=pool,lock=false,byAccount=false){
   // Refresh after acquiring the row lock (another request may have finished).
   const all=(await db.query("SELECT * FROM legalflow.studio_signers WHERE envelope_id=$1 ORDER BY position",[e.id])).rows;
   s=all.find(r=>r.id===s.id);
+  if(byAccount) assert(s.user_id===req.user.id,404,"Signing request has been reassigned.");
   if(!byAccount) assert(s.token_hash===hash(value)||s.notification_token_hash===hash(value),404,"Signing link has been replaced.");
   if(!byAccount){
     const expires=e.status==="completed"?new Date(e.completed_at).getTime()+30*86400000:new Date(e.expires_at).getTime();
@@ -230,9 +252,9 @@ async function signerView(req,res,account){
   if(canView){
     const bytes=status==="pending"?await pendingPdf(pool,e,all):e.working_pdf;
     const doc=await PDFDocument.load(bytes,{updateMetadata:false});pageCount=doc.getPageCount();
-    if(!s.signed_at&&status==="pending")fields=(await signingFields(bytes,true)).fields.filter(f=>s.field_names.includes(f.name));
+    if(!s.signed_at&&status==="pending")fields=(await signingFields(bytes,true)).fields.filter(f=>s.field_names.includes(f.name)).map(f=>({...f,rule:e.field_rules?.[f.name]||{required:true},prefill:s.prefill?.[f.name]}));
   }
-  res.set("Cache-Control","no-store").json({id:s.id,title:e.title,status:state,requestStatus:status,recipientEmail:s.email,name:s.display_name,position:s.position,signerCount:all.length,expiresAt:e.expires_at,createdAt:e.created_at,pageCount,fields,canSign:["pending","viewed"].includes(state),canView,canDownload:status==="completed",canDownloadCertificate:status==="completed"});
+  res.set("Cache-Control","no-store").json({id:s.id,title:e.title,status:state,requestStatus:status,recipientEmail:s.email,name:s.display_name,position:s.position,signerCount:all.length,expiresAt:e.expires_at,createdAt:e.created_at,pageCount,fields,canSign:["pending","viewed"].includes(state),canView,canDownload:status==="completed",canDownloadCertificate:status==="completed",pdfVersion:all.filter(p=>p.signed_at).length,draft:["pending","viewed"].includes(state)?s.draft:null,terminalReason:e.terminal_reason});
 }
 async function signerPdf(req,res,account){
   const {e,s,all}=await lookup(req,pool,false,account);
@@ -240,7 +262,9 @@ async function signerPdf(req,res,account){
   sendFile(res,e.status==="pending"?await pendingPdf(pool,e,all):e.working_pdf,"application/pdf",e.title+(e.status==="completed"?" - signed":"")+".pdf");
 }
 async function finish(req,res,account){
-  const data=completion.parse(req.body),png=signaturePng(data.signature);
+  const data=completion.parse(req.body);
+  assert(!!data.signature!==!!data.typedSignature,422,"Choose a signature image or typed signature.");
+  const png=data.signature?signaturePng(data.signature):null;
   await transaction(async db=>{
     const {e,s,all}=await lookup(req,db,true,account);maySign(e,s,all);
     const current=await pendingPdf(db,e,all);
@@ -248,9 +272,11 @@ async function finish(req,res,account){
     const assigned=(await signingFields(current,true)).fields.filter(f=>s.field_names.includes(f.name));
     const initials=assigned.some(f=>f.kind==="initials")?data.initials:null;
     assert(!assigned.some(f=>f.kind==="initials")||initials,422,"Enter your initials.");
-    const result=Buffer.from(await completePdf(current,png,s.field_names,{name:data.name,initials,signedAt}));
+    const values=validateValues(assigned,e.field_rules||{},data.values,s.prefill||{});
+    const result=Buffer.from(await completePdf(current,png,s.field_names,{name:data.name,initials,signedAt,values,typedSignature:data.typedSignature,signatureStyle:data.signatureStyle}));
     const checksum=digest(result), done=all.every(p=>p.id===s.id||p.signed_at);
     await db.query("UPDATE legalflow.studio_signers SET signed_at=$4,consent_at=$4,signer_name=$2,signed_hash=$3,initials=$5,authentication_method=$6,next_reminder_at=NULL WHERE id=$1",[s.id,data.name,checksum,signedAt,initials,account?"Authenticated company account":"Private email signing link"]);
+    await db.query("UPDATE legalflow.studio_signers SET draft=NULL,signed_ip=$2,signed_agent=$3 WHERE id=$1",[s.id,String(req.ip||"").slice(0,100),String(req.get("User-Agent")||"").slice(0,600)]);
     await db.query("UPDATE legalflow.studio_envelopes SET working_pdf=$2,status=$3,completed_hash=$4,completed_at=CASE WHEN $3='completed' THEN now() ELSE NULL END WHERE id=$1",[e.id,result,done?"completed":"pending",done?checksum:null]);
     await audit(db,req.user||null,"studio.signer.signed",s.id);
     await studioEvent(db,e.id,s.id,"signed");
@@ -258,12 +284,14 @@ async function finish(req,res,account){
       await audit(db,req.user||null,"studio.envelope.completed",e.id);
       await studioEvent(db,e.id,null,"completed");
       await archiveCompletedAgreement(db,e.id);
+      await enqueuePush(db,all.map(s=>s.user_id),"studio-completed:"+e.id,{title:"Agreement completed",body:"Your signed agreement is available.",data:{type:"agreement"},channelId:"agreements"});
       if(e.notify_complete)for(const signer of all)await enqueueStudioMail(db,e.id,signer.id,"completed");
     }else if(e.ordered){
       const next=all.find(p=>p.id!==s.id&&!p.signed_at);
       if(next){
         if(e.reminder_days>0)await db.query("UPDATE legalflow.studio_signers SET next_reminder_at=now()+($2::int*interval '1 day') WHERE id=$1",[next.id,e.reminder_days]);
         if(e.notify_next)await enqueueStudioMail(db,e.id,next.id,"ready");
+        await enqueuePush(db,[next.user_id],"studio-ready:"+next.id,{title:"Your turn to sign",body:"An agreement is ready for your signature.",data:{type:"agreement"},channelId:"agreements"});
       }
     }
   });
@@ -272,11 +300,15 @@ async function finish(req,res,account){
 async function decline(req,res,account){
   await transaction(async db=>{
     const {e,s}=await lookup(req,db,true,account);
+    const reason=z.string().trim().max(1000).default("No reason provided (legacy client)").parse(req.body?.reason);
+    assert(reason,422,"Enter a decline reason.");
     assert(envelopeStatus(e)==="pending"&&!s.signed_at&&!s.declined_at,409,"This request is no longer open.");
-    await db.query("UPDATE legalflow.studio_signers SET declined_at=now() WHERE id=$1",[s.id]);
-    await db.query("UPDATE legalflow.studio_envelopes SET status='declined' WHERE id=$1",[e.id]);
+    await db.query("UPDATE legalflow.studio_signers SET declined_at=now(),draft=NULL WHERE id=$1",[s.id]);
+    await db.query("UPDATE legalflow.studio_envelopes SET status='declined',terminal_reason=$2,terminal_at=now() WHERE id=$1",[e.id,reason]);
     await audit(db,req.user||null,"studio.signer.declined",s.id);
-    await studioEvent(db,e.id,s.id,"declined");
+    await studioEvent(db,e.id,s.id,"declined",reason);
+    await db.query("UPDATE legalflow.studio_signers SET draft=NULL WHERE envelope_id=$1",[e.id]);
+    await enqueueStudioMail(db,e.id,s.id,"declined");
   });res.json({ok:true});
 }
 export const publicView=(req,res)=>signerView(req,res,false);
@@ -288,22 +320,29 @@ export const accountPdf=(req,res)=>signerPdf(req,res,true);
 export const accountComplete=(req,res)=>finish(req,res,true);
 export const accountDecline=(req,res)=>decline(req,res,true);
 export async function inbox(req,res){
-  const rows=(await pool.query(`SELECT s.id,s.position,s.email,s.signed_at,s.declined_at,s.viewed_at,e.status,e.title,e.expires_at,e.created_at,e.ordered,e.id AS eid,
+  const rows=(await pool.query(`SELECT s.id,s.position,s.email,s.signed_at,s.declined_at,s.viewed_at,e.status,e.title,e.expires_at,e.created_at,e.ordered,e.scheduled_at,e.dispatched_at,e.id AS eid,
     EXISTS(SELECT 1 FROM legalflow.studio_signers p WHERE p.envelope_id=e.id AND p.position<s.position AND p.signed_at IS NULL) AS blocked
     FROM legalflow.studio_signers s JOIN legalflow.studio_envelopes e ON e.id=s.envelope_id WHERE s.user_id=$1 ORDER BY e.created_at DESC`,[req.user.id])).rows;
   res.json({requests:rows.map(r=>({id:r.id,title:r.title,status:r.signed_at?"signed":r.declined_at?"declined":envelopeStatus(r)!=="pending"?envelopeStatus(r):r.ordered&&r.blocked?"waiting":r.viewed_at?"viewed":"pending",recipientEmail:r.email,expiresAt:r.expires_at,createdAt:r.created_at,requestStatus:envelopeStatus(r)}))});
 }
 export async function finalPdf(req,res){
+  await accessibleEnvelope(pool,req.user,req.params.id);
   const e=(await pool.query("SELECT * FROM legalflow.studio_envelopes WHERE id=$1 AND status='completed'",[req.params.id])).rows[0];
   assert(e,404,"Completed PDF not found.");sendFile(res,e.working_pdf,"application/pdf",e.title+" - signed.pdf");
 }
 export async function cancel(req,res){
+  const reason=z.string().trim().max(1000).default("No reason provided (legacy client)").parse(req.body?.reason);
+  assert(reason,422,"Enter a cancellation reason.");
   await transaction(async db=>{
-    const result=await db.query("UPDATE legalflow.studio_envelopes SET status='cancelled' WHERE id=$1 AND status='pending' RETURNING id",[req.params.id]);
-    assert(result.rows.length,409,"Request is no longer pending.");await audit(db,req.user,"studio.envelope.cancelled",req.params.id);await studioEvent(db,req.params.id,null,"cancelled");
+    await accessibleEnvelope(db,req.user,req.params.id);
+    const result=await db.query("UPDATE legalflow.studio_envelopes SET status='cancelled',terminal_at=now(),terminal_reason=$2 WHERE id=$1 AND status='pending' RETURNING id",[req.params.id,reason]);
+    assert(result.rows.length,409,"Request is no longer pending.");await audit(db,req.user,"studio.envelope.cancelled",req.params.id);await studioEvent(db,req.params.id,null,"cancelled",reason);
+    const rows=(await db.query("UPDATE legalflow.studio_signers SET draft=NULL WHERE envelope_id=$1 RETURNING id",[req.params.id])).rows;
+    for(const r of rows)await enqueueStudioMail(db,req.params.id,r.id,"cancelled");
   });res.json({ok:true});
 }
 export async function remind(req,res){
+  await accessibleEnvelope(pool,req.user,req.params.id);
   assert(env.SMTP_ENABLED,503,"Enable SMTP before sending reminders.");
   const t=token();
   const {s,e}=await transaction(async db=>{
@@ -327,6 +366,7 @@ async function certificate(req,res,account){
 export const publicCertificate=(req,res)=>certificate(req,res,false);
 export const accountCertificate=(req,res)=>certificate(req,res,true);
 export async function officeCertificate(req,res){
+ await accessibleEnvelope(pool,req.user,req.params.id);
  const e=(await pool.query("SELECT * FROM legalflow.studio_envelopes WHERE id=$1 AND status='completed'",[req.params.id])).rows[0];
  assert(e,404,"Completed request not found.");
  const all=(await pool.query("SELECT * FROM legalflow.studio_signers WHERE envelope_id=$1 ORDER BY position",[e.id])).rows;
@@ -337,14 +377,18 @@ export async function createTemplate(req,res){
  const data=templateInput.parse(raw);
  assert(req.file?.buffer?.length,422,"Choose a PDF.");
  const info=await signingFields(req.file.buffer,true);
- validateAssignment(info.fields,data.roles);
+ validateAssignment(info.fields,data.roles);validateRules(info.fields,data.fieldRules);
  assert(new Set(data.roles.map(r=>r.name.toLowerCase())).size===data.roles.length,422,"Use unique template role names.");
  const {name,title,roles,...settings}=data, tid=randomUUID();
  await transaction(async db=>{
+  if(req.params.id){
+   const updated=await db.query("UPDATE legalflow.studio_templates SET name=$2,title=$3,contents=$4,roles=$5,settings=$6 WHERE id=$1 RETURNING id",[req.params.id,name,title,req.file.buffer,JSON.stringify(roles),JSON.stringify(settings)]);
+   assert(updated.rowCount,404,"Template not found.");await audit(db,req.user,"studio.template.updated",req.params.id);return;
+  }
   await db.query("INSERT INTO legalflow.studio_templates(id,name,contents,title,roles,settings,created_by) VALUES($1,$2,$3,$4,$5,$6,$7)",[tid,name,req.file.buffer,title,JSON.stringify(roles),JSON.stringify(settings),req.user.id]);
   await audit(db,req.user,"studio.template.created",tid);
  });
- res.status(201).json({id:tid});
+ res.status(req.params.id?200:201).json({id:req.params.id||tid});
 }
 export async function listTemplates(req,res){
  const rows=(await pool.query("SELECT id,name,title,roles,settings,created_at AS \"createdAt\" FROM legalflow.studio_templates ORDER BY created_at DESC")).rows;
@@ -354,7 +398,7 @@ export async function templateDetail(req,res){
  const t=(await pool.query("SELECT id,name,title,roles,settings,contents FROM legalflow.studio_templates WHERE id=$1",[req.params.id])).rows[0];
  assert(t,404,"Template not found.");
  const info=await signingFields(t.contents,true);
- res.set("Cache-Control","no-store").json({id:t.id,name:t.name,title:t.title,roles:t.roles,settings:t.settings,fields:info.fields.map(f=>({name:f.name,page:f.page+1,kind:f.kind}))});
+ res.set("Cache-Control","no-store").json({id:t.id,name:t.name,title:t.title,roles:t.roles,settings:t.settings,fields:info.fields.map(f=>({name:f.name,page:f.page+1,kind:f.kind})),fieldRules:t.settings.fieldRules||{}});
 }
 export async function templatePdf(req,res){
  const t=(await pool.query("SELECT name,contents FROM legalflow.studio_templates WHERE id=$1",[req.params.id])).rows[0];
@@ -376,15 +420,17 @@ function agreementProfileMember(req){
 }
 export async function profileAgreements(req,res){
  const member=agreementProfileMember(req);
+ const ws=workspaceScope(req.user,"w",2);
  const rows=(await pool.query(`SELECT e.id,e.title,e.completed_at AS "completedAt",w.name AS "workspaceName",c.number AS "caseNumber",
  octet_length(e.working_pdf) AS bytes FROM legalflow.studio_envelopes e
  JOIN legalflow.studio_workspaces w ON w.id=e.workspace_id LEFT JOIN legalflow.cases c ON c.id=e.case_id
- WHERE e.status='completed' AND EXISTS(SELECT 1 FROM legalflow.studio_signers s WHERE s.envelope_id=e.id AND s.user_id=$1 AND s.signed_at IS NOT NULL)
- ORDER BY e.completed_at DESC,e.id`,[member])).rows;
+ WHERE e.status='completed' AND (${member===req.user.id?'TRUE':ws.sql}) AND EXISTS(SELECT 1 FROM legalflow.studio_signers s WHERE s.envelope_id=e.id AND s.user_id=$1 AND s.signed_at IS NOT NULL)
+ ORDER BY e.completed_at DESC,e.id`,[member,...(member===req.user.id?[]:ws.values)])).rows;
  res.set("Cache-Control","private, no-store").json({agreements:rows});
 }
 async function profileAgreement(req,res,certificate){
  const member=agreementProfileMember(req);
+ if(member!==req.user.id)await accessibleEnvelope(pool,req.user,req.params.id);
  assert((await pool.query(`SELECT 1 FROM legalflow.studio_signers s JOIN legalflow.studio_envelopes e ON e.id=s.envelope_id
  WHERE s.user_id=$1 AND s.envelope_id=$2 AND s.signed_at IS NOT NULL AND e.status='completed'`,[member,req.params.id])).rowCount,404,"Agreement not found for this profile.");
  const e=await readCompletedAgreement(pool,req.params.id);
@@ -395,3 +441,58 @@ async function profileAgreement(req,res,certificate){
 }
 export const profileAgreementPdf=(req,res)=>profileAgreement(req,res,false);
 export const profileAgreementCertificate=(req,res)=>profileAgreement(req,res,true);
+
+export async function workspacePolicy(req,res){
+ const w=await accessibleWorkspace(pool,req.user,req.params.id);assert(req.user.role==="owner",403,"Only the owner can change workspace policies.");
+ const v=z.object({restricted:z.boolean(),members:z.array(id).max(500),retentionDays:z.number().int().min(0).max(3650)}).strict().parse(req.body);
+ await transaction(async db=>{const members=[...new Set(v.members)];const count=(await db.query("SELECT id FROM legalflow.users WHERE id=ANY($1::text[]) AND role IN ('owner','staff','manager') AND status='Active' AND deleted_at IS NULL",[members])).rowCount;assert(count===members.length,422,"Select active office users only.");await db.query("UPDATE legalflow.studio_workspaces SET restricted=$2,retention_days=$3 WHERE id=$1",[w.id,v.restricted,v.retentionDays]);await db.query("DELETE FROM legalflow.studio_workspace_members WHERE workspace_id=$1",[w.id]);for(const member of members)await db.query("INSERT INTO legalflow.studio_workspace_members(workspace_id,user_id) VALUES($1,$2)",[w.id,member]);await audit(db,req.user,"studio.workspace.policy",w.id);});res.json({ok:true});
+}
+export async function getWorkspacePolicy(req,res){
+ const w=await accessibleWorkspace(pool,req.user,req.params.id);assert(req.user.role==="owner",403,"Only the owner can change workspace policies.");
+ const members=(await pool.query("SELECT user_id FROM legalflow.studio_workspace_members WHERE workspace_id=$1",[w.id])).rows.map(r=>r.user_id);res.json({restricted:w.restricted,retentionDays:w.retention_days,members,creator:w.created_by});
+}
+export async function correctSigner(req,res){
+ const v=z.object({userId:id.optional(),email:email.optional(),name:name.optional()}).strict().refine(x=>!!x.userId!==!!x.email,"Choose an account or email").parse(req.body);
+ await transaction(async db=>{
+  await accessibleEnvelope(db,req.user,req.params.id);
+  const e=(await db.query("SELECT * FROM legalflow.studio_envelopes WHERE id=$1 FOR UPDATE",[req.params.id])).rows[0];assert(e,404,"Agreement not found.");assert(["pending","scheduled"].includes(envelopeStatus(e)),409,"Only active requests can be corrected.");
+  const s=(await db.query("SELECT * FROM legalflow.studio_signers WHERE envelope_id=$1 AND id=$2",[e.id,req.params.signerId])).rows[0];assert(s&&!s.signed_at&&!s.declined_at,409,"A completed signer cannot be corrected.");
+  let u=null;
+  if(v.userId){u=(await db.query("SELECT id,name,email,role,phone,title FROM legalflow.users WHERE id=$1 AND status='Active' AND deleted_at IS NULL AND role<>'customer'",[v.userId])).rows[0];assert(u,422,"Choose an active user.");}
+  else{const matches=(await db.query("SELECT id,name,email,role,phone,title FROM legalflow.users WHERE lower(email)=$1 AND status='Active' AND deleted_at IS NULL LIMIT 2",[v.email])).rows;if(matches.length===1)u=matches[0];}
+  const addr=email.parse(u?.email||v.email),display=u?.name||v.name||addr;
+  assert(!(await db.query("SELECT 1 FROM legalflow.studio_signers WHERE envelope_id=$1 AND email=$2 AND id<>$3",[e.id,addr,s.id])).rowCount,422,"Recipient email already exists.");
+  const pref={...s.prefill};for(const field of s.field_names){const source=e.field_rules?.[field]?.source;if(source?.startsWith("signer.")){const value=({"signer.name":display,"signer.email":addr,"signer.role":u?.role,"signer.phone":u?.phone,"signer.title":u?.title})[source];assert(value,422,"The corrected signer does not have the required account information.");pref[field]=value;}}
+  await db.query("UPDATE legalflow.studio_signers SET user_id=$2,email=$3,display_name=$4,token_hash=$5,notification_token_hash=NULL,viewed_at=NULL,draft=NULL,delivery='sending',prefill=$6,identity_version=identity_version+1 WHERE id=$1",[s.id,u?.id||null,addr,display,hash(token()),JSON.stringify(pref)]);
+  await db.query("UPDATE legalflow.studio_mail_jobs SET state='skipped' WHERE signer_id=$1 AND state='pending'",[s.id]);
+  await audit(db,req.user,"studio.signer.corrected",s.id);await studioEvent(db,e.id,s.id,"corrected","Previous recipient: "+s.email+"; replacement: "+addr);
+  if(envelopeStatus(e)==="pending"){await enqueueStudioMail(db,e.id,s.id,"invitation","correction:"+randomUUID());await enqueuePush(db,[u?.id],"studio-corrected:"+randomUUID(),{title:"New signing request",body:"An agreement is available to review.",data:{type:"agreement"},channelId:"agreements"});}
+ });res.json({ok:true});
+}
+export async function duplicateAgreement(req,res){
+ await accessibleEnvelope(pool,req.user,req.params.id);const e=(await pool.query("SELECT e.*,f.contents FROM legalflow.studio_envelopes e JOIN legalflow.studio_files f ON f.id=e.file_id WHERE e.id=$1",[req.params.id])).rows[0];assert(e&&digest(e.contents)===e.source_hash,409,"The original agreement cannot be verified.");
+ const fields=await signingFields(e.contents,true),recipients=(await pool.query("SELECT field_names FROM legalflow.studio_signers WHERE envelope_id=$1 ORDER BY position",[e.id])).rows;
+ res.json({id:e.id,name:"Copy of "+e.title,title:("Copy of "+e.title).slice(0,150),roles:recipients.map((r,i)=>({name:"Signer "+(i+1),fields:r.field_names})),fieldRules:e.field_rules,settings:{ordered:e.ordered,expirationDays:7,reminderDays:e.reminder_days,notifyNext:e.notify_next,notifyComplete:e.notify_complete,expirationWarningDays:0,attachCompletedPdf:e.attach_completed_pdf,emailSubject:"",emailMessage:""},fields:fields.fields.map(f=>({name:f.name,page:f.page+1,kind:f.kind}))});
+}
+export async function originalAgreement(req,res){
+ await accessibleEnvelope(pool,req.user,req.params.id);const e=(await pool.query("SELECT e.title,e.source_hash,f.contents FROM legalflow.studio_envelopes e JOIN legalflow.studio_files f ON f.id=e.file_id WHERE e.id=$1",[req.params.id])).rows[0];assert(e&&digest(e.contents)===e.source_hash,409,"The original agreement cannot be verified.");sendFile(res,e.contents,"application/pdf",e.title+".pdf");
+}
+async function saveDraft(req,res,account){
+ const d=draftSchema.parse(req.body);if(d.signature)signaturePng(d.signature);
+ await transaction(async db=>{const {e,s,all}=await lookup(req,db,true,account);maySign(e,s,all);const allowed=new Set(s.field_names);assert(Object.keys(d.values).every(k=>allowed.has(k)),422,"Field is not assigned to you.");await db.query("UPDATE legalflow.studio_signers SET draft=$2 WHERE id=$1",[s.id,JSON.stringify(d)]);});res.json({ok:true});
+}
+export const publicDraft=(req,res)=>saveDraft(req,res,false);
+export const accountDraft=(req,res)=>saveDraft(req,res,true);
+async function thread(req,res,account,office=false){
+ const post=req.method==="POST",message=post?z.string().trim().min(1).max(2000).parse(req.body?.message):null;
+ const rows=await transaction(async db=>{
+  let e,s;
+  if(office){await accessibleEnvelope(db,req.user,req.params.id);e=(await db.query("SELECT * FROM legalflow.studio_envelopes WHERE id=$1 FOR UPDATE",[req.params.id])).rows[0];s=(await db.query("SELECT * FROM legalflow.studio_signers WHERE id=$1 AND envelope_id=$2",[req.params.signerId,e.id])).rows[0];assert(s,404,"Signer not found.");}
+  else{({e,s}=await lookup(req,db,true,account));assert(["pending","completed"].includes(envelopeStatus(e)),403,"Comments are unavailable.");}
+  if(post){assert(envelopeStatus(e)==="pending",409,"Comments are read-only after signing closes.");await db.query("INSERT INTO legalflow.studio_comments(id,envelope_id,signer_id,author_kind,author_name,message,identity_version) VALUES($1,$2,$3,$4,$5,$6,$7)",[randomUUID(),e.id,s.id,office?"office":"signer",office?req.user.name:s.display_name,message,s.identity_version]);await studioEvent(db,e.id,s.id,"comment");}
+  return (await db.query('SELECT id,author_kind AS "authorKind",author_name AS "authorName",message,created_at AS "createdAt" FROM legalflow.studio_comments WHERE envelope_id=$1 AND signer_id=$2 AND ($3::boolean OR identity_version=$4) ORDER BY created_at,id LIMIT 500',[e.id,s.id,office,s.identity_version])).rows;
+ });res.set("Cache-Control","no-store").json({comments:rows});
+}
+export const publicComments=(req,res)=>thread(req,res,false);
+export const accountComments=(req,res)=>thread(req,res,true);
+export const officeComments=(req,res)=>thread(req,res,true,true);

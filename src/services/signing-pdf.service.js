@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { assert } from "../utils/errors.js";
 
 export const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
-const extraKinds=["date","name","initials"];
+import {customKinds} from "./studio-fields.service.js";
+const extraKinds=["date","name","initials",...customKinds];
 function fieldKind(field){
   if(field instanceof PDFSignature)return "signature";
   if(!(field instanceof PDFTextField))return null;
@@ -131,14 +132,15 @@ export async function completePdf(source, png, fieldNames = null, details=null) 
   const { doc, form, pages, signatures, fields } = await inspect(source,!!details);
   removeDanglingAnnotations(doc);
   let image;
-  try { image = await doc.embedPng(png); } catch { assert(false, 422, "Could not read the signature image."); }
+  if(png){try { image = await doc.embedPng(png); } catch { assert(false, 422, "Could not read the signature image."); }}
   const selected = fieldNames ? new Set(fieldNames) : new Set(fields.map(f => f.name));
   assert(selected.size > 0 && [...selected].every(name => fields.some(f => f.name === name)), 422, "Assigned signature fields are unavailable.");
   let font;
-  for (const { page, rect: r, kind } of fields.filter(f => selected.has(f.name))) {
+  for (const { page, rect: r, kind, name:fieldName } of fields.filter(f => selected.has(f.name))) {
     if(kind&&kind!=="signature"){
-      const value=kind==="date"?details?.signedAt?.toISOString().slice(0,10):kind==="name"?details?.name:details?.initials;
-      assert(value&&typeof value==="string",422,"Complete every assigned signing field.");
+      const value=kind==="date"?details?.signedAt?.toISOString().slice(0,10):kind==="name"?details?.name:kind==="initials"?details?.initials:details?.values?.[fieldName];
+      assert(typeof value==="string",422,"Complete every assigned signing field.");
+      if(!value)continue;
       font ||= await doc.embedFont(StandardFonts.Helvetica);
       let size=Math.min(14,r.height-4);
       try{const w=font.widthOfTextAtSize(value,size);size=Math.min(size,(r.width-4)*size/Math.max(w,1));}
@@ -146,6 +148,14 @@ export async function completePdf(source, png, fieldNames = null, details=null) 
       assert(size>=5,422,"The name or initials do not fit the assigned field. Ask the sender to resize it.");
       pages[page].drawText(value,{x:r.x+2,y:r.y+(r.height-size)/2+1,size,font,color:rgb(.09,.16,.26)});
       continue;
+    }
+    if(!image){
+      const val=details?.typedSignature;assert(typeof val==="string"&&val.trim(),422,"Create your signature.");
+      const script=await doc.embedFont(({classic:StandardFonts.TimesRomanItalic,modern:StandardFonts.HelveticaOblique,bold:StandardFonts.TimesRomanBoldItalic})[details?.signatureStyle]||StandardFonts.TimesRomanItalic);
+      let size=Math.min(28,r.height-4);
+      try{size=Math.min(size,(r.width-4)*size/Math.max(script.widthOfTextAtSize(val,size),1));}catch{assert(false,422,"Use a signature image for unsupported characters.");}
+      assert(size>=5,422,"Signature does not fit the field.");
+      pages[page].drawText(val,{x:r.x+2,y:r.y+(r.height-size)/2+1,size,font:script,color:rgb(.09,.16,.26)});continue;
     }
     const scale = Math.min(r.width / image.width, r.height / image.height);
     pages[page].drawImage(image, { x: r.x + (r.width-image.width*scale)/2,

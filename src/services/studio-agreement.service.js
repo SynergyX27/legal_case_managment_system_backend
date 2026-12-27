@@ -12,12 +12,14 @@ export function canReadCaseAgreements(u){
  return ["owner","manager","staff"].includes(u?.role)&&can(u,"files.view")&&can(u,"files.legal");
 }
 export function agreementVisibility(alias,officeParam,userParam){
- return `(${alias}.studio_envelope_id IS NULL OR ${officeParam}::boolean OR EXISTS (
+ return `(${alias}.studio_envelope_id IS NULL OR (${officeParam}::boolean AND EXISTS (
+ SELECT 1 FROM legalflow.studio_envelopes e JOIN legalflow.studio_workspaces w ON w.id=e.workspace_id
+ WHERE e.id=${alias}.studio_envelope_id AND (NOT w.restricted OR w.created_by=${userParam} OR EXISTS(SELECT 1 FROM legalflow.users uu WHERE uu.id=${userParam} AND uu.role='owner') OR EXISTS(SELECT 1 FROM legalflow.studio_workspace_members m WHERE m.workspace_id=w.id AND m.user_id=${userParam})))) OR EXISTS (
  SELECT 1 FROM legalflow.studio_signers ss WHERE ss.envelope_id=${alias}.studio_envelope_id AND ss.user_id=${userParam} AND ss.signed_at IS NOT NULL))`;
 }
 export async function requireCaseAgreementAccess(db,u,d){
- if(!d.studio_envelope_id||canReadCaseAgreements(u))return;
- assert((await db.query("SELECT 1 FROM legalflow.studio_signers WHERE envelope_id=$1 AND user_id=$2 AND signed_at IS NOT NULL",[d.studio_envelope_id,u.id])).rowCount,404,"Document not found");
+ if(!d.studio_envelope_id)return;
+ assert((await db.query("SELECT 1 FROM legalflow.studio_envelopes e JOIN legalflow.studio_workspaces w ON w.id=e.workspace_id WHERE e.id=$1 AND (($3::boolean AND (NOT w.restricted OR w.created_by=$2 OR $4::boolean OR EXISTS(SELECT 1 FROM legalflow.studio_workspace_members m WHERE m.workspace_id=w.id AND m.user_id=$2))) OR EXISTS(SELECT 1 FROM legalflow.studio_signers s WHERE s.envelope_id=e.id AND s.user_id=$2 AND s.signed_at IS NOT NULL))",[d.studio_envelope_id,u.id,canReadCaseAgreements(u),u.role==="owner"])).rowCount,404,"Document not found");
 }
 export async function ensureAgreementFolder(db,caseId){
  if(!caseId)return null;

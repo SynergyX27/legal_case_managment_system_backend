@@ -23,6 +23,8 @@ export async function completionCertificate(e,signers,events){
   doc.moveDown(.45).font("Bold").fontSize(11).fillColor("#172b45").text(s.position+". "+(s.signer_name||s.display_name));
   line("Recipient",s.email);line("First viewed",iso(s.viewed_at));line("Signed",iso(s.signed_at));line("Consent recorded",iso(s.consent_at));line("Access method",s.authentication_method||"Not recorded (legacy request)");
   if(s.initials)line("Initials",s.initials);
+  if(s.signed_ip)line("Network IP",s.signed_ip);
+  if(s.signed_agent)line("Browser / device (reported)",s.signed_agent);
   line("Assigned fields",s.field_names.join(", "));line("PDF hash after signing",s.signed_hash);
  }
  heading("Recorded activity through completion");
