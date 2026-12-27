@@ -23,6 +23,10 @@ try {
     "Run File_Manager_Database_Update.sql on the existing LegalFlow database before deploying this backend.",
   );
 }
+try {
+  await pool.query("SELECT studio_envelope_id FROM legalflow.documents LIMIT 1");
+  await pool.query("SELECT studio_agreements FROM legalflow.file_collections LIMIT 1");
+} catch { throw new Error("Automatic agreement archives require migration 053. Back up the database and run npm run migrate before starting this API."); }
 await pool.query("SELECT 1 FROM legalflow.mobile_sessions LIMIT 1");
 if (!(await pool.query("SELECT 1 FROM legalflow.migrations WHERE name='040_service_time_reference.sql'")).rowCount)
   throw new Error("Run npm run migrate for service attendance reference support before starting this API.");

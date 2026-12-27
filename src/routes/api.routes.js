@@ -132,6 +132,9 @@ const avatarUpload=multer({storage:multer.memoryStorage(),limits:{fileSize:5*102
 api.post("/profile/avatar",avatarUpload.single("file"),avatars.uploadAvatar);
 api.delete("/profile/avatar",avatars.removeAvatar);
 api.get("/profile/avatar/:id",avatars.getAvatar);
+api.get("/profile/agreements/:member",studio.profileAgreements);
+api.get("/profile/agreements/:member/:id/pdf",studio.profileAgreementPdf);
+api.get("/profile/agreements/:member/:id/certificate",studio.profileAgreementCertificate);
 api.use((req,res,next)=>{
  if(req.user.role==='crew' && !(/^\/file-manager\/cases\/[^/]+\/(collections|files)$/.test(req.path) && req.method==='GET') && !(req.path==='/file-manager/folders' && req.method==='GET') && !(/^\/crew-case-files\/[^/]+\/collections$/.test(req.path) && req.method==='POST') && !(req.path==='/documents' && req.method==='POST') && !(/^\/documents\/[^/]+\/(content|thumbnail)$/.test(req.path) && req.method==='GET') && !req.path.startsWith('/signing/inbox') && !req.path.startsWith('/taskboard') && !['/auth/profile','/auth/logout','/auth/password','/mobile/auth/me','/mobile/auth/logout','/workspace','/notifications/read'].includes(req.path)) return res.status(403).json({error:'Your crew account can access assigned work through Task Board. Ask the case manager for help with other records.'});
  next();

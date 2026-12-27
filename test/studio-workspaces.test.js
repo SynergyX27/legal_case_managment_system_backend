@@ -1,4 +1,5 @@
 import test from "node:test";
+import {readFile} from "node:fs/promises";
 import assert from "node:assert/strict";
 import { PGlite } from "@electric-sql/pglite";
 import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
@@ -15,7 +16,9 @@ test("studio permissions, optional links, persistent files, all-recipient delive
  try{
   await migrate();
   const create=(username,role)=>createUserRecord({name:username,email:username+"@test.invalid",username,password:"Test-password-12345",role},{role:"owner"});
-  const owner=await create("owner","owner"),manager=await create("manager","manager"),customer=await create("customer","customer");
+  const owner=await create("owner","owner"),manager=await create("manager","manager"),customer=await create("customer","customer"),crew={id:"crew-test"};
+  const {hashPassword}=await import("../src/services/password.service.js");
+  await pool.query("INSERT INTO legalflow.users(id,name,email,username,password_hash,role,status) VALUES($1,'Test Crew','crew@test.invalid','crew',$2,'crew','Active')",[crew.id,await hashPassword("Test-password-12345")]);
   server=createApp().listen(0,"127.0.0.1");await new Promise(r=>server.once("listening",r));
   const base="http://127.0.0.1:"+server.address().port+"/api",origin="http://localhost:8080";
   function client(){
@@ -47,6 +50,14 @@ test("studio permissions, optional links, persistent files, all-recipient delive
   const grant=await office("/permissions/manager","PUT",{permissions:{...role.permissions,"document_studio.manage":true},updatedAt:role.updated_at.toISOString()});assert.equal(grant.status,200,JSON.stringify(grant.data));
   assert.equal((await employee(root+"/workspaces")).status,200);
   const list=await employee(root+"/workspaces");assert.equal(list.data.workspaces.length,2);assert.equal(list.data.workspaces.find(w=>w.id===wid).clientId,customer.client_id);assert.equal(list.data.workspaces.find(w=>w.id===wid).caseNumber,"STUDIO-001");
+  const casePath="/file-manager/cases/studio-case";
+  const folders=await office(casePath+"/collections");assert.equal(folders.status,200);
+  const agreementFolder=folders.data.collections.find(c=>c.studio_agreements);
+  assert.equal(agreementFolder.name,"Agreements");assert.equal(agreementFolder.files,0);
+  assert.equal((await office(root+"/workspaces","POST",{name:"Second linked workspace",caseId:"studio-case"})).status,201);
+  assert.equal((await office(casePath+"/collections")).data.collections.filter(c=>c.studio_agreements).length,1);
+  const archivedFiles=()=>office(casePath+"/files?collectionId="+agreementFolder.id);
+  const ownAgreements=()=>office("/profile/agreements/me");
   const doc=await PDFDocument.create();
   for(let i=0;i<11;i++)doc.addPage([612,792]).drawText("Agreement page "+(i+1),{x:50,y:700,size:20});
   const page=doc.getPages()[10];
@@ -73,6 +84,8 @@ test("studio permissions, optional links, persistent files, all-recipient delive
   assert.equal((await external("/signing/inbox-v2/"+signerId)).status,404);
   assert.equal((await office("/signing/inbox-v2/"+signerId+"/complete","POST",payload)).status,200);
   assert.equal((await guest(route+"/complete","POST",payload,first)).status,409);
+  assert.deepEqual((await archivedFiles()).data.files,[]);
+  assert.deepEqual((await ownAgreements()).data.agreements,[]);
   // Simulate the exact previous-release pending state after the first signer.
   const legacy=await PDFDocument.load(bytes), oldField=legacy.getForm().getField("OwnerSignature");
   const oldImage=await legacy.embedPng(png());
@@ -92,6 +105,30 @@ test("studio permissions, optional links, persistent files, all-recipient delive
   assert.equal(digest(stored),digest(old),"preview does not rewrite the signed artifact");
   assert.equal((await guest(route+"/complete","POST",payload,second)).status,200);
   const result=await employee(root+"/envelopes/"+req.data.id+"/pdf");assert.equal(result.status,200);
+  const archived=(await archivedFiles()).data.files;
+  assert.equal(archived.length,1);assert.equal(archived[0].studioAgreement,true);
+  const archiveId=archived[0].id,archiveUrl="/documents/"+archiveId+"/content";
+  assert.equal((await office(casePath+"/collections")).data.collections.find(c=>c.studio_agreements).files,1);
+  assert.equal(digest(Buffer.from((await office(archiveUrl)).data)),digest(Buffer.from(result.data)));
+  const range=await office(archiveUrl,"GET",undefined,{Range:"bytes=0-7"});
+  assert.equal(range.status,206);assert.deepEqual(Buffer.from(range.data),Buffer.from(result.data).subarray(0,8));
+  assert.equal((await guest(archiveUrl)).status,401);
+  assert.equal((await external(archiveUrl)).status,404);
+  assert.equal((await external(casePath+"/files?collectionId="+agreementFolder.id)).data.files.length,0);
+  assert.equal((await external(casePath+"/collections")).data.collections.some(c=>c.studio_agreements),false);
+  const workspaceOwner=await office("/workspace"),workspaceExternal=await external("/workspace");
+  assert.equal(workspaceOwner.status,200);assert.equal(workspaceExternal.status,200);
+  assert.ok(JSON.stringify(workspaceOwner.data).includes(archiveId));
+  assert.ok(!JSON.stringify(workspaceExternal.data).includes(archiveId));
+  assert.equal((await ownAgreements()).data.agreements[0].id,req.data.id);
+  assert.equal((await employee("/profile/agreements/"+owner.id)).data.agreements[0].id,req.data.id);
+  assert.equal((await external("/profile/agreements/"+owner.id)).status,403);
+  assert.equal((await external("/profile/agreements/me")).data.agreements.length,0);
+  assert.equal((await external("/profile/agreements/me/"+req.data.id+"/pdf")).status,404);
+  assert.equal(digest(Buffer.from((await office("/profile/agreements/me/"+req.data.id+"/pdf")).data)),digest(Buffer.from(result.data)));
+  assert.equal((await office("/profile/agreements/me/"+req.data.id+"/certificate")).status,200);
+  assert.equal((await office("/file-manager/files","PATCH",{files:[{id:archiveId,updatedAt:archived[0].updatedAt}],action:"rename",name:"changed.pdf"})).status,409);
+  assert.equal((await office("/documents/"+archiveId,"DELETE")).status,409);
   const final=await PDFDocument.load(result.data);assert.equal(final.getForm().getFields().length,0);assert.equal(final.getPageCount(),11);
   assert.equal((await pool.query("SELECT signed_hash FROM legalflow.studio_signers WHERE id=$1",[signerId])).rows[0].signed_hash,digest(old),"first signature audit hash remains intact");
   const detail=await office(root+"/workspaces/"+wid);
@@ -165,9 +202,38 @@ test("studio permissions, optional links, persistent files, all-recipient delive
   assert.equal((await office(root+"/templates/"+saved.data.id,"DELETE")).status,200);
   assert.equal((await office(root+"/templates/"+saved.data.id)).status,404);
   assert.equal((await guest(route+"/pdf","GET",undefined,bHeader)).status,200,"deleting template does not modify completed document");
+  // A crew member signs an agreement with no case. File it only in their profile.
+  const crewReq=await office(root+"/send","POST",form({workspaceId:empty.data.id,title:"Crew agreement.pdf",ordered:true,signers:[{userId:crew.id,fields:["OwnerSignature","ClientSignature"]}]}));
+  assert.equal(crewReq.status,201,JSON.stringify(crewReq.data));
+  const crewHeader={"X-Signing-Token":tokenFor("crew@test.invalid")};
+  assert.equal((await office("/profile/agreements/"+crew.id)).data.agreements.length,0);
+  assert.equal((await guest(route+"/complete","POST",payload,crewHeader)).status,200);
+  const crewList=await office("/profile/agreements/"+crew.id);
+  assert.equal(crewList.data.agreements[0].id,crewReq.data.id);
+  assert.equal(crewList.data.agreements[0].caseNumber,null);
+  assert.equal((await office("/profile/agreements/"+crew.id+"/"+crewReq.data.id+"/pdf")).status,200);
+  const native=client(),nativeLogin=await native("/mobile/auth/login","POST",{identity:"crew",password:"Test-password-12345"});
+  assert.equal(nativeLogin.status,200,JSON.stringify(nativeLogin.data));
+  const auth={Authorization:"Bearer "+nativeLogin.data.token};
+  assert.equal((await native("/profile/agreements/me","GET",undefined,auth)).data.agreements[0].id,crewReq.data.id);
+  assert.equal((await native("/profile/agreements/"+owner.id,"GET",undefined,auth)).status,403);
+  assert.equal((await native("/profile/agreements/me/"+crewReq.data.id+"/pdf","GET",undefined,auth)).status,200);
+  assert.equal((await archivedFiles()).data.files.length,2);
+  // Re-execute the migration's backfill against actual already-completed records.
+  await pool.query("DELETE FROM legalflow.documents WHERE studio_envelope_id IS NOT NULL");
+  await pool.query("UPDATE legalflow.file_collections SET studio_agreements=false WHERE id=$1",[agreementFolder.id]);
+  const migration=await readFile(new URL("../migrations/053_studio_agreement_archives.sql",import.meta.url),"utf8");
+  const backfill=migration.slice(migration.indexOf("-- Adopt an existing"));
+  await pool.query(backfill);await pool.query(backfill);
+  const restored=(await archivedFiles()).data.files;
+  assert.equal(restored.length,2);assert.ok(restored.some(d=>d.id===archiveId));
+  assert.equal((await office(casePath+"/collections")).data.collections.filter(c=>c.studio_agreements).length,1);
+  assert.equal(digest(Buffer.from((await office(archiveUrl)).data)),digest(Buffer.from(result.data)));
+  assert.equal((await office("/profile/agreements/"+crew.id)).data.agreements.length,1);
   const updatedRole=(await pool.query("SELECT permissions,updated_at FROM legalflow.role_permissions WHERE role='manager'")).rows[0];
   const revoke=await office("/permissions/manager","PUT",{permissions:{...updatedRole.permissions,"document_studio.manage":false},updatedAt:updatedRole.updated_at.toISOString()});assert.equal(revoke.status,200);
   assert.equal((await employee(root+"/workspaces/"+wid)).status,403);
+  assert.equal((await employee("/profile/agreements/"+owner.id)).status,403);
  }finally{
   if(server)await new Promise(r=>server.close(r));await pool.end();await socket.stop();await db.close();
  }

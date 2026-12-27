@@ -48,6 +48,7 @@ export async function emailAttachments(db, caseId, ids) {
       422,
       "Select case documents up to 5 MB each in a supported email format",
     );
+    assert(!d.studio_envelope_id,422,"Completed agreements must be shared through their private signing or profile links, not case email attachments.");
     total += Number(d.bytes);
     assert(
       total <= 10 * 1024 * 1024,

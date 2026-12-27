@@ -1,3 +1,4 @@
+import {agreementVisibility,canReadCaseAgreements} from "../services/studio-agreement.service.js";
 import { redactCase } from "../services/role-data.js";
 import { findUser } from "./user.model.js";
 import { withCaseBalances } from "../services/case-balance.service.js";
@@ -11,8 +12,8 @@ export async function workspace(u) {
     pool,
     (
       await pool.query(
-        `SELECT c.*,(SELECT count(*)::int FROM legalflow.documents d WHERE d.case_id=c.id AND d.state='ready' ${u.role === "customer" ? "AND d.approval='approved'" : ""}) AS attachment_count FROM legalflow.cases c WHERE ${scope.sql} ORDER BY created_at DESC`,
-        scope.values,
+        `SELECT c.*,(SELECT count(*)::int FROM legalflow.documents d WHERE d.case_id=c.id AND d.state='ready' ${u.role === "customer" ? "AND d.approval='approved'" : ""} AND ${agreementVisibility("d","$"+(scope.values.length+1),"$"+(scope.values.length+2))}) AS attachment_count FROM legalflow.cases c WHERE ${scope.sql} ORDER BY created_at DESC`,
+        [...scope.values,canReadCaseAgreements(u),u.id],
       )
     ).rows,
   );
@@ -88,8 +89,8 @@ export async function workspace(u) {
         )
       : Promise.resolve({ rows: [] }),
     pool.query(
-      "SELECT d.*,u.name AS uploader,(SELECT section FROM legalflow.file_collections WHERE id=d.collection_id) AS collection_section FROM ((SELECT * FROM legalflow.documents WHERE state='ready' AND ($3::boolean OR approval='approved') AND case_id=ANY($1::text[]) ORDER BY created_at DESC,id LIMIT 1000) UNION ALL (SELECT * FROM legalflow.documents WHERE state='ready' AND case_id IS NULL AND $2::boolean)) d JOIN legalflow.users u ON u.id=d.uploaded_by",
-      [ids, can(u, "company.manage"), u.role !== "customer"],
+      `SELECT d.*,u.name AS uploader,(SELECT section FROM legalflow.file_collections WHERE id=d.collection_id) AS collection_section FROM ((SELECT dc.* FROM legalflow.documents dc WHERE state='ready' AND ${agreementVisibility('dc','$4','$5')} AND ($3::boolean OR approval='approved') AND case_id=ANY($1::text[]) ORDER BY created_at DESC,id LIMIT 1000) UNION ALL (SELECT * FROM legalflow.documents WHERE state='ready' AND case_id IS NULL AND $2::boolean)) d JOIN legalflow.users u ON u.id=d.uploaded_by`,
+      [ids, can(u, "company.manage"), u.role !== "customer",canReadCaseAgreements(u),u.id],
     ),
     u.role !== "customer"
       ? pool.query(
@@ -285,6 +286,7 @@ export async function workspace(u) {
 export function documentView(d) {
   return {
     id: d.id,
+    studioAgreement:!!d.studio_envelope_id,
     caseId: d.case_id,
     name: d.name,
     type: d.kind,

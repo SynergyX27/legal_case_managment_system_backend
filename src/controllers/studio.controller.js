@@ -6,6 +6,7 @@ import { can, permit, caseScope } from "../services/access.service.js";
 import { audit } from "../models/audit.model.js";
 import { assert } from "../utils/errors.js";
 import { studioEvent,enqueueStudioMail,inviteStudioSigner } from "../services/studio-notifications.service.js";
+import {ensureAgreementFolder,archiveCompletedAgreement,canManageAgreements,readCompletedAgreement} from "../services/studio-agreement.service.js";
 import {completionCertificate} from "../services/studio-certificate.service.js";
 import { digest, signingFields, signaturePng, completePdf, preparePendingPdf } from "../services/signing-pdf.service.js";
 import { PDFDocument } from "pdf-lib";
@@ -67,6 +68,7 @@ export async function createWorkspace(req,res) {
       assert(c,422,"Select an accessible client.");
     }
     await db.query("INSERT INTO legalflow.studio_workspaces(id,name,client_id,case_id,created_by) VALUES($1,$2,$3,$4,$5)",[wid,data.name,clientId,caseId,req.user.id]);
+    if(caseId)await ensureAgreementFolder(db,caseId);
     await audit(db,req.user,"studio.workspace.created",wid);
   });
   res.status(201).json({id:wid});
@@ -257,6 +259,7 @@ async function finish(req,res,account){
     if(done){
       await audit(db,req.user||null,"studio.envelope.completed",e.id);
       await studioEvent(db,e.id,null,"completed");
+      await archiveCompletedAgreement(db,e.id);
       if(e.notify_complete)for(const signer of all)await enqueueStudioMail(db,e.id,signer.id,"completed");
     }else if(e.ordered){
       const next=all.find(p=>p.id!==s.id&&!p.signed_at);
@@ -367,3 +370,30 @@ export async function deleteTemplate(req,res){
  });
  res.json({ok:true});
 }
+
+function agreementProfileMember(req){
+ const member=req.params.member==="me"?req.user.id:id.parse(req.params.member);
+ assert(member===req.user.id||canManageAgreements(req.user),403,"Private agreement access required.");
+ return member;
+}
+export async function profileAgreements(req,res){
+ const member=agreementProfileMember(req);
+ const rows=(await pool.query(`SELECT e.id,e.title,e.completed_at AS "completedAt",w.name AS "workspaceName",c.number AS "caseNumber",
+ octet_length(e.working_pdf) AS bytes FROM legalflow.studio_envelopes e
+ JOIN legalflow.studio_workspaces w ON w.id=e.workspace_id LEFT JOIN legalflow.cases c ON c.id=w.case_id
+ WHERE e.status='completed' AND EXISTS(SELECT 1 FROM legalflow.studio_signers s WHERE s.envelope_id=e.id AND s.user_id=$1 AND s.signed_at IS NOT NULL)
+ ORDER BY e.completed_at DESC,e.id`,[member])).rows;
+ res.set("Cache-Control","private, no-store").json({agreements:rows});
+}
+async function profileAgreement(req,res,certificate){
+ const member=agreementProfileMember(req);
+ assert((await pool.query(`SELECT 1 FROM legalflow.studio_signers s JOIN legalflow.studio_envelopes e ON e.id=s.envelope_id
+ WHERE s.user_id=$1 AND s.envelope_id=$2 AND s.signed_at IS NOT NULL AND e.status='completed'`,[member,req.params.id])).rowCount,404,"Agreement not found for this profile.");
+ const e=await readCompletedAgreement(pool,req.params.id);
+ if(certificate){
+  const all=(await pool.query("SELECT * FROM legalflow.studio_signers WHERE envelope_id=$1 ORDER BY position",[e.id])).rows;
+  sendFile(res,await completionCertificate(e,all,await eventHistory(pool,e,all,true)),"application/pdf",e.title+" - certificate.pdf");
+ }else sendFile(res,e.working_pdf,"application/pdf",e.title.replace(/\.pdf$/i,"")+" - signed.pdf");
+}
+export const profileAgreementPdf=(req,res)=>profileAgreement(req,res,false);
+export const profileAgreementCertificate=(req,res)=>profileAgreement(req,res,true);

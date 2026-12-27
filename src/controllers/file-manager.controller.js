@@ -1,3 +1,4 @@
+import {agreementVisibility,canReadCaseAgreements} from "../services/studio-agreement.service.js";
 import { caseFileAccess, collectionInCase } from "../services/crew-case-files.js";
 import {
   collectionAccess,
@@ -25,10 +26,10 @@ export async function folders(req, res) {
   const v = page.parse(req.query),
     scope = caseScope(req.user),
     n = scope.values.length;
-  const args = [...scope.values, v.q, req.user.role === "customer", v.offset];
+  const args = [...scope.values, v.q, req.user.role === "customer", v.offset,canReadCaseAgreements(req.user),req.user.id];
   const rows = (
     await pool.query(
-      `SELECT c.id,c.number,c.data->>'residentName' AS tenant,c.data->>'residentAddress' AS address,c.data->>'community' AS community,(SELECT count(*)::int FROM legalflow.documents d WHERE d.case_id=c.id AND d.state='ready' AND (NOT $${n + 2}::boolean OR d.approval='approved')) AS files FROM legalflow.cases c WHERE (${scope.sql}) AND strpos(lower(concat_ws(' ',c.number,c.data->>'refId',c.data->>'residentName',c.data->>'residentAddress',c.data->>'community')),lower($${n + 1}))>0 ORDER BY c.created_at DESC,c.id LIMIT 31 OFFSET $${n + 3}`,
+      `SELECT c.id,c.number,c.data->>'residentName' AS tenant,c.data->>'residentAddress' AS address,c.data->>'community' AS community,(SELECT count(*)::int FROM legalflow.documents d WHERE d.case_id=c.id AND d.state='ready' AND (NOT $${n + 2}::boolean OR d.approval='approved') AND ${agreementVisibility('d','$'+(n+4),'$'+(n+5))}) AS files FROM legalflow.cases c WHERE (${scope.sql}) AND strpos(lower(concat_ws(' ',c.number,c.data->>'refId',c.data->>'residentName',c.data->>'residentAddress',c.data->>'community')),lower($${n + 1}))>0 ORDER BY c.created_at DESC,c.id LIMIT 31 OFFSET $${n + 3}`,
       args,
     )
   ).rows;
@@ -38,8 +39,8 @@ export async function collections(req, res) {
   const c = await caseFileAccess(req.user, req.params.id, pool);
   const rows = (
     await pool.query(
-      "SELECT f.*,(SELECT count(*)::int FROM legalflow.documents d WHERE d.case_id=$1 AND d.collection_id=f.id AND d.state='ready' AND ($2::boolean OR d.approval='approved' OR d.uploaded_by=$3)) AS files,(SELECT count(*)::int FROM legalflow.documents d WHERE d.case_id=$1 AND d.collection_id=f.id AND d.state='ready' AND d.approval='pending' AND ($2::boolean OR d.uploaded_by=$3)) AS pending FROM legalflow.file_collections f WHERE f.case_id IS NULL OR f.case_id=$1 ORDER BY f.section,f.position,f.name",
-      [c.id, !["customer","crew"].includes(req.user.role), req.user.role === "crew" ? req.user.id : ""],
+      `SELECT f.*,(SELECT count(*)::int FROM legalflow.documents d WHERE d.case_id=$1 AND d.collection_id=f.id AND d.state='ready' AND ($2::boolean OR d.approval='approved' OR d.uploaded_by=$3) AND ${agreementVisibility('d','$4','$5')}) AS files,(SELECT count(*)::int FROM legalflow.documents d WHERE d.case_id=$1 AND d.collection_id=f.id AND d.state='ready' AND d.approval='pending' AND ($2::boolean OR d.uploaded_by=$3)) AS pending FROM legalflow.file_collections f WHERE f.case_id IS NULL OR f.case_id=$1 ORDER BY f.section,f.position,f.name`,
+      [c.id, !["customer","crew"].includes(req.user.role), req.user.role === "crew" ? req.user.id : "",canReadCaseAgreements(req.user),req.user.id],
     )
   ).rows;
   res.json({
@@ -51,9 +52,10 @@ export async function collections(req, res) {
     },
     collections: rows.filter(
       (f) =>
-        req.user.role === "crew" || !req.user.role_profile ||
+        (!f.studio_agreements || canReadCaseAgreements(req.user) || f.files>0) &&
+        (req.user.role === "crew" || !req.user.role_profile ||
         can(req.user, "files.legal") ||
-        f.section === "visuals",
+        f.section === "visuals"),
     ),
   });
 }
@@ -70,7 +72,7 @@ export async function files(req, res) {
     .parse(req.query);
   const rows = (
     await pool.query(
-      "SELECT d.*,u.name AS uploader FROM legalflow.documents d JOIN legalflow.users u ON u.id=d.uploaded_by WHERE d.case_id=$1 AND d.state='ready' AND ($2='' OR d.collection_id=$2) AND ($3::boolean OR d.approval='approved' OR d.uploaded_by=$10) AND strpos(lower(d.name),lower($4))>0 AND ($5='' OR d.approval=$5) AND ($7='' OR d.kind=$7) AND ($8::boolean OR EXISTS (SELECT 1 FROM legalflow.file_collections f WHERE f.id=d.collection_id AND f.section='visuals')) ORDER BY d.created_at DESC,d.id LIMIT $9 OFFSET $6",
+      `SELECT d.*,u.name AS uploader FROM legalflow.documents d JOIN legalflow.users u ON u.id=d.uploaded_by WHERE d.case_id=$1 AND d.state='ready' AND ($2='' OR d.collection_id=$2) AND ($3::boolean OR d.approval='approved' OR d.uploaded_by=$10) AND strpos(lower(d.name),lower($4))>0 AND ($5='' OR d.approval=$5) AND ($7='' OR d.kind=$7) AND ($8::boolean OR EXISTS (SELECT 1 FROM legalflow.file_collections f WHERE f.id=d.collection_id AND f.section='visuals')) AND ${agreementVisibility('d','$11','$12')} ORDER BY d.created_at DESC,d.id LIMIT $9 OFFSET $6`,
       [
         req.params.id,
         v.collectionId,
@@ -81,7 +83,7 @@ export async function files(req, res) {
         v.kind,
         req.user.role === "crew" || !req.user.role_profile || can(req.user, "files.legal"),
         v.pageSize + 1,
-        req.user.role === "crew" ? req.user.id : "",
+        req.user.role === "crew" ? req.user.id : "",canReadCaseAgreements(req.user),req.user.id,
       ],
     )
   ).rows;
@@ -199,12 +201,13 @@ export async function updateFiles(req, res) {
       ).rows[0];
       assert(d?.case_id && d.state === "ready", 404, "Case file not found");
       await accessibleCase(req.user, d.case_id, db, { write: true });
+      assert(!d.studio_envelope_id,409,"Completed agreements are read-only.");
       assert(
         new Date(file.updatedAt).getTime() === d.updated_at.getTime(),
         409,
         "A file changed. Refresh the folder before trying again",
       );
-      if (v.action === "move") await collectionInCase(db,v.collectionId,d.case_id);
+      if (v.action === "move") {const destination=await collectionInCase(db,v.collectionId,d.case_id);assert(!destination.studio_agreements,409,"Agreements are filed automatically after signing.");}
       await collectionAccess(req.user, d.collection_id, db);
       if (v.action === "move")
         await collectionAccess(req.user, v.collectionId, db);
@@ -310,6 +313,7 @@ export async function crewCollection(req,res) {
   const id=randomUUID();
   await transaction(async db=>{
     await caseFileAccess(req.user,req.params.id,db);
+    if(v.name.toLowerCase()==="agreements"&&v.section==="docs")assert(!(await db.query("SELECT 1 FROM legalflow.file_collections WHERE case_id=$1 AND studio_agreements",[req.params.id])).rowCount,409,"This case already has an automatic Agreements folder.");
     await db.query("INSERT INTO legalflow.file_collections(id,name,section,case_id,position) VALUES($1,$2,$3,$4,100)",[id,v.name,v.section,req.params.id]);
     await audit(db,req.user,"file.collection.created",id);
   });

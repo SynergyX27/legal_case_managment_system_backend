@@ -1,3 +1,4 @@
+import {requireCaseAgreementAccess,readCompletedAgreement} from "../services/studio-agreement.service.js";
 import { caseFileAccess, collectionInCase } from "../services/crew-case-files.js";
 import { createThumbnailCache } from "../services/thumbnail-cache.js";
 import {
@@ -40,6 +41,7 @@ export async function authorizeDocument(u, id, write = false, db = pool) {
     "Document not found",
   );
   if (d.case_id) {
+    if (d.studio_envelope_id){await requireCaseAgreementAccess(db,u,d);assert(!write,409,"Completed agreements are read-only.");}
     if (u.role === "crew") assert(!write && (d.approval === "approved" || d.uploaded_by === u.id),404,"Document not found");
     await collectionAccess(u, d.collection_id, db);
     if (write) fileEditAccess(u, d);
@@ -149,6 +151,7 @@ export async function upload(req, res) {
     )
   ).rows[0];
   if (existing) {
+    assert(!existing.studio_envelope_id,409,"Completed agreements are read-only.");
     assert(
       existing.uploaded_by === req.user.id &&
         existing.case_id === caseId &&
@@ -167,7 +170,7 @@ export async function upload(req, res) {
       await collectionAccess(req.user, existing.collection_id, pool);
     if (existing.state === "ready") return res.json(documentView(existing));
   }
-  if (collectionId) await collectionInCase(pool, collectionId, caseId);
+  if (collectionId) {const collection=await collectionInCase(pool, collectionId, caseId);assert(!collection.studio_agreements,409,"Agreements are filed automatically after signing.");}
   if (collectionId)
     assert(
       (
@@ -370,6 +373,22 @@ export async function content(req, res) {
   assert(d.state === "ready", 409, "This document is not available");
   const range = req.headers.range;
   assert(!range || /^bytes=\d*-\d*$/.test(range), 416, "Unsupported range");
+  if(d.studio_envelope_id){
+    const e=await readCompletedAgreement(pool,d.studio_envelope_id),buffer=e.working_pdf;
+    let start=0,end=buffer.length-1;
+    if(range){
+      const [a,b]=range.slice(6).split("-");
+      if(!a&&!b)return res.status(416).set("Content-Range","bytes */"+buffer.length).end();
+      if(!a){const suffix=Number(b);start=Math.max(0,buffer.length-suffix);}
+      else {start=Number(a);if(b)end=Math.min(end,Number(b));}
+      if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||start>end||start>=buffer.length)return res.status(416).set("Content-Range","bytes */"+buffer.length).end();
+      res.status(206).set("Content-Range",`bytes ${start}-${end}/${buffer.length}`);
+    }
+    res.set("Accept-Ranges","bytes").set("Content-Type","application/pdf").set("Content-Length",String(end-start+1))
+      .set("Content-Disposition",`${req.query.download==="1"?"attachment":"inline"}; filename="agreement.pdf"; filename*=UTF-8''${encodeURIComponent(d.name).replace(/['()]/g,c=>"%"+c.charCodeAt(0).toString(16))}`)
+      .set("Content-Security-Policy","default-src 'none'; sandbox").set("Cache-Control","private, no-store").set("X-Content-Type-Options","nosniff");
+    return res.end(buffer.subarray(start,end+1));
+  }
   const remote = await dropbox.downloadResponse(d.dropbox_path, range);
   if (remote.status === 416) {
     res.status(416).set("Content-Range", `bytes */${d.bytes}`).end();
