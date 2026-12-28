@@ -16,6 +16,7 @@ const schema = z.object({
   TWILIO_AUTH_TOKEN: z.string().default(""),
   TWILIO_MESSAGING_SERVICE_SID: z.string().trim().default(""),
   TWILIO_FROM_NUMBER: z.string().trim().default(""),
+  TWILIO_INCOMING_WEBHOOK_URL: z.string().trim().default(""),
   IMAP_ENABLED: z
     .enum(["true", "false"])
     .default("false")
@@ -116,4 +117,17 @@ if(env.TWILIO_SMS_ENABLED){
   : /^\+1[2-9]\d{2}[2-9]\d{6}$/.test(env.TWILIO_FROM_NUMBER);
  if(!/^AC[0-9a-f]{32}$/i.test(env.TWILIO_ACCOUNT_SID)||!credentials||!sender)
   throw new Error("Enabled Twilio SMS requires a valid account SID, API key credentials or auth token, and a messaging service SID or US-format SMS sender number");
+}
+
+if (env.TWILIO_INCOMING_WEBHOOK_URL) {
+  let incomingUrl;
+  try { incomingUrl = new URL(env.TWILIO_INCOMING_WEBHOOK_URL); }
+  catch { throw new Error("TWILIO_INCOMING_WEBHOOK_URL must be an absolute HTTPS URL"); }
+  const expectedPath = "/api/twilio/sms/incoming";
+  if (incomingUrl.protocol !== "https:" || incomingUrl.username || incomingUrl.password ||
+      incomingUrl.pathname !== expectedPath || incomingUrl.search || incomingUrl.hash ||
+      env.TWILIO_INCOMING_WEBHOOK_URL !== incomingUrl.origin + expectedPath)
+    throw new Error("TWILIO_INCOMING_WEBHOOK_URL must be a canonical HTTPS URL ending in /api/twilio/sms/incoming, without query or fragment");
+  if (!/^AC[0-9a-f]{32}$/i.test(env.TWILIO_ACCOUNT_SID) || !env.TWILIO_AUTH_TOKEN)
+    throw new Error("Incoming Twilio SMS requires the Account SID and actual Account Auth Token, even when sending uses an API key");
 }

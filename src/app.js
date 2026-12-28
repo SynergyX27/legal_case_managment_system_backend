@@ -11,6 +11,7 @@ import { pool } from "./config/database.js";
 import { api } from "./routes/api.routes.js";
 import { webhook as stripeWebhook } from "./controllers/payments.controller.js";
 import { errorHandler } from "./utils/errors.js";
+import { TWILIO_INCOMING_SMS_PATH, createTwilioIncomingSmsHandler } from "./services/twilio-incoming-webhook.service.js";
 export function createApp() {
   const app = express();
   app.disable("x-powered-by");
@@ -79,6 +80,18 @@ export function createApp() {
     express.raw({ type: "application/json", limit: "1mb" }),
     stripeWebhook,
   );
+  // Provider-authenticated webhook; no browser session or CSRF is required.
+  // Parse only form-encoded messages, after the existing API rate limit.
+  app.post(
+    TWILIO_INCOMING_SMS_PATH,
+    express.text({ type: "application/x-www-form-urlencoded", limit: "64kb" }),
+    createTwilioIncomingSmsHandler({
+      webhookUrl: env.TWILIO_INCOMING_WEBHOOK_URL,
+      accountSid: env.TWILIO_ACCOUNT_SID,
+      authToken: env.TWILIO_AUTH_TOKEN,
+    }),
+  );
+  app.all(TWILIO_INCOMING_SMS_PATH, (req, res) => res.set("Allow", "POST").status(405).end());
   app.use("/api/cases/import/commit", express.json({ limit: "10mb" }));
   app.use("/api", express.json({ limit: "1mb" }));
   const Store = PgStore(session);
