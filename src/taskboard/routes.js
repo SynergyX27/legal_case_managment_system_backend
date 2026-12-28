@@ -1,3 +1,4 @@
+import { onsiteDutyDefinitions, onsiteDutyKind, onsiteDutyMembers, syncOnsiteDuties, pendingOnsiteDuties, openForOnsiteDuties, requireOnsiteDutyAccess, requireOnsiteDutiesComplete, validOnsiteMime } from "./onsite-duties.js";
 import {assignOnboarding} from "../controllers/onboarding.controller.js";
 import {requireElapsedAttendance} from "./attendance-approval.js";
 import {dayOverlapPredicate,dayOverlapDetails} from "./attendance-overlaps.js";
@@ -114,6 +115,7 @@ const jobSchema = z.object({
       message: "Work item IDs must be unique.",
     }).optional(),
   dutyMembers: z.record(propertyTask, z.string().nullable()).optional(),
+  onsiteDutyMembers: onsiteDutyMembers.optional(),
   version: z.number().int().optional(),
 });
 const scope = (u, alias = "c") =>
@@ -182,7 +184,7 @@ taskboard.use((req, res, next) => {
   assert(req.user.role!=='manager'||(can(req.user,'cases.details') || attendanceDelegate(req.user) || can(req.user,'taskboard.create') || can(req.user,'taskboard.edit')),403,'Ask the owner to enable case-detail access before using Task Board.');
   const crewAccountRoute = (req.method === "POST" && /^\/crew\/[^/]+\/start-onboarding$/.test(req.path)) || (req.path === "/crew" && req.method === "POST") || (/^\/crew\/[^/]+$/.test(req.path) && ["PATCH", "DELETE"].includes(req.method));
   const serviceAction = (req.method==="POST" && (req.path==="/assignments" || /^\/assignments\/from-cases(?:\/preview)?$/.test(req.path))) ? "taskboard.create" :
-    req.method==="PUT" && /^\/assignments\/[^/]+$/.test(req.path) ? "taskboard.edit" : null;
+    (req.method==="PUT" && /^\/assignments\/[^/]+$/.test(req.path)) || (req.method==="POST" && /^\/assignments\/[^/]+\/onsite-duties\/[^/]+\/assign$/.test(req.path)) ? "taskboard.edit" : null;
   if(serviceAction && ["owner","manager"].includes(req.user.role)) assert(can(req.user,serviceAction),403,"Service assignment permission required.");
   const locationLookup=req.method==="POST" && req.path==="/service-location/geocode" &&
     (can(req.user,"taskboard.create") || can(req.user,"taskboard.edit"));
@@ -317,7 +319,7 @@ taskboard.get("/state", async (req, res) => {
   ).rows;
   const files = (
     await pool.query(
-      "SELECT id,assignment_id,profile_id,document_id,name,mime,bytes,uploaded_by,at,work_item_id,photo_phase FROM legalflow.task_files WHERE state='ready' AND (assignment_id=ANY($1::text[]) OR profile_id=ANY($2::text[])) ORDER BY at DESC LIMIT 500",
+      "SELECT id,assignment_id,profile_id,document_id,name,mime,bytes,uploaded_by,at,work_item_id,photo_phase,onsite_duty_kind FROM legalflow.task_files WHERE state='ready' AND (assignment_id=ANY($1::text[]) OR profile_id=ANY($2::text[])) ORDER BY at DESC LIMIT 500",
       [
         jobIds,
         people
@@ -357,9 +359,11 @@ taskboard.get("/state", async (req, res) => {
   }))).filter(Boolean) : [];
   res.json({
     assignableOffice,
-    jobs: jobs.map(({ data: { onsiteTimes, duties, chatGrants, ...jobData }, ...j }) => ({
+    jobs: jobs.map(({ data: { onsiteTimes, duties, onsiteDuties, chatGrants, ...jobData }, ...j }) => ({
       ...jobData,
       duties: office(u) || jobData.leadId===u.id ? duties : Object.fromEntries(Object.entries(duties??{}).filter(([,d])=>d.member===u.id)),
+      onsiteDuties: onsiteDuties ? Object.fromEntries(Object.entries(onsiteDuties).filter(([,d])=>office(u)||jobData.leadId===u.id||d.member===u.id)) : undefined,
+      onsiteDutyProgress: onsiteDuties ? {completed:Object.keys(onsiteDutyDefinitions).length-pendingOnsiteDuties(onsiteDuties).length,total:Object.keys(onsiteDutyDefinitions).length} : undefined,
       chatGrants: office(u)?chatGrants:undefined,
       crewNames: office(u) || jobData.leadId===u.id ? j.crew_names : undefined,
       onsiteTimes: office(u) ? onsiteTimes : onsiteTimes?.[u.id] ? { [u.id]: onsiteTimes[u.id] } : {},
@@ -682,7 +686,13 @@ async function saveJob(req, key) {
     const attendanceManagerId = v.attendanceManagerId || c.manager_id;
     const approver = await db.query("SELECT 1 FROM legalflow.users WHERE id=$1 AND role IN ('owner','manager') AND status='Active' AND deleted_at IS NULL", [attendanceManagerId]);
     assert(approver.rowCount, 422, "Select an active attendance manager for this service.");
-    const { caseId, crew, version, dutyMembers, ...data } = v;
+    const { caseId, crew, version, dutyMembers, onsiteDutyMembers: onsiteOverrides, ...data } = v;
+    if (!old || old.data.onsiteDuties || openForOnsiteDuties(data)) {
+      data.onsiteDuties = syncOnsiteDuties(old?.data.onsiteDuties,crew,data.leadId,onsiteOverrides);
+      if (data.status === "Completed") requireOnsiteDutiesComplete(data.onsiteDuties);
+    } else if (data.status === "Completed" && old.data.status !== "Completed") {
+      requireOnsiteDutiesComplete(undefined);
+    }
     if (dutyMembers) {
       let duties = {...old?.data.duties};
       const previous = {...duties};
@@ -826,6 +836,44 @@ taskboard.post("/assignments/:id/onsite-time", async (req, res) => {
   res.json({ times });
 });
 
+taskboard.post("/assignments/:id/onsite-duties/:kind/assign", async (req,res) => {
+  const kind=onsiteDutyKind.parse(req.params.kind);
+  const {member,version}=z.object({member:str.nullable(),version:z.number().int()}).parse(req.body);
+  assert(office(req.user) && can(req.user,"taskboard.edit"),403,"Service assignment permission required.");
+  await transaction(async db=>{
+    const job=await assignment(db,req.user,req.params.id,true);
+    assert(openForOnsiteDuties(job.data),409,"This assignment is closed.");
+    assert(job.data.onsiteDuties && job.version===version,409,"Assignment changed. Refresh before reassigning.");
+    if(member) {
+      const account=await findUser(member,db);
+      assert(account?.status==="Active" && job.crew.includes(member),422,"Choose an active assigned team member.");
+    }
+    const next=syncOnsiteDuties(job.data.onsiteDuties,job.crew,job.data.leadId,{[kind]:member});
+    await db.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,'{onsiteDuties}',$2::jsonb),version=version+1,updated_at=now() WHERE id=$1",[job.id,JSON.stringify(next)]);
+    await audit(db,req.user,job.id,"Onsite duty assignment: "+kind,job.data.onsiteDuties[kind],next[kind]);
+  });
+  res.json({ok:true});
+});
+taskboard.post("/assignments/:id/onsite-duties/:kind/complete", async (req,res) => {
+  const kind=onsiteDutyKind.parse(req.params.kind);
+  const result=await transaction(async db=>{
+    const job=await assignment(db,req.user,req.params.id);
+    const duty=requireOnsiteDutyAccess(job,req.user,kind);
+    if(req.user.role==="crew") await requireAssignmentAcceptance(db,req.user.id,job.id);
+    if(duty.completedAt) return duty;
+    if(onsiteDutyDefinitions[kind].evidence) {
+      assert(duty.files?.length,422,"Upload the required evidence before completing this duty.");
+      const {rows}=await db.query("SELECT id,mime FROM legalflow.task_files WHERE id=ANY($1::text[]) AND assignment_id=$2 AND uploaded_by=$3 AND onsite_duty_kind=$4 AND state='ready'",[duty.files,job.id,req.user.id,kind]);
+      assert(rows.length===new Set(duty.files).size && rows.every(f=>validOnsiteMime(kind,f.mime)),422,"Some onsite evidence is unavailable. Upload it again.");
+    }
+    const next={...duty,completedAt:new Date().toISOString(),completedBy:req.user.id,completedByName:req.user.name};
+    await db.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,$2::text[],$3::jsonb),version=version+1,updated_at=now() WHERE id=$1",[job.id,["onsiteDuties",kind],JSON.stringify(next)]);
+    await audit(db,req.user,job.id,"Complete onsite duty: "+kind,duty,next);
+    await db.query("INSERT INTO legalflow.task_updates(id,assignment_id,user_id,text,kind) VALUES($1,$2,$3,$4,$5)",[id(),job.id,req.user.id,"Onsite duty completed: "+onsiteDutyDefinitions[kind].label,"progress update"]);
+    return next;
+  });
+  res.json({duty:result});
+});
 taskboard.post("/assignments/:id/duty", async (req,res) => {
   const v=z.object({kind:propertyTask,expected:str.nullable(),member:str.nullable()}).parse(req.body);
   await transaction(async db=>{
@@ -940,6 +988,8 @@ taskboard.post(["/assignments/from-cases", "/assignments/from-cases/preview"], a
         checklist: [],
         ...(details?.workItems?.length ? {workItems:details.workItems.map(item=>({...item,id:id()}))} : {}),
       };
+      data.onsiteDuties = syncOnsiteDuties(undefined,crew,data.leadId);
+      if (data.status === "Completed") requireOnsiteDutiesComplete(data.onsiteDuties);
       const inserted = await db.query(
         "INSERT INTO legalflow.task_assignments(id,case_id,data) VALUES($1,$2,$3) ON CONFLICT (id) DO NOTHING",
         [key, c.id, data],
@@ -1373,6 +1423,7 @@ taskboard.post("/assignments/:id/update", async (req, res) => {
       assert(req.user.role === "crew" && a.data.leadId === req.user.id && a.crew.includes(req.user.id), 403,
         "Only the assigned service lead can submit work for review.");
       assert(a.data.reviewState !== "Pending review",409,"This service is already awaiting review.");
+      requireOnsiteDutiesComplete(a.data.onsiteDuties);
       const pendingDuties = Object.entries(a.data.duties ?? {}).filter(([,d]) => d.member && (!d.submitted || !d.files?.length)).map(([kind])=>kind);
       assert(!pendingDuties.length,409,"Waiting for assigned crew to submit: "+pendingDuties.join(", ")+".");
       const photos = await db.query(
@@ -1439,6 +1490,7 @@ taskboard.post("/assignments/:id/review", async (req, res) => {
       409,
       "This submission has already been reviewed. Refresh the assignment.",
     );
+    if(v.accept) requireOnsiteDutiesComplete(a.data.onsiteDuties);
     const next = {
       reviewState: v.accept ? "Accepted" : "Changes requested",
       reviewFeedback: v.feedback,
@@ -1874,10 +1926,12 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
   const v = z
     .object({
       assignmentId: str.optional(), profileId: str.optional(),
+      onsiteDutyKind: onsiteDutyKind.optional(),
       dutyKind: propertyTask.optional(), lockCount: z.coerce.number().int().min(0).max(9999).optional(),
       servicePhase: z.enum(["before","after"]).optional(),
       workItemId: z.string().uuid().optional(), phase: z.enum(["before", "after"]).optional(),
-    }).refine(x => !x.servicePhase || (x.assignmentId && !x.workItemId && !x.phase && !x.dutyKind), "Choose only one photo category.")
+    }).refine(x => !x.onsiteDutyKind || (x.assignmentId && !x.profileId && !x.dutyKind && !x.workItemId && !x.phase && !x.servicePhase && x.lockCount===undefined), "Choose one onsite evidence category.")
+    .refine(x => !x.servicePhase || (x.assignmentId && !x.workItemId && !x.phase && !x.dutyKind), "Choose only one photo category.")
     .refine(x => x.workItemId || x.phase ? !!(x.assignmentId && x.workItemId && x.phase) : true)
     .refine(
       (x) => !!x.assignmentId !== !!x.profileId,
@@ -1903,7 +1957,9 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
     complete = false;
   if (v.dutyKind) assert(v.assignmentId && !v.workItemId && (v.dutyKind!=="LOC" || v.lockCount!=null),422,"Choose an assignment and enter a lock count for LOC.");
   if (v.workItemId || v.dutyKind || v.servicePhase) assert(mime.startsWith("image/"), 422, "Before and after evidence must be photos.");
+  if(v.onsiteDutyKind) assert(validOnsiteMime(v.onsiteDutyKind,mime),422,"Upload a photo, or a photo/PDF for paperwork.");
   const hash = createHash("sha256")
+    .update(v.onsiteDutyKind ? "onsite-evidence:" : "")
     .update(v.dutyKind ? req.user.id+":"+v.dutyKind+":" : "")
     .update(v.servicePhase ? req.user.id + ":service:" + v.servicePhase + ":" : "")
     .update(v.workItemId ? v.workItemId + ":" + v.phase + ":" : "")
@@ -1913,7 +1969,11 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
       const a = await assignment(db, req.user, v.assignmentId);
       caseId = a.case_id;
       if(req.user.role==="crew") await requireAssignmentAcceptance(db,req.user.id,a.id);
-      if(req.user.role==="crew") assert(v.dutyKind || v.servicePhase || (v.workItemId && a.data.leadId===req.user.id),403,"Upload photos to your assigned property duty or required lead photo slot.");
+      if(req.user.role==="crew") assert(v.onsiteDutyKind || v.dutyKind || v.servicePhase || (v.workItemId && a.data.leadId===req.user.id),403,"Upload photos to your assigned property duty or required lead photo slot.");
+      if(v.onsiteDutyKind) {
+        const duty=requireOnsiteDutyAccess(a,req.user,v.onsiteDutyKind);
+        assert(!duty.completedAt,409,"This onsite duty is already completed.");
+      }
       if(v.servicePhase) {
         assert(req.user.role==="crew" && a.data.leadId===req.user.id && a.crew.includes(req.user.id),403,"Only the assigned lead can upload required service photos.");
         assert(!["Completed","Cancelled"].includes(a.data.status),409,"This service is closed.");
@@ -1940,6 +2000,18 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
       )
     ).rows[0];
     if (existing) {
+      if(v.onsiteDutyKind) {
+        assert(existing.onsite_duty_kind===v.onsiteDutyKind && existing.uploaded_by===req.user.id,409,"This evidence was already uploaded to a different onsite duty or by another member. Choose a separate photo or file.");
+        if(existing.state==="ready") {
+          const job=await assignment(db,req.user,v.assignmentId);
+          const duty=requireOnsiteDutyAccess(job,req.user,v.onsiteDutyKind);
+          if(!duty.files?.includes(existing.id)) {
+            const next={...duty,files:[...(duty.files??[]),existing.id]};
+            await db.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,$2::text[],$3::jsonb),version=version+1,updated_at=now() WHERE id=$1",[job.id,["onsiteDuties",v.onsiteDutyKind],JSON.stringify(next)]);
+            await audit(db,req.user,job.id,"Restore onsite evidence: "+v.onsiteDutyKind,duty,next);
+          }
+        }
+      }
       key = existing.id;
       path = existing.dropbox_path;
       complete = existing.state === "ready";
@@ -1952,7 +2024,7 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
       "/" +
       req.file.originalname.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 180);
     await db.query(
-      "INSERT INTO legalflow.task_files(id,assignment_id,profile_id,name,mime,bytes,dropbox_path,upload_hash,uploaded_by,work_item_id,photo_phase,service_phase) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+      "INSERT INTO legalflow.task_files(id,assignment_id,profile_id,name,mime,bytes,dropbox_path,upload_hash,uploaded_by,work_item_id,photo_phase,service_phase,onsite_duty_kind) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
       [
         key,
         v.assignmentId || null,
@@ -1966,6 +2038,7 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
         v.workItemId ?? null,
         v.phase ?? null,
         v.servicePhase ?? null,
+        v.onsiteDutyKind ?? null,
       ],
     );
   });
@@ -1973,6 +2046,7 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
   // This path is reserved by the server for these exact bytes, so interrupted uploads are safely resumable.
   await dropbox.uploadReservedFile(path, req.file.buffer);
   await transaction(async (db) => {
+    const onsiteJob=v.onsiteDutyKind ? await assignment(db,req.user,v.assignmentId) : null;
     const reserved = (
       await db.query(
         "SELECT * FROM legalflow.task_files WHERE id=$1 FOR UPDATE",
@@ -1981,7 +2055,14 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
     ).rows[0];
     if (reserved.state === "ready") return;
     if (v.assignmentId) {
-      const job=await assignment(db,req.user,v.assignmentId);
+      const job=onsiteJob || await assignment(db,req.user,v.assignmentId);
+      if(v.onsiteDutyKind) {
+        const duty=requireOnsiteDutyAccess(job,req.user,v.onsiteDutyKind);
+        assert(!duty.completedAt,409,"This onsite duty was completed during upload.");
+        const next={...duty,files:[...new Set([...(duty.files??[]),key])]};
+        await db.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,$2::text[],$3::jsonb),version=version+1,updated_at=now() WHERE id=$1",[job.id,["onsiteDuties",v.onsiteDutyKind],JSON.stringify(next)]);
+        await audit(db,req.user,job.id,"Upload onsite evidence: "+v.onsiteDutyKind,duty,next);
+      }
       if(v.dutyKind){
         const duty=job.data.duties?.[v.dutyKind];
         assert(duty?.member===req.user.id && !isEditLocked(job.data) && job.data.status!=="Cancelled",409,"This task changed during upload.");
@@ -1992,7 +2073,7 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
       }
     }
     else await profileAccess(db, req.user, v.profileId);
-    if (caseId) {
+    if (caseId && !v.onsiteDutyKind) {
       // Older installations may lack the default collection referenced by task uploads.
       // Ensure the system collection exists before linking the case document.
       const collectionId = v.dutyKind ? v.dutyKind.toLowerCase() :
@@ -2038,7 +2119,7 @@ taskboard.post("/files", upload.single("file"), async (req, res) => {
     }
     await db.query(
       "UPDATE legalflow.task_files SET state='ready',document_id=$2 WHERE id=$1",
-      [key, caseId ? key : null],
+      [key, caseId && !v.onsiteDutyKind ? key : null],
     );
   });
   res.status(201).json({ id: key });
@@ -2087,7 +2168,7 @@ taskboard.get("/files", async (req, res) => {
     ).rows[0].total;
     const rows = (
       await db.query(
-        `SELECT id,assignment_id,profile_id,name,mime,bytes,at,work_item_id,photo_phase,service_phase,uploaded_by,(SELECT name FROM legalflow.users WHERE id=uploaded_by) AS uploader_name FROM legalflow.task_files WHERE ${column}=$1 AND state='ready' ORDER BY at DESC,id DESC LIMIT 60 OFFSET $2`,
+        `SELECT id,assignment_id,profile_id,name,mime,bytes,at,work_item_id,photo_phase,service_phase,onsite_duty_kind,uploaded_by,(SELECT name FROM legalflow.users WHERE id=uploaded_by) AS uploader_name FROM legalflow.task_files WHERE ${column}=$1 AND state='ready' ORDER BY at DESC,id DESC LIMIT 60 OFFSET $2`,
         [key, v.offset],
       )
     ).rows;
