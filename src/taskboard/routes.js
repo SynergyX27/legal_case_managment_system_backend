@@ -1378,9 +1378,9 @@ taskboard.get("/assignments/:id/messages", async (req, res) => {
       `SELECT m.id::text, m.user_id AS "authorId", u.name AS "authorName",
               m.body, m.sent_at AS "sentAt"
          FROM legalflow.task_messages m JOIN legalflow.users u ON u.id=m.user_id
-        WHERE m.assignment_id=$1 AND member_id IS NULL AND ($2::bigint IS NULL OR m.id<$2::bigint)
+        WHERE m.assignment_id=$1 AND member_id IS NULL AND legalflow.content_message_visible($3,m.user_id,m.moderated_at) AND ($2::bigint IS NULL OR m.id<$2::bigint)
         ORDER BY m.id DESC LIMIT 51`,
-      [a.id, before ?? null],
+      [a.id, before ?? null,req.user.id],
     );
     return { messages: rows.slice(0, 50).reverse(), hasOlder: rows.length > 50 };
   });

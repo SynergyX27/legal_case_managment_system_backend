@@ -85,10 +85,15 @@ test("HTTP API, PostgreSQL persistence and access isolation", async (t) => {
       }
       async login(identity, password = "Test-password-12345") {
         await this.request("/auth/session");
-        return this.request("/auth/login", {
+        const login=await this.request("/auth/login", {
           method: "POST",
           body: { identity, password },
         });
+        if(login.status===200){
+          const terms=(await this.request("/moderation/terms")).data;
+          assert.equal((await this.request("/moderation/terms",{method:"POST",body:{version:terms.version,accepted:true}})).status,200);
+        }
+        return login;
       }
     }
     const ownerUser = await createUserRecord(
@@ -169,6 +174,8 @@ test("HTTP API, PostgreSQL persistence and access isolation", async (t) => {
       },
     });
     assert.equal(signup.status, 201);
+    const signupTerms=(await registered.request("/moderation/terms")).data;
+    assert.equal((await registered.request("/moderation/terms",{method:"POST",body:{version:signupTerms.version,accepted:true}})).status,200);
     assert.equal(signup.data.user.role, "customer");
     assert.notEqual(signup.data.user.clientId, clientId);
     assert.equal((await owner.request("/workspace")).data.clients.length, 2);

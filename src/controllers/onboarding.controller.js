@@ -12,6 +12,7 @@ import {assert} from "../utils/errors.js";
 import {audit,notify} from "../models/audit.model.js";
 import {findUser} from "../models/user.model.js";
 import {initializePpiMember,fillMissingPpiDefaults} from "../taskboard/ppi.js";
+import {acceptTerms,termsVersion} from "../services/moderation.service.js";
 import {getStartingKpi} from "../taskboard/standing-policy.js";
 
 const trainingRequirements=[
@@ -40,12 +41,14 @@ async function photoData(file){
  return type.mime;
 }
 export async function registerEmployee(req,res){
+ assert(req.body.termsVersion===termsVersion,428,"Read and accept the current Terms of Use before registering.");
  const v=identity.parse(req.body),mime=await photoData(req.file),hash=await hashPassword(v.password);
  await transaction(async db=>{
   await db.query("SELECT pg_advisory_xact_lock(hashtext('legalflow-user-access'))");
   assert(!(await db.query("SELECT 1 FROM legalflow.users WHERE lower(email)=$1 OR lower(username)=$2",[v.email,v.username])).rowCount,409,"Email or username already registered.");
   const id=randomUUID(),version=randomUUID();
   await db.query("INSERT INTO legalflow.users(id,name,email,username,password_hash,role,status,avatar_version) VALUES($1,$2,$3,$4,$5,'crew','Inactive',$6)",[id,v.firstName+" "+v.lastName,v.email,v.username,hash,version]);
+  await acceptTerms(db,id,req.body.termsVersion);
   await db.query("INSERT INTO legalflow.user_avatars(user_id,content,mime,version) VALUES($1,$2,$3,$4)",[id,req.file.buffer,mime,version]);
   await db.query("INSERT INTO legalflow.crew_profiles(user_id,data) VALUES($1,$2)",[id,JSON.stringify({firstName:v.firstName,lastName:v.lastName,area:v.area,arrangement:"Individual",onboarding:{}})]);
   await initializePpiMember(db,id);

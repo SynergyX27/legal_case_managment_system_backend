@@ -49,6 +49,8 @@ test("migration and real HTTP workflow: separate evidence, permissions, timestam
  `);
  const before=await db.query("SELECT data FROM legalflow.task_assignments WHERE id='history'");
  await db.exec(migration);
+ await db.exec(await readFile(new URL("058_content_moderation.sql",folder),"utf8"));
+ await db.exec("INSERT INTO legalflow.content_terms_acceptances(user_id,version) SELECT id,'2026-12-29.1' FROM legalflow.users");
  assert.deepEqual(await db.query("SELECT data FROM legalflow.task_assignments WHERE id='history'"),before);
  const init=(await db.query("SELECT data FROM legalflow.task_assignments WHERE id='job'")).rows[0].data.onsiteDuties;
  assert.equal(Object.keys(init).length,7);

@@ -34,6 +34,8 @@ test("studio permissions, optional links, persistent files, all-recipient delive
   const office=client(),employee=client(),external=client(),guest=client();
   for(const [c,identity] of [[office,"owner"],[employee,"manager"],[external,"customer"]]){
    await c("/auth/session");assert.equal((await c("/auth/login","POST",{identity,password:"Test-password-12345"})).status,200);
+      const terms=(await c("/moderation/terms")).data;
+      assert.equal((await c("/moderation/terms","POST",{version:terms.version,accepted:true})).status,200);
   }
   const root="/document-studio";
   assert.equal((await employee(root+"/workspaces")).status,403);

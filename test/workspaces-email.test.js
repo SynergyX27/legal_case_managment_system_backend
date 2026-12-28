@@ -105,7 +105,7 @@ test("Workspace hierarchy, customer account isolation, owner-only moves and dura
       });
       const login = await r.json();
       assert.equal(r.status, 200, JSON.stringify(login));
-      return async (path, method = "GET", body) => {
+      const call=async (path, method = "GET", body) => {
         const response = await fetch(base + path, {
           method,
           headers: {
@@ -119,6 +119,9 @@ test("Workspace hierarchy, customer account isolation, owner-only moves and dura
           data: await response.json().catch(() => null),
         };
       };
+      const terms=(await call("/moderation/terms")).data;
+      assert.equal((await call("/moderation/terms","POST",{version:terms.version,accepted:true})).status,200);
+      return call;
     }
     const own = await client("owner"),
       reg = await client("regional"),

@@ -478,6 +478,8 @@ export function userError(err, req, status) {
         "Reopen the import and select an active customer, staff member and their assigned manager. Preview the spreadsheet again before importing.",
       ],
     );
+  if (status === 428) return result("TERMS_REQUIRED","Terms of Use acceptance required",raw,["Review the current Terms of Use, accept them, and retry the action."]);
+  if (status === 403 && /Messaging is unavailable because/.test(raw)) return result("CHAT_BLOCKED","Messaging unavailable",raw,["Manage your own blocked accounts in the Safety center."]);
   if (status === 401)
     return result(
       "SIGN_IN_REQUIRED",

@@ -33,6 +33,8 @@ test("employee registration approval automatically assigns onboarding and preser
   for(const [k,v] of Object.entries({firstName:"Test",lastName:"Crew",email:"crew@test.invalid",username:"testcrew",area:"New York",password}))form.append(k,v);
   const png=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a1cAAAAASUVORK5CYII=","base64");
   form.append("file",new Blob([png],{type:"image/png"}),"photo.png");
+  assert.equal((await call("/mobile/auth/employee-register","POST",form)).status,428);
+  form.append("termsVersion",(await call("/terms-of-use")).data.version);
   const registered=await call("/mobile/auth/employee-register","POST",form);assert.equal(registered.status,201,JSON.stringify(registered));
   assert.equal((await login("testcrew")).status,401);
   const counts=await call("/onboarding/office-counts","GET",undefined,owner.data.token);
@@ -47,6 +49,7 @@ test("employee registration approval automatically assigns onboarding and preser
   assert.equal(Number((await pool.query("SELECT hourly FROM legalflow.field_rates WHERE member=$1",[member])).rows[0].hourly),21);
   assert.equal((await call("/onboarding/"+member+"/registration","POST",{approve:true},owner.data.token)).status,200);
   const crew=await login("testcrew");assert.equal(crew.status,200);
+  assert.equal((await call("/moderation/terms","GET",undefined,crew.data.token)).data.accepted,true);
   const token=crew.data.token,formData=await call("/onboarding/mine","GET",undefined,token);
   const access=await call("/taskboard/work-access","GET",undefined,token);
   assert.equal(access.data.onboardingRequired,true);assert.equal(access.data.blocked,true);

@@ -135,8 +135,8 @@ export async function workspace(u) {
     if (!canMessage(u, other, rawCases)) continue;
     const messages = (
       await pool.query(
-        "SELECT * FROM legalflow.messages WHERE conversation_id=$1 ORDER BY at,id",
-        [cid],
+        "SELECT * FROM legalflow.messages WHERE conversation_id=$1 AND legalflow.content_message_visible($2,user_id,moderated_at) ORDER BY at,id",
+        [cid,u.id],
       )
     ).rows;
     conversations.push({

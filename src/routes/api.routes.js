@@ -1,4 +1,3 @@
-import * as studioDashboard from "../controllers/studio-dashboard.controller.js";
 import * as studio from "../controllers/studio.controller.js";
 import * as signing from "../controllers/signing.controller.js";
 import {registration,expoToken,registerDevice,unregisterDevice} from "../services/push.service.js";
@@ -36,11 +35,14 @@ import * as c from "../controllers/resources.controller.js";
 import * as d from "../controllers/documents.controller.js";
 import { csrf, requireAuth, authThrottle } from "../middleware/auth.js";
 import { env } from "../config/env.js";
+import {moderationRouter} from "../controllers/moderation.controller.js";
+import {termsGuard,termsVersion,termsSections} from "../services/moderation.service.js";
 export const api = Router();
 api.use((req, res, next) => {
   res.setHeader("Cache-Control", "no-store");
   next();
 });
+api.get("/terms-of-use",(req,res)=>res.json({version:termsVersion,sections:termsSections}));
 const mobileAuthLimit = rateLimit({
   windowMs: 15 * 60000,
   limit: 40,
@@ -48,7 +50,7 @@ const mobileAuthLimit = rateLimit({
   legacyHeaders: false,
   message: { error: "Too many sign-in attempts" },
 });
-const employeePhoto=multer({storage:multer.memoryStorage(),limits:{fileSize:5*1024*1024,files:1,fields:6,fieldSize:4096}});
+const employeePhoto=multer({storage:multer.memoryStorage(),limits:{fileSize:5*1024*1024,files:1,fields:7,fieldSize:4096}});
 api.post("/mobile/auth/employee-register",mobileAuthLimit,authThrottle(10),employeePhoto.single("file"),registerEmployee);
 api.post("/mobile/auth/login", mobileAuthLimit, authThrottle(), mobile.login);
 api.post(
@@ -105,9 +107,6 @@ api.get("/public/studio-signing/pdf", studio.publicPdf);
 api.get("/public/studio-signing/certificate",studio.publicCertificate);
 api.post("/public/studio-signing/complete", studioSubmitLimit, studio.publicComplete);
 api.post("/public/studio-signing/decline", studioSubmitLimit, studio.publicDecline);
-api.post("/public/studio-signing/draft",studioSubmitLimit,studio.publicDraft);
-api.get("/public/studio-signing/comments",studio.publicComments);
-api.post("/public/studio-signing/comments",studioSubmitLimit,studio.publicComments);
 
 api.use(nativeIdentity);
 api.get("/auth/session", auth.session);
@@ -122,6 +121,8 @@ const ipAuth = rateLimit({
 api.post("/auth/login", ipAuth, authThrottle(), auth.login);
 api.post("/auth/register", ipAuth, authThrottle(10), auth.register);
 api.use(requireAuth);
+api.use("/moderation",moderationRouter);
+api.use(termsGuard);
 api.post("/push/devices",async(req,res)=>{
  if(!req.nativeSession)return res.status(403).json({error:"Mobile session required"});
  const v=registration.parse(req.body);
@@ -157,22 +158,9 @@ api.get("/signing/inbox-v2/:id/pdf",studio.accountPdf);
 api.get("/signing/inbox-v2/:id/certificate",studio.accountCertificate);
 api.post("/signing/inbox-v2/:id/complete",studioSubmitLimit,studio.accountComplete);
 api.post("/signing/inbox-v2/:id/decline",studioSubmitLimit,studio.accountDecline);
-api.post("/signing/inbox-v2/:id/draft",studioSubmitLimit,studio.accountDraft);
-api.get("/signing/inbox-v2/:id/comments",studio.accountComments);
-api.post("/signing/inbox-v2/:id/comments",studioSubmitLimit,studio.accountComments);
 const studioUpload=multer({storage:multer.memoryStorage(),limits:{fileSize:12*1024*1024,files:1,fields:1,fieldSize:65536}});
 api.use("/document-studio",studio.studioAccess);
 api.get("/document-studio/options",studio.options);
-api.get("/document-studio/dashboard",studioDashboard.dashboard);
-api.get("/document-studio/dashboard/export",studioDashboard.exportDashboard);
-api.get("/document-studio/workspaces/:id/policy",studio.getWorkspacePolicy);
-api.put("/document-studio/workspaces/:id/policy",studio.workspacePolicy);
-api.get("/document-studio/envelopes/:id/duplicate",studio.duplicateAgreement);
-api.get("/document-studio/envelopes/:id/original",studio.originalAgreement);
-api.patch("/document-studio/envelopes/:id/signers/:signerId",studio.correctSigner);
-api.get("/document-studio/envelopes/:id/signers/:signerId/comments",studio.officeComments);
-api.post("/document-studio/envelopes/:id/signers/:signerId/comments",studioSubmitLimit,studio.officeComments);
-api.put("/document-studio/templates/:id",studioUpload.single("file"),studio.createTemplate);
 api.get("/document-studio/workspaces",studio.listWorkspaces);
 api.post("/document-studio/workspaces",studio.createWorkspace);
 api.get("/document-studio/workspaces/:id",studio.workspaceDetail);

@@ -1,3 +1,4 @@
+import {assertNotBlocked} from "../services/moderation.service.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { transaction } from "../config/database.js";
@@ -6,7 +7,7 @@ import { canMessage } from "../services/access.service.js";
 import { findUser } from "../models/user.model.js";
 import { notify } from "../models/audit.model.js";
 import * as schema from "../validators/schemas.js";
-async function checkCrewPair(a,b,db){
+export async function checkCrewPair(a,b,db){
  if(a?.role!=="crew"&&b?.role!=="crew")return;
  const crew=a.role==="crew"?a:b, office=crew===a?b:a;
  assert(office && ["owner","manager"].includes(office.role),403,"Crew messaging is limited to the office.");
@@ -45,7 +46,7 @@ export async function startChat(req, res) {
   });
   res.json({ id });
 }
-async function authorizeConversation(req, db) {
+export async function authorizeConversation(req, db) {
   const members = (
     await db.query(
       "SELECT u.* FROM legalflow.users u JOIN legalflow.conversation_members m ON m.user_id=u.id WHERE m.conversation_id=$1",
@@ -80,6 +81,7 @@ export async function sendMessage(req, res) {
   const v = schema.messageInput.parse(req.body);
   await transaction(async (db) => {
     const other = await authorizeConversation(req, db);
+    await assertNotBlocked(db,req.user.id,other.id);
     const messageId=randomUUID();
     await db.query(
       "INSERT INTO legalflow.messages(id,conversation_id,user_id,text) VALUES($1,$2,$3,$4)",

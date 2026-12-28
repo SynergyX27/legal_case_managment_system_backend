@@ -97,6 +97,8 @@ test("Task Board: real roles, persistence, scoped assignments, clocks, correctio
           ).status,
           200,
         );
+        const terms=(await this.call("/moderation/terms")).d;
+        assert.equal((await this.call("/moderation/terms","POST",{version:terms.version,accepted:true})).status,200);
       }
     }
     const owner = new Client(),

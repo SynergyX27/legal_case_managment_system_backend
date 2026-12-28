@@ -1,3 +1,4 @@
+import {assertNotBlocked} from "../services/moderation.service.js";
 import {chatUpload,inspectChatFile} from "./chat-file.js";
 import {createHash} from "node:crypto";
 import {Readable} from "node:stream";
@@ -12,7 +13,7 @@ import {notify} from "../models/audit.model.js";
 
 // Crew can only use their own office contacts. Crew standing deactivation does
 // not remove access to the office while the login account remains active.
-async function contacts(db,user){
+export async function contacts(db,user){
  assert(user.role==="crew",403,"Crew office inbox access required.");
  return (await db.query(`SELECT u.id,u.name,u.avatar_version AS "avatarVersion",u.role,(u.id=p.manager_id) AS "isAttendanceManager" FROM legalflow.users u
  JOIN legalflow.crew_profiles p ON p.user_id=$1
@@ -33,12 +34,12 @@ async function thread(db,user,officeId){
   "INSERT INTO legalflow.conversation_members(conversation_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING",[id,uid]);
  return id;
 }
-async function officeMembers(db,user,crewId=null){
+export async function officeMembers(db,user,crewId=null){
  assert(["owner","manager"].includes(user.role),403,"Office access required.");
  return (await db.query(`SELECT u.id,u.name,u.avatar_version AS "avatarVersion",c.id AS conversation,
   m.text AS preview,m.at FROM legalflow.crew_profiles p JOIN legalflow.users u ON u.id=p.user_id
   LEFT JOIN legalflow.conversations c ON c.pair=CASE WHEN u.id<$1 THEN u.id||':'||$1 ELSE $1||':'||u.id END
-  LEFT JOIN LATERAL (SELECT text,at FROM legalflow.messages WHERE conversation_id=c.id ORDER BY at DESC,id DESC LIMIT 1) m ON true
+  LEFT JOIN LATERAL (SELECT text,at FROM legalflow.messages WHERE conversation_id=c.id AND legalflow.content_message_visible($1,user_id,moderated_at) ORDER BY at DESC,id DESC LIMIT 1) m ON true
   WHERE ($2='owner' OR p.manager_id=$1 OR EXISTS(
    SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id
    LEFT JOIN legalflow.cases ca ON ca.id=a.case_id WHERE tc.user_id=p.user_id
@@ -63,9 +64,9 @@ async function officeMessages(db,id,req){
  m.text AS body,m.at AS "sentAt",
  (SELECT json_build_object('name',f.name,'mime',f.mime,'bytes',f.bytes) FROM legalflow.office_message_attachments f WHERE f.message_id=m.id) AS attachment
  FROM legalflow.messages m JOIN legalflow.users u ON u.id=m.user_id
- WHERE m.conversation_id=$1 AND ($2='' OR strpos(lower(m.text),lower($2))>0 OR EXISTS(
+ WHERE m.conversation_id=$1 AND legalflow.content_message_visible($4,m.user_id,m.moderated_at) AND ($2='' OR strpos(lower(m.text),lower($2))>0 OR EXISTS(
  SELECT 1 FROM legalflow.office_message_attachments f WHERE f.message_id=m.id AND strpos(lower(f.name),lower($2))>0))
- ORDER BY m.at DESC,m.id DESC LIMIT $3`,[id,q,exporting?10001:100])).rows.reverse();
+ ORDER BY m.at DESC,m.id DESC LIMIT $3`,[id,q,exporting?10001:100,req.user.id])).rows.reverse();
  assert(!exporting||rows.length<=10000,422,"Conversation exceeds the export limit of 10,000 messages.");
  return rows;
 }
@@ -75,6 +76,7 @@ function officeAttachmentRoutes(router,base,crewView){
   const {clientId,body}=z.object({clientId:z.string().uuid(),body:z.string().trim().max(4000).default("")}).parse(req.body);
   await transaction(async db=>{
    const id=await authorizedThread(db,req,crewView);
+   await assertNotBlocked(db,req.user.id,req.params.id);
    await db.query("SELECT pg_advisory_xact_lock(hashtext($1))",[clientId]);
    const existing=(await db.query(`SELECT m.conversation_id,m.user_id,m.text,f.sha256,f.name FROM legalflow.messages m
     LEFT JOIN legalflow.office_message_attachments f ON f.message_id=m.id WHERE m.id=$1`,[clientId])).rows[0];
@@ -97,7 +99,7 @@ function officeAttachmentRoutes(router,base,crewView){
   const f=await transaction(async db=>{
    const id=await authorizedThread(db,req,crewView);
    return (await db.query(`SELECT f.* FROM legalflow.office_message_attachments f JOIN legalflow.messages m ON m.id=f.message_id
-    WHERE m.id=$1 AND m.conversation_id=$2`,[messageId,id])).rows[0];
+    WHERE m.id=$1 AND m.conversation_id=$2 AND legalflow.content_message_visible($3,m.user_id,m.moderated_at)`,[messageId,id,req.user.id])).rows[0];
   });
   assert(f,404,"Attachment not found.");
   const stream=await dropbox.downloadFile(f.dropbox_path);
@@ -120,7 +122,7 @@ export function officeChatRoutes(router){
   const row=(await pool.query(`SELECT count(m.id)::int AS count FROM legalflow.conversations c
    JOIN legalflow.conversation_members cm ON cm.conversation_id=c.id AND cm.user_id=$1
    LEFT JOIN legalflow.messages last ON last.id=cm.last_read_id AND last.conversation_id=c.id
-   JOIN legalflow.messages m ON m.conversation_id=c.id AND m.user_id<>$1
+   JOIN legalflow.messages m ON m.conversation_id=c.id AND m.user_id<>$1 AND legalflow.content_message_visible($1,m.user_id,m.moderated_at)
    WHERE c.pair=ANY($2::text[]) AND (last.id IS NULL OR (m.at,m.id)>(last.at,last.id))`,[u.id,keys])).rows[0];
   res.set("Cache-Control","private, no-store").json({count:row.count});
  });
@@ -144,7 +146,7 @@ export function officeChatRoutes(router){
    const r=(await pool.query(`SELECT count(m.id)::int AS count FROM legalflow.conversations c
     JOIN legalflow.conversation_members cm ON cm.conversation_id=c.id AND cm.user_id=$1
     LEFT JOIN legalflow.messages last ON last.id=cm.last_read_id
-    JOIN legalflow.messages m ON m.conversation_id=c.id AND m.user_id<>$1
+    JOIN legalflow.messages m ON m.conversation_id=c.id AND m.user_id<>$1 AND legalflow.content_message_visible($1,m.user_id,m.moderated_at)
     WHERE c.pair=$2 AND (last.id IS NULL OR (m.at,m.id)>(last.at,last.id))`,[req.user.id,key])).rows[0];
    p.unread=r.count;
   }
@@ -160,6 +162,7 @@ export function officeChatRoutes(router){
   const {body,clientId}=z.object({body:z.string().trim().min(1).max(4000),clientId:z.string().uuid()}).parse(req.body);
   await transaction(async db=>{
    const id=await officeThread(db,req.user,req.params.id);
+   await assertNotBlocked(db,req.user.id,req.params.id);
    const inserted=await db.query("INSERT INTO legalflow.messages(id,conversation_id,user_id,text) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING RETURNING id",[clientId,id,req.user.id,body]);
    if(inserted.rowCount)await notify(db,[req.params.id],"message",req.user.name+" sent a message","/communications",
     {key:"office:"+clientId,payload:{title:"New message",body:"You have a new office message.",channelId:"messages",
@@ -173,12 +176,12 @@ export function officeChatRoutes(router){
    const pair=[req.user.id,contact.id].sort().join(":");
    const row=(await pool.query(`SELECT c.id,m.text,m.at,
      (SELECT count(*)::int FROM legalflow.messages unread
-      WHERE unread.conversation_id=c.id AND unread.user_id<>$2
+      WHERE unread.conversation_id=c.id AND unread.user_id<>$2 AND legalflow.content_message_visible($2,unread.user_id,unread.moderated_at)
       AND (last.id IS NULL OR (unread.at,unread.id)>(last.at,last.id))) AS unread
     FROM legalflow.conversations c
     LEFT JOIN legalflow.conversation_members cm ON cm.conversation_id=c.id AND cm.user_id=$2
     LEFT JOIN legalflow.messages last ON last.id=cm.last_read_id AND last.conversation_id=c.id
-    LEFT JOIN LATERAL (SELECT text,at FROM legalflow.messages WHERE conversation_id=c.id ORDER BY at DESC,id DESC LIMIT 1) m ON true
+    LEFT JOIN LATERAL (SELECT text,at FROM legalflow.messages WHERE conversation_id=c.id AND legalflow.content_message_visible($2,user_id,moderated_at) ORDER BY at DESC,id DESC LIMIT 1) m ON true
     WHERE c.pair=$1`,[pair,req.user.id])).rows[0];
    Object.assign(contact,{preview:row?.text??null,at:row?.at??null,unread:row?.unread??0});
   }
@@ -195,6 +198,7 @@ export function officeChatRoutes(router){
   const {body,clientId}=z.object({body:z.string().trim().min(1).max(4000),clientId:z.string().uuid()}).parse(req.body);
   await transaction(async db=>{
    const id=await thread(db,req.user,req.params.officeId);
+   await assertNotBlocked(db,req.user.id,req.params.officeId);
    // The client-generated ID makes retries safe.
    const inserted=await db.query(`INSERT INTO legalflow.messages(id,conversation_id,user_id,text) VALUES($1,$2,$3,$4)
     ON CONFLICT(id) DO NOTHING RETURNING id`,[clientId,id,req.user.id,body]);

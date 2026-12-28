@@ -44,6 +44,8 @@ test("email link opens a document and completes it once",async()=>{
     for(const [c,identity] of [[office,"owner"],[customer,"customer"]]){
       await c("/auth/session");
       assert.equal((await c("/auth/login","POST",{identity,password:"Test-password-12345"})).status,200);
+      const terms=(await c("/moderation/terms")).data;
+      assert.equal((await c("/moderation/terms","POST",{version:terms.version,accepted:true})).status,200);
     }
     const doc=await PDFDocument.create(),page=doc.addPage([612,792]),field=doc.getForm().createTextField("Signature");
     field.addToPage(page,{x:50,y:80,width:190,height:48});field.acroField.dict.set(PDFName.of("FT"),PDFName.of("Sig"));

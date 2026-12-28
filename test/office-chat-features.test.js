@@ -22,6 +22,7 @@ test("office message search and export respect conversation access",async()=>{
   CREATE TABLE legalflow.cases(id text,manager_id text);
   CREATE TABLE legalflow.conversations(id text PRIMARY KEY,pair text UNIQUE);
   CREATE TABLE legalflow.conversation_members(conversation_id text,user_id text,last_read_id text,PRIMARY KEY(conversation_id,user_id));
+  CREATE TABLE legalflow.task_messages(id bigint PRIMARY KEY);
   CREATE TABLE legalflow.messages(id text PRIMARY KEY,conversation_id text,user_id text,text text,at timestamptz DEFAULT now());
   INSERT INTO legalflow.users VALUES ('m','Manager',null,'manager','Active',null),('c','Crew',null,'crew','Active',null),('other','Other',null,'manager','Active',null);
   INSERT INTO legalflow.crew_profiles VALUES ('c','m');
@@ -30,6 +31,7 @@ test("office message search and export respect conversation access",async()=>{
    ('00000000-0000-4000-8000-000000000002','00000000-0000-4000-8000-000000000001','c','Inspection report'),
    ('00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000001','m','Please review');`);
   await db.exec(await readFile(new URL("../migrations/045_office_chat_attachments.sql",import.meta.url),"utf8"));
+  await db.exec(await readFile(new URL("../migrations/058_content_moderation.sql",import.meta.url),"utf8"));
   const handlers={};officeChatRoutes({get:(p,f)=>handlers["GET "+p]=f,post:(p,f)=>handlers["POST "+p]=f});
   async function call(route,user,id,query={}){
    let result;const res={set(){return this},json(v){result=v}};
