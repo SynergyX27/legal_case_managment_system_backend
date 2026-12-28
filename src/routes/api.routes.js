@@ -1,3 +1,4 @@
+import {publicDeletionRouter,accountDeletionRouter} from "../controllers/account-deletion.controller.js";
 import * as studio from "../controllers/studio.controller.js";
 import * as signing from "../controllers/signing.controller.js";
 import {registration,expoToken,registerDevice,unregisterDevice} from "../services/push.service.js";
@@ -108,6 +109,7 @@ api.get("/public/studio-signing/certificate",studio.publicCertificate);
 api.post("/public/studio-signing/complete", studioSubmitLimit, studio.publicComplete);
 api.post("/public/studio-signing/decline", studioSubmitLimit, studio.publicDecline);
 
+api.use("/public/account-deletion",publicDeletionRouter);
 api.use(nativeIdentity);
 api.get("/auth/session", auth.session);
 api.use(csrf);
@@ -122,6 +124,7 @@ api.post("/auth/login", ipAuth, authThrottle(), auth.login);
 api.post("/auth/register", ipAuth, authThrottle(10), auth.register);
 api.use(requireAuth);
 api.use("/moderation",moderationRouter);
+api.use("/account-deletion",accountDeletionRouter);
 api.use(termsGuard);
 api.post("/push/devices",async(req,res)=>{
  if(!req.nativeSession)return res.status(403).json({error:"Mobile session required"});
