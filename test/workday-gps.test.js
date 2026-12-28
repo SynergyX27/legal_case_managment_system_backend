@@ -4,7 +4,7 @@ import { PGlite } from "@electric-sql/pglite";
 
 test("workday GPS sessions respect office scope and date filters", async () => {
  const db=await PGlite.create();
- Object.assign(process.env,{NODE_ENV:"test",DATABASE_URL:"postgresql://test:test@localhost/test",DB_SSL_MODE:"disable",
+ Object.assign(process.env,{NODE_ENV:"test",WORKDAY_GPS_ENABLED:"true",DATABASE_URL:"postgresql://test:test@localhost/test",DB_SSL_MODE:"disable",
  SESSION_SECRET:"test-only-0123456789-abcdefghijklmnopqrstuvwxyz",APP_ENCRYPTION_KEY:"a".repeat(64),
  APP_ORIGIN:"http://localhost:8080",DROPBOX_REDIRECT_URI:"http://localhost:8080/callback"});
  const {pool}=await import("../src/config/database.js");

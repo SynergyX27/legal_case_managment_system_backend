@@ -9,6 +9,7 @@ if (process.env.NODE_ENV !== "test")
   });
 import { z } from "zod";
 const schema = z.object({
+  WORKDAY_GPS_ENABLED: z.enum(["true", "false"]).default("false").transform(v => v === "true"),
   TWILIO_SMS_ENABLED: z.enum(["true","false"]).default("false").transform(v=>v==="true"),
   TWILIO_ACCOUNT_SID: z.string().trim().default(""),
   TWILIO_API_KEY_SID: z.string().trim().default(""),

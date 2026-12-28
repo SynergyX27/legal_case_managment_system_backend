@@ -7,7 +7,7 @@ test("workday location requires an explicit open session",async()=>{
  const db=await PGlite.create(),socket=new PGLiteSocketServer({db,host:"127.0.0.1",port:0});
  await socket.start();
  const port=socket.getServer?.()?.address()?.port??socket.server?.address()?.port??socket.port;
- Object.assign(process.env,{NODE_ENV:"test",DATABASE_URL:`postgresql://test:test@127.0.0.1:${port}/test`,DB_SSL_MODE:"disable",DB_POOL_MAX:"2",SESSION_SECRET:"test-location-session-secret-abcdefghijklmnopqrstuvwxyz",APP_ENCRYPTION_KEY:"a".repeat(64),APP_ORIGIN:"http://localhost:8080",DROPBOX_APP_KEY:"test",DROPBOX_APP_SECRET:"test",DROPBOX_REFRESH_TOKEN:"test",DROPBOX_REDIRECT_URI:"http://localhost:8080/callback"});
+ Object.assign(process.env,{NODE_ENV:"test",WORKDAY_GPS_ENABLED:"true",DATABASE_URL:`postgresql://test:test@127.0.0.1:${port}/test`,DB_SSL_MODE:"disable",DB_POOL_MAX:"2",SESSION_SECRET:"test-location-session-secret-abcdefghijklmnopqrstuvwxyz",APP_ENCRYPTION_KEY:"a".repeat(64),APP_ORIGIN:"http://localhost:8080",DROPBOX_APP_KEY:"test",DROPBOX_APP_SECRET:"test",DROPBOX_REFRESH_TOKEN:"test",DROPBOX_REDIRECT_URI:"http://localhost:8080/callback"});
  const {pool}=await import("../src/config/database.js"),{migrate}=await import("../scripts/migrate.js");
  const {travelComplianceRoutes}=await import("../src/taskboard/travel-compliance.js");
  const {syncGaps}=await import("../src/taskboard/gps-gaps.js");

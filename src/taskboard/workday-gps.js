@@ -1,6 +1,7 @@
 import {z} from "zod";
 import {pool} from "../config/database.js";
 import {assert} from "../utils/errors.js";
+import {isWorkdayGpsEnabled,requireWorkdayGpsEnabled} from "./workday-gps-feature.js";
 
 const scope=`($1='owner' OR ($1='manager' AND EXISTS(
  SELECT 1 FROM legalflow.crew_profiles cp WHERE cp.user_id=s.member AND cp.manager_id=$2
@@ -13,9 +14,13 @@ export function locationGaps(start,end,points){
  return stamps.slice(1).flatMap((t,i)=>t-stamps[i]>15*60000?[{start:new Date(stamps[i]).toISOString(),end:new Date(t).toISOString()}]:[]);
 }
 export function workdayGpsRoutes(router){
+ router.get("/features",(req,res)=>{
+  res.set("Cache-Control","private, no-store").json({workdayGpsEnabled:isWorkdayGpsEnabled()});
+ });
  function office(user){assert(["owner","manager"].includes(user.role),403,"Office location access required.");}
  router.get("/workday-gps",async(req,res)=>{
   office(req.user);
+  requireWorkdayGpsEnabled();
   const q=z.object({from:z.string().date(),through:z.string().date(),zone:z.string().max(100),
    member:z.string().max(200).default(""),page:z.coerce.number().int().min(1).max(100000).default(1),
    status:z.enum(["all","live","recorded"]).default("all")}).parse(req.query);
@@ -42,6 +47,7 @@ export function workdayGpsRoutes(router){
  });
  router.get("/workday-gps/:id",async(req,res)=>{
   office(req.user);
+  requireWorkdayGpsEnabled();
   const id=z.string().uuid().parse(req.params.id);
   const s=(await pool.query(`SELECT s.*,u.name,coalesce(s.ended_at,t.ended_at) AS finish,
    (s.ended_at IS NULL AND t.ended_at IS NULL AND t.break_started_at IS NULL) AS live

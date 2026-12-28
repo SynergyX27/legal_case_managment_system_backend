@@ -5,6 +5,7 @@ import {dayOverlapPredicate,dayOverlapDetails} from "./attendance-overlaps.js";
 import {requireAssignmentAcceptance} from "./assignment-acceptance.js";
 import {ppiRoutes,ppiAction,ppiArrival,syncAttendanceEarnings,initializePpiMember} from "./ppi.js";
 import {syncGaps} from "./gps-gaps.js";
+import {isWorkdayGpsEnabled} from "./workday-gps-feature.js";
 import {locationRoutes,servicePoint,geocodeAddress} from "./service-locations.js";
 import { findUser } from "../models/user.model.js";
 import {visitRoutes} from "./security-visits.js";
@@ -358,6 +359,7 @@ taskboard.get("/state", async (req, res) => {
     return account && can(account, "cases.details") ? m : null;
   }))).filter(Boolean) : [];
   res.json({
+    workdayGpsEnabled: isWorkdayGpsEnabled(),
     assignableOffice,
     jobs: jobs.map(({ data: { onsiteTimes, duties, onsiteDuties, chatGrants, ...jobData }, ...j }) => ({
       ...jobData,

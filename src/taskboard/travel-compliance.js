@@ -1,4 +1,5 @@
 import {workdayGpsRoutes} from "./workday-gps.js";
+import {isWorkdayGpsEnabled,requireWorkdayGpsEnabled} from "./workday-gps-feature.js";
 import {requireAssignmentAcceptance} from "./assignment-acceptance.js";
 import {can} from "../services/access.service.js";
 import {processSiteVisits} from "./security-visits.js";
@@ -73,6 +74,7 @@ export function travelComplianceRoutes(router,assignment){
  workdayGpsRoutes(router);
  router.post("/shift-gps/start",async(req,res)=>{
   assert(req.user.role==="crew",403,"Crew access required.");
+  requireWorkdayGpsEnabled();
   const session=await transaction(async db=>{
    const shift=(await db.query("SELECT id FROM legalflow.task_time WHERE user_id=$1 AND assignment_id IS NULL AND ended_at IS NULL AND break_started_at IS NULL FOR UPDATE",[req.user.id])).rows[0];
    assert(shift,409,"Clock in and resume work before starting location sharing.");
@@ -90,11 +92,17 @@ export function travelComplianceRoutes(router,assignment){
  });
  router.get("/shift-gps",async(req,res)=>{
   assert(req.user.role==="crew",403,"Crew access required.");
-  const row=(await pool.query("SELECT id FROM legalflow.task_time WHERE user_id=$1 AND assignment_id IS NULL AND ended_at IS NULL AND break_started_at IS NULL",[req.user.id])).rows[0];
-  res.json({shiftId:row?.id||null});
+  res.set("Cache-Control","private, no-store");
+  if(!isWorkdayGpsEnabled())return res.json({workdayGpsEnabled:false,shiftId:null,sessionId:null});
+  const row=(await pool.query(`SELECT t.id,s.id AS session_id FROM legalflow.task_time t
+   LEFT JOIN legalflow.shift_location_sessions s ON s.shift_id=t.id AND s.member=t.user_id AND s.ended_at IS NULL
+   WHERE t.user_id=$1 AND t.assignment_id IS NULL AND t.ended_at IS NULL AND t.break_started_at IS NULL
+   ORDER BY t.started_at DESC LIMIT 1`,[req.user.id])).rows[0];
+  res.json({workdayGpsEnabled:true,shiftId:row?.id||null,sessionId:row?.session_id||null});
  });
  router.post("/shift-gps/:id/points",async(req,res)=>{
   assert(req.user.role==="crew",403,"Crew access required.");
+  requireWorkdayGpsEnabled();
   const points=z.array(z.object({at:z.string().datetime(),lat:z.number().min(-90).max(90),lng:z.number().min(-180).max(180),accuracy:z.number().nonnegative().nullable()})).min(1).max(200).parse(req.body);
   await transaction(async db=>{
    const shift=(await db.query("SELECT * FROM legalflow.task_time WHERE id=$1 AND user_id=$2 AND assignment_id IS NULL AND ended_at IS NULL FOR UPDATE",[req.params.id,req.user.id])).rows[0];
@@ -193,6 +201,7 @@ export function travelComplianceRoutes(router,assignment){
   const id=z.string().uuid().parse(req.params.id);
   const e=(await pool.query("SELECT * FROM legalflow.travel_etas WHERE id=$1",[id])).rows[0];
   assert(e,404,"ETA not found.");await authorize(req.user,e.member,e.assignment_id);
+  requireWorkdayGpsEnabled(); // This legacy ETA view reads workday points, not Drive GPS points.
   const points=(await pool.query(`SELECT p.at,p.lat,p.lng,p.accuracy FROM legalflow.shift_positions p
    JOIN legalflow.task_time t ON t.id=p.shift_id WHERE t.user_id=$1 AND p.at BETWEEN $2 AND coalesce($3::timestamptz,now())
    ORDER BY p.at LIMIT 5000`,[e.member,e.sent_at,e.arrived_at])).rows;

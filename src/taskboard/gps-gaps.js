@@ -3,7 +3,10 @@ import {pool} from "../config/database.js";
 import {assert} from "../utils/errors.js";
 import {isSuper} from "../services/access.service.js";
 import {z} from "zod";
+import {isWorkdayGpsEnabled,requireWorkdayGpsEnabled} from "./workday-gps-feature.js";
 export async function syncGaps(db,member){
+ // Disabled periods must not produce missing-GPS reports or block attendance/driving.
+ if(!isWorkdayGpsEnabled())return [];
  // Evaluate closed sample intervals only. Clock breaks are excluded conservatively.
  await db.query(`WITH shifts AS (
  SELECT id,shift_id,started_at,ended_at FROM legalflow.shift_location_sessions
@@ -21,12 +24,14 @@ export async function syncGaps(db,member){
 export function gapRoutes(router){
  router.post("/gps-gap-reports/:id/explain",async(req,res)=>{
   assert(req.user.role==="crew",403,"Crew access required.");
+  requireWorkdayGpsEnabled();
   const reason=z.string().trim().min(10).max(2000).parse(req.body.reason);
   const r=await pool.query("UPDATE legalflow.gps_gap_reports SET reason=$3,reported_at=now() WHERE id=$1 AND member=$2 AND reported_at IS NULL AND completed_at IS NULL RETURNING id",[z.string().uuid().parse(req.params.id),req.user.id,reason]);
   assert(r.rowCount,404,"Report not found.");res.json({ok:true});
  });
  router.get("/security/gps-gaps",async(req,res)=>{
   assert(["owner","manager"].includes(req.user.role),403,"Office access required.");
+  requireWorkdayGpsEnabled();
   const q=z.object({page:z.coerce.number().int().min(1).max(100000).default(1),
    status:z.enum(["all","pending","submitted","completed"]).default("all"),
    search:z.string().trim().max(200).default("")}).parse(req.query);
@@ -51,6 +56,7 @@ export function gapRoutes(router){
  });
  router.post("/security/gps-gaps/:id/complete",async(req,res)=>{
   assert(["owner","manager"].includes(req.user.role),403,"Office access required.");
+  requireWorkdayGpsEnabled();
   const reason=z.string().trim().min(10).max(2000).parse(req.body.reason);
   const id=z.string().uuid().parse(req.params.id);
   const r=await pool.query(`UPDATE legalflow.gps_gap_reports g SET completed_by=$2,completed_at=now(),

@@ -7,6 +7,7 @@ import { startEmailWorker } from "./services/email.service.js";
 import { createApp } from "./app.js";
 import { pool } from "./config/database.js";
 import { env } from "./config/env.js";
+import {closeDisabledWorkdayGpsSessions} from "./taskboard/workday-gps-feature.js";
 await pool.query("SELECT 1 FROM legalflow.migrations LIMIT 1");
 await pool.query("SELECT 1 FROM legalflow.invoice_payments LIMIT 1");
 await pool.query("SELECT manager_id,permissions FROM legalflow.users LIMIT 1");
@@ -29,7 +30,6 @@ try {
 } catch { throw new Error("Automatic agreement archives require migration 053. Back up the database and run npm run migrate before starting this API."); }
 try { await pool.query("SELECT case_id,client_id FROM legalflow.studio_envelopes LIMIT 1"); }
 catch { throw new Error("Agreement-level case links require migration 054. Back up the database and run npm run migrate before starting this API."); }
-await pool.query("SELECT field_rules,scheduled_at,archived_at FROM legalflow.studio_envelopes LIMIT 1");
 await pool.query("SELECT 1 FROM legalflow.mobile_sessions LIMIT 1");
 if (!(await pool.query("SELECT 1 FROM legalflow.migrations WHERE name='040_service_time_reference.sql'")).rowCount)
   throw new Error("Run npm run migrate for service attendance reference support before starting this API.");
@@ -52,6 +52,8 @@ try {
     "Run Combined_Database_Update.sql (migrations 006 and 007) on the LegalFlow database before starting this backend.",
   );
 }
+// Stop earlier workday sessions before accepting requests when this feature is disabled.
+await closeDisabledWorkdayGpsSessions(pool);
 let recoveryRunning=false;
 const runRecovery=async()=>{
  if(recoveryRunning)return;
@@ -65,7 +67,7 @@ const ppiTimer=setInterval(()=>void syncPpiLedger().catch(e=>console.error("PPI 
 ppiTimer.unref();
 void syncPpiLedger().catch(e=>console.error("PPI ledger unavailable",e.message));
 await pool.query("SELECT 1 FROM legalflow.push_outbox LIMIT 1");
-await pool.query("SELECT channel FROM legalflow.studio_mail_jobs LIMIT 1");
+await pool.query("SELECT 1 FROM legalflow.studio_mail_jobs LIMIT 1");
 const studioMailWorker=startStudioMailWorker();
 const pushWorker=startPushWorker(pool);
 const incomingWorker = startIncomingEmailWorker();

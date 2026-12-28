@@ -4,12 +4,14 @@ import {notify} from "../models/audit.model.js";
 import {assert} from "../utils/errors.js";
 import {isSuper} from "../services/access.service.js";
 import {z} from "zod";
+import {isWorkdayGpsEnabled,requireWorkdayGpsEnabled} from "./workday-gps-feature.js";
 function distance(a,b){
  const rad=x=>x*Math.PI/180;
  const h=Math.sin(rad(b.lat-a.lat)/2)**2+Math.cos(rad(a.lat))*Math.cos(rad(b.lat))*Math.sin(rad(b.lng-a.lng)/2)**2;
  return 6371000*2*Math.asin(Math.min(1,Math.sqrt(h)));
 }
 export async function processSiteVisits(db,member,points){
+ if(!isWorkdayGpsEnabled())return;
  // Only workday samples accepted by the caller are used. Require two minutes inside
  // the boundary and a second sample outside the larger exit boundary.
  const sites=(await db.query(`SELECT a.id,a.data->>'title' AS title,a.data->>'date' AS day,
@@ -55,6 +57,7 @@ export async function processSiteVisits(db,member,points){
 export function visitRoutes(router){
  router.get("/security/visits",async(req,res)=>{
   assert(isSuper(req.user),403,"Owner access required.");
+  requireWorkdayGpsEnabled();
   const {page,search}=z.object({page:z.coerce.number().int().min(1).max(100000).default(1),search:z.string().trim().max(200).default("")}).parse(req.query);
   const rows=(await pool.query(`SELECT v.*,u.name AS member_name,a.data->>'title' AS title FROM legalflow.security_visits v
    JOIN legalflow.users u ON u.id=v.member JOIN legalflow.task_assignments a ON a.id=v.assignment_id
