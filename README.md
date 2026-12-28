@@ -1,46 +1,71 @@
-# LegalFlow API
+# RELMM backend companion — recipient consent for Document Studio SMS
 
-JavaScript ESM, Node.js 22.12+, Express 5, PostgreSQL, private Dropbox storage.
+This is an additive patch for the existing Node/Express/PostgreSQL backend, NOT a full replacement. Apply it before publishing the companion static public site. Prerequisites: the previously delivered Document Studio SMS Delivery Update and Twilio Incoming SMS Webhook Update are installed. Keep unrelated backend changes.
 
-See the root `README.md` for installation, owner creation, Dropbox authorization and Render deployment. `.env.example` documents every environment variable. No credentials or sample records are included.
+## 1. Install safely
 
-- `src/routes`: HTTP endpoints and upload limits
-- `src/controllers`: auth, users, cases, customers, invoices, calendar, preferences, messaging and document handlers
-- `src/models`: database queries, workspace projections, case access and audit records
-- `src/services`: access rules, password hashing and Dropbox OAuth/file operations
-- `src/validators`: accepted request fields, types and size limits
-- `src/middleware`: authentication, CSRF and database-backed sign-in throttling
-- `src/config`: validated environment and PostgreSQL connection pool
-- `migrations`: ordered SQL schema migrations
-- `scripts`: migrations, first owner setup, interrupted file reconciliation and syntax checks
-- `test`: security checks and HTTP integration tests using a disposable PostgreSQL-compatible engine
+Back up the database and commit/backup your current backend changes. Extract this package outside of your existing backend. From a shell with Node 22+:
 
-Use `npm ci`, `npm run migrate`, `npm run create-owner`, then `npm run dev`.
+```bash
+node /path/to/extracted-package/apply-to-backend.mjs /path/to/existing/backend
+```
 
-`npm test` creates an isolated in-memory PGlite PostgreSQL engine. It does not use your deployment database. Dropbox contract tests replace the provider transport inside the test process only; the application always uses the real Dropbox API.
+On Windows, use quoted absolute paths (e.g. node "C:\\path\\to\\apply-to-backend.mjs" "D:\\projects\\backend").
 
-The API uses a `legalflow` schema, so migrations do not reset or rename unrelated tables. Run migrations once as a deployment step, not concurrently in every server worker. SQL migrations are applied inside a transaction with an advisory lock.
+The installer checks exact integration anchors and all new-file conflicts before it writes anything. It adds the public consent router, service, migration and test, and makes targeted edits to app.js, signed webhook, SMS gateway and studio contact validation. If it reports missing prerequisites or incompatible code, STOP; do not overwrite other files. Merge against the current source or provide the latest backend for a tailored patch. The migration number is 060; if that migration name is already in use, resolve numbering before applying. Review git diff.
 
-All sessions are stored in PostgreSQL. Cookie credentials never enter browser storage. Origin and CSRF checks apply to mutations, including login, registration and uploads. Production cookies require HTTPS. API errors include a request ID and omit credentials, SQL and stack traces.
+In the actual backend run:
 
-Uploaded files are limited by `MAX_FILE_MB` (25 MB by default, at most 100 MB). File signatures are checked. Supported types are PDF, JPEG/PNG/GIF/WebP/AVIF, MP4/MOV, Word, Excel, UTF-8 text and CSV. Content downloads recheck case/owner permissions and stream from Dropbox. Documents never get public shared links.
+```bash
+npm run migrate
+node --test test/sms-recipient-consent.test.js test/twilio-incoming-webhook.test.js
+npm run check
+```
 
-Upload and delete reservations remain durable across a process interruption. Run `node scripts/reconcile-documents.js` periodically to retry interrupted deletions and remove incomplete uploads older than one hour. Normal uploads use unique, stable IDs to avoid duplicates on retry.
+The new test uses fake credentials and an isolated PGlite database; no real SMS or production database. If running older SMS delivery tests, they now need confirmed recipient consent in their test fixtures; do not bypass the consent gate in production.
 
-Health endpoints: `GET /api/health/live`, `GET /api/health/ready`. The latter checks database availability and migration metadata. The owner can check/reconnect Dropbox in Settings.
+## 2. Backend Render environment variables
 
-## Stripe payments
+Keep existing secrets (do not disclose them). Set:
 
-See `../STRIPE_SETUP.md`. Apply migration 002, set backend-only STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET, and register the public backend endpoint `/api/payments/stripe/webhook`. Checkout is hosted by Stripe; no publishable key is needed on the frontend. The raw-body webhook route precedes JSON/CSRF middleware and requires a valid Stripe signature. Customer checkout and verification routes require the existing session, CSRF and invoice permissions.
+```dotenv
+SMS_CONSENT_ENABLED=true
+SMS_CONSENT_NUMBER=+12025550142
+SMS_CONSENT_ALLOWED_ORIGINS=https://relmm.com,https://www.relmm.com
+TWILIO_INCOMING_WEBHOOK_URL=https://platform.relmm.com/api/twilio/sms/incoming
+TWILIO_SMS_ENABLED=false
+```
 
-## Permissions and teams
+Replace the RESERVED DUMMY number with your purchased real number. The same real number must be configured on the public site as VITE_SMS_NUMBER. Example numbers are not permitted by the enrollment API.
 
-Apply migration 003 before starting this version. See `../PERMISSIONS_UPDATE.md`. Permission defaults are stored per manager/staff role, with individual overrides; case and invoice mutations recheck access on the server. Every saved case requires an active staff member and that person’s active manager. Unpaid invoice deletion retains audit/payment history and refuses active or paid checkouts.
+Existing TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN (actual account Auth Token for webhook HMAC validation), TWILIO_MESSAGING_SERVICE_SID (MG...), optional sending API-key credentials, and APP_ENCRYPTION_KEY must be set correctly. If TWILIO_FROM_NUMBER is also set, it must match SMS_CONSENT_NUMBER. Use a dedicated RELMM Messaging Service containing ONLY the one registered US number configured above. Do not rotate the existing APP_ENCRYPTION_KEY just for this feature; consent identifiers depend on it. Changing the sender/service or key intentionally requires fresh consents.
 
-## Automated emails
+The web API may record pending consent while TWILIO_SMS_ENABLED=false (useful for campaign review); nothing is sent by this public POST. No existing attestation-only recipient is automatically enrolled. After campaign approval and Twilio configuration, set TWILIO_SMS_ENABLED=true and redeploy. Email-only signing is unchanged. Choose email for recipients who have not personally opted in.
 
-Apply migration 004 before starting this version. See `../EMAIL_SETUP.md`. Cases and issued invoices queue client notifications; Stripe-confirmed and manually recorded payments queue client, owner, manager and staff receipts. The server runs a durable PostgreSQL outbox worker. SMTP credentials come only from backend `.env`, private `.env.smtp` or process environment. Owners can inspect/retry delivery in Settings. Render free services block SMTP port 465, so this connection needs a paid backend instance.
+## 3. Twilio Messaging Service configuration
 
-## Native app update
+In the dedicated Messaging Service's inbound integration, select Send a webhook, HTTP POST, and enter:
 
-See `../START_HERE.md`. Apply migration 005 before deploying. The API supports securely hashed per-device native sessions without changing the browser CSRF policy. Existing clients continue to use the same web API. Native authorization and payment returns use the existing public frontend /api proxy and legalflow:// scheme. No mobile SMTP/Dropbox/Stripe secrets are distributed.
+https://platform.relmm.com/api/twilio/sms/incoming
+
+Enable Advanced Opt-Out for the service; review the settings before enabling (Twilio may require support to disable later). Configure English keywords START, STOP and HELP, ensuring that the standard opt-out keyword aliases remain supported. Verify inbound messages are delivered to the webhook with OptOutType (START/STOP/HELP). Twilio sends the keyword responses; the backend returns empty TwiML, records signed STOP/START events and sends no duplicate reply. START activation requires exactly START and a pending web request from the last 24 hours.
+
+Suggested Advanced Opt-Out responses (check brand and configured support details before saving):
+- START: RELMM Agreement Notifications: START received. If you submitted the RELMM consent form in the last 24 hours, you're enrolled. Msg frequency varies. Msg & data rates may apply. Reply HELP for help, STOP to opt out. https://relmm.com/sms-consent
+- STOP: RELMM Agreement Notifications: You have unsubscribed. No further program texts will be sent unless you enroll again. https://relmm.com/sms-consent
+- HELP: RELMM Agreement Notifications: For help visit https://relmm.com/sms-support. Msg & data rates may apply. Reply STOP to opt out.
+
+Do not send any unsolicited SMS or signing invitations until the recipient has confirmed. The program uses a web form AND a recipient-initiated START confirmation. STOP is recorded even when enrollment is disabled if the sender/account configuration is still present. Provider suppression is also required; verify real STOP behavior.
+
+## 4. Behavior and test checklist
+
+- Public POST /api/public/sms-consent: exact allowed website origins, JSON consent version and explicit checkbox required, IP rate limiting, no cookies/auth, no SMS sends. The response is the same for any valid phone number; it does not reveal account or subscription status.
+- Database: HMAC-derived phone identifier bound to the program and configured sender/service; stores pending/confirmed/stopped statuses, timestamps, version and signed provider event IDs. No raw message bodies or public-form phone numbers logged. The existing studio signer records still retain their phone numbers for delivery.
+- Proof: pending expires after 24h; only verified Twilio START events can activate a pending request. STOP stops delivery. Duplicate provider IDs are ignored; provider retry does not replay historical changes. Re-enrollment requires a fresh web form and START. HELP is provider handled. Consent version relmm-signing-v1 corresponds to the exact checkbox wording in the companion website.
+- Document Studio: new send/correction validates confirmed consent server-side; every outbound signing SMS rechecks consent, including reminders and scheduled jobs. If STOP occurs after an agreement is sent, later SMS are blocked; email remains available. Old queued/in-flight messages cannot be recalled; provider opt-out enforcement is required for race conditions.
+- Test real controlled number after approval: submit form; attempt send before START (reject); text START; verify welcome and sign invitation; reply HELP; reply STOP; attempt send/reminder (reject); fresh form and START if you want to opt in again. Verify Twilio logs and actual device delivery.
+- Keep the privacy / consent audit retention aligned with client policy. The 24h validity prevents activation of expired requests; records remain for consent/audit evidence and are not automatically purged. Define access, retention and deletion procedures with the client.
+
+## Testing limitations
+
+Patch anchors were checked against the available prior SMS-delivery and webhook source. Isolated database tests, the actual SMS gateway with mock Twilio HTTP calls, CORS/form tests and the existing signed webhook tests passed. The workspace has an older platform snapshot missing some unrelated later Studio modules, so a complete newest-platform build/integration was not verified. Run the full backend and Studio regression suite on your actual backend before deploying. No actual Twilio account changes or live SMS delivery were performed.
