@@ -39,6 +39,7 @@ import { csrf, requireAuth, authThrottle } from "../middleware/auth.js";
 import { env } from "../config/env.js";
 import {moderationRouter} from "../controllers/moderation.controller.js";
 import {termsGuard,termsVersion,termsSections} from "../services/moderation.service.js";
+import {connectRouter} from "../connect/routes.js";
 export const api = Router();
 api.use((req, res, next) => {
   res.setHeader("Cache-Control", "no-store");
@@ -130,6 +131,7 @@ api.use(requireAuth);
 api.use("/moderation",moderationRouter);
 api.use("/account-deletion",accountDeletionRouter);
 api.use(termsGuard);
+api.use("/connect",connectRouter);
 api.post("/push/devices",async(req,res)=>{
  if(!req.nativeSession)return res.status(403).json({error:"Mobile session required"});
  const v=registration.parse(req.body);

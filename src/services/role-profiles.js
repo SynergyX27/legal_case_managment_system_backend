@@ -28,6 +28,7 @@ export const permissionActions = [
   ["team.assign_managers", "Assign managers and all staff"],
   ["workspaces.manage", "Manage workspaces and customer access"],
   ["users.manage", "Manage ordinary user accounts"],
+  ["connect.manage", "Create Connect boards, assign participants and send announcements"],
   ["moderation.manage", "Review confidential content reports and hide reported messages"],
   ["permissions.manage", "Manage role defaults and permission exceptions"],
   ["settings.manage", "Manage integrations and system settings"],
@@ -447,6 +448,7 @@ export const permissionKeys = permissionActions.map(([key]) => key);
 export const profileFor = (id) => roleProfiles.find((p) => p.id === id);
 
 export function eligiblePermission(base, key) {
+  if (key === "connect.manage") return ["owner","manager"].includes(base || "");
   if (key === "moderation.manage") return ["owner","manager"].includes(base || "");
   if (key === "permissions.manage") return false;
   if (key === "document_studio.manage") return ["owner", "manager", "staff"].includes(base || "");
