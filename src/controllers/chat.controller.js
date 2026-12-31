@@ -1,9 +1,10 @@
+import {contacts} from "../taskboard/office-chat.js";
 import {assertNotBlocked} from "../services/moderation.service.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { transaction } from "../config/database.js";
 import { assert } from "../utils/errors.js";
-import { canMessage } from "../services/access.service.js";
+import { canMessage,can } from "../services/access.service.js";
 import { findUser } from "../models/user.model.js";
 import { notify } from "../models/audit.model.js";
 import * as schema from "../validators/schemas.js";
@@ -11,8 +12,13 @@ export async function checkCrewPair(a,b,db){
  if(a?.role!=="crew"&&b?.role!=="crew")return;
  const crew=a.role==="crew"?a:b, office=crew===a?b:a;
  assert(office && ["owner","manager"].includes(office.role),403,"Crew messaging is limited to the office.");
- const allowed=(await db.query("SELECT 1 FROM legalflow.crew_profiles WHERE user_id=$1 AND ($2='owner' OR manager_id=$3)",[crew.id,office.role,office.id])).rowCount;
- assert(allowed,403,"This office contact is unavailable.");
+ assert(office.status==="Active"&&(!office.role_profile||can(office,"chat.use")),403,"Office messaging permission required.");
+ // Authorized office accounts may initiate direct contact with any active crew.
+ // Crew can only start with an assigned attendance manager or reply to existing office history.
+ if(a.role==="crew"){
+  const allowed=(await contacts(db,a)).some(contact=>contact.id===office.id);
+  assert(allowed,403,"This office contact is unavailable.");
+ }
 }
 export async function startChat(req, res) {
   const { otherId } = z.object({ otherId: schema.id }).parse(req.body);
@@ -94,7 +100,7 @@ export async function sendMessage(req, res) {
       `${req.user.name} sent a message`,
       "/communications",
       {key:"direct:"+messageId,payload:{title:"New message",body:"You have a new message.",channelId:"messages",
-       data:{type:"direct",conversationId:req.params.id}}},
+       data:other.role==="crew"?{type:"office",contactId:req.user.id}:{type:"direct",conversationId:req.params.id}}},
     );
   });
   res.status(201).json({ ok: true });

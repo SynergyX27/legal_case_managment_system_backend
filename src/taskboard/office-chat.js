@@ -1,3 +1,4 @@
+import {can} from "../services/access.service.js";
 import {assertNotBlocked} from "../services/moderation.service.js";
 import {chatUpload,inspectChatFile} from "./chat-file.js";
 import {createHash} from "node:crypto";
@@ -15,14 +16,18 @@ import {notify} from "../models/audit.model.js";
 // not remove access to the office while the login account remains active.
 export async function contacts(db,user){
  assert(user.role==="crew",403,"Crew office inbox access required.");
- return (await db.query(`SELECT u.id,u.name,u.avatar_version AS "avatarVersion",u.role,(u.id=p.manager_id) AS "isAttendanceManager" FROM legalflow.users u
- JOIN legalflow.crew_profiles p ON p.user_id=$1
- WHERE u.deleted_at IS NULL AND u.status='Active'
- AND (u.role='owner' OR (u.role='manager' AND (u.id=p.manager_id OR EXISTS(
- SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id
- LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE tc.user_id=p.user_id
- AND COALESCE(NULLIF(a.data->>'attendanceManagerId',''),c.manager_id,a.standalone_manager_id)=u.id))))
- ORDER BY CASE WHEN u.id=p.manager_id THEN 0 ELSE 1 END,u.name`,[user.id])).rows;
+ return (await db.query(`SELECT u.id,u.name,u.avatar_version AS "avatarVersion",u.role,
+  (u.id=p.manager_id OR EXISTS(SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id
+   LEFT JOIN legalflow.cases ca ON ca.id=a.case_id WHERE tc.user_id=$1 AND COALESCE(NULLIF(a.data->>'attendanceManagerId',''),ca.manager_id,a.standalone_manager_id)=u.id)) AS "isAttendanceManager"
+  FROM legalflow.users u LEFT JOIN legalflow.crew_profiles p ON p.user_id=$1
+  WHERE u.deleted_at IS NULL AND u.status='Active' AND u.role IN ('owner','manager')
+  AND (u.id=p.manager_id OR EXISTS(SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id
+   LEFT JOIN legalflow.cases ca ON ca.id=a.case_id WHERE tc.user_id=$1 AND COALESCE(NULLIF(a.data->>'attendanceManagerId',''),ca.manager_id,a.standalone_manager_id)=u.id)
+   OR EXISTS(SELECT 1 FROM legalflow.conversations c JOIN legalflow.conversation_members cm ON cm.conversation_id=c.id AND cm.user_id=$1
+    JOIN legalflow.conversation_members om ON om.conversation_id=c.id AND om.user_id=u.id
+    JOIN legalflow.messages m ON m.conversation_id=c.id
+    WHERE c.pair=CASE WHEN u.id<$1 THEN u.id||':'||$1 ELSE $1||':'||u.id END))
+  ORDER BY CASE WHEN u.id=p.manager_id THEN 0 ELSE 1 END,u.name`,[user.id])).rows;
 }
 async function thread(db,user,officeId){
  const allowed=await contacts(db,user);
@@ -35,16 +40,13 @@ async function thread(db,user,officeId){
  return id;
 }
 export async function officeMembers(db,user,crewId=null){
- assert(["owner","manager"].includes(user.role),403,"Office access required.");
+ assert(["owner","manager"].includes(user.role)&&(!user.role_profile||can(user,"chat.use")),403,"Office messaging permission required.");
  return (await db.query(`SELECT u.id,u.name,u.avatar_version AS "avatarVersion",c.id AS conversation,
-  m.text AS preview,m.at FROM legalflow.crew_profiles p JOIN legalflow.users u ON u.id=p.user_id
+  m.text AS preview,m.at FROM legalflow.users u
   LEFT JOIN legalflow.conversations c ON c.pair=CASE WHEN u.id<$1 THEN u.id||':'||$1 ELSE $1||':'||u.id END
   LEFT JOIN LATERAL (SELECT text,at FROM legalflow.messages WHERE conversation_id=c.id AND legalflow.content_message_visible($1,user_id,moderated_at) ORDER BY at DESC,id DESC LIMIT 1) m ON true
-  WHERE ($2='owner' OR p.manager_id=$1 OR EXISTS(
-   SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id
-   LEFT JOIN legalflow.cases ca ON ca.id=a.case_id WHERE tc.user_id=p.user_id
-   AND COALESCE(NULLIF(a.data->>'attendanceManagerId',''),ca.manager_id,a.standalone_manager_id)=$1)) AND u.deleted_at IS NULL AND u.status='Active' AND ($3::text IS NULL OR u.id=$3)
-  ORDER BY m.at DESC NULLS LAST,u.name LIMIT 500`,[user.id,user.role,crewId])).rows;
+  WHERE u.role='crew' AND u.deleted_at IS NULL AND u.status='Active' AND ($2::text IS NULL OR u.id=$2)
+  ORDER BY m.at DESC NULLS LAST,u.name LIMIT 500`,[user.id,crewId])).rows;
 }
 async function officeThread(db,user,crewId){
  const crew=(await officeMembers(db,user,crewId)).find(c=>c.id===crewId);
@@ -183,7 +185,7 @@ export function officeChatRoutes(router){
     LEFT JOIN legalflow.messages last ON last.id=cm.last_read_id AND last.conversation_id=c.id
     LEFT JOIN LATERAL (SELECT text,at FROM legalflow.messages WHERE conversation_id=c.id AND legalflow.content_message_visible($2,user_id,moderated_at) ORDER BY at DESC,id DESC LIMIT 1) m ON true
     WHERE c.pair=$1`,[pair,req.user.id])).rows[0];
-   Object.assign(contact,{preview:row?.text??null,at:row?.at??null,unread:row?.unread??0});
+   Object.assign(contact,{conversationId:row?.id??null,preview:row?.text??null,at:row?.at??null,unread:row?.unread??0});
   }
   res.set("Cache-Control","private, no-store").json(result);
  });

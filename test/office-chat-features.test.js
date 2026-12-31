@@ -40,7 +40,16 @@ test("office message search and export respect conversation access",async()=>{
   const manager={id:"m",role:"manager"},crew={id:"c",role:"crew"};
   assert.equal((await call("GET /office-crew/:id/messages",manager,"c",{q:"inspection"})).messages.length,1);
   assert.equal((await call("GET /office-inbox/:officeId/messages",crew,"m",{export:"1"})).messages.length,2);
-  await assert.rejects(call("GET /office-crew/:id/messages",{id:"other",role:"manager"},"c"));
+  // A manager can start an independent conversation without reading another manager's messages.
+  await assert.rejects(call("GET /office-inbox/:officeId/messages",crew,"other"));
+  assert.equal((await call("GET /office-crew/:id/messages",{id:"other",role:"manager"},"c")).messages.length,0);
+  await assert.rejects(call("GET /office-inbox/:officeId/messages",crew,"other"));
+  await db.query("INSERT INTO legalflow.messages(id,conversation_id,user_id,text) SELECT '00000000-0000-4000-8000-000000000004',id,'other','New office message' FROM legalflow.conversations WHERE pair='c:other'");
+  const list=await call("GET /office-inbox",crew);
+  assert(list.some(p=>p.id==="other"&&p.preview==="New office message"&&p.conversationId));
+  assert.equal((await call("GET /office-inbox/:officeId/messages",crew,"other")).messages.length,1);
+  assert.equal((await call("GET /office-crew/:id/messages",manager,"c")).messages.length,2);
+  await assert.rejects(call("GET /office-crew/:id/messages",{id:"other",role:"manager",role_profile:"manager",status:"Active",permissions:{"chat.use":false}},"c"));
   assert(handlers["POST /office-crew/:id/attachment"]);
   assert(handlers["POST /office-inbox/:id/attachment"]);
  }finally{pool.query=query;pool.connect=connect;await pool.end();await db.close();}

@@ -101,6 +101,20 @@ test("Connect via real app: route mounting, authorized board creation, private s
     };
     const terms = await expect(call(null, "/terms-of-use"), 200);
     for(const u of ["o","m","c","d"])await expect(call(u,"/moderation/terms","POST",{version:terms.version,accepted:true}),200);
+    // Office can initiate direct messaging with an unassigned crew member; crew cannot discover or initiate arbitrary contacts.
+    await expect(call("other","/moderation/terms","POST",{version:terms.version,accepted:true}),200);
+    await expect(call("c","/taskboard/office-inbox/other/messages"),403);
+    const direct=await expect(call("other","/conversations","POST",{otherId:"c"}),200);
+    await expect(call("other","/conversations/"+direct.id+"/messages","POST",{text:"Office direct message"}),201);
+    const officeInbox=await expect(call("c","/taskboard/office-inbox"),200);
+    assert(officeInbox.some(x=>x.id==="other"&&x.conversationId===direct.id&&x.preview==="Office direct message"));
+    assert.equal((await expect(call("c","/taskboard/office-inbox/other/messages"),200)).messages[0].body,"Office direct message");
+    await expect(call("c","/taskboard/office-inbox/other/messages","POST",{body:"Crew reply",clientId:randomUUID()}),200);
+    assert.equal((await expect(call("other","/taskboard/office-crew/c/messages"),200)).messages.length,2);
+    await expect(call("c","/taskboard/office-inbox/d/messages"),403);
+    await expect(call("d","/conversations/"+direct.id+"/messages","POST",{text:"Not my conversation"}),403);
+    // Existing service attendance manager can be reached before an office message exists.
+    await expect(call("c","/taskboard/office-inbox/m/messages"),200);
     assert((await expect(call("o","/connect/admin/users"),200)).some(u=>u.id==="c"));
     await expect(call("c","/connect/admin/users"),403);
     await expect(call("other","/connect/admin/boards"),403);
