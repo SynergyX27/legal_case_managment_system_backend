@@ -38,7 +38,7 @@ async function membership(db,boardId,userId,type){
 }
 async function assignment(db,id){
  if(!id)return null;
- return one(db,"SELECT id,data->>'status' AS status,data->>'title' AS title FROM legalflow.task_assignments WHERE id=$1 FOR SHARE",[id]);
+ return one(db,"SELECT a.id,a.data->>'status' AS status,a.data->>'title' AS title,coalesce(c.manager_id,a.standalone_manager_id) AS manager_id FROM legalflow.task_assignments a LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE a.id=$1 FOR SHARE OF a",[id]);
 }
 async function assigned(db,a,userId){
  if(!a)return false;
@@ -64,7 +64,8 @@ async function getContext(db,user,id){
  const closedMember=!!(await one(db,"SELECT 1 FROM legalflow.connect_closed_members WHERE thread_id=$1 AND user_id=$2",[t.id,user.id]));
  const other=t.kind==="walkie"?(t.peer_a===user.id?t.peer_b:t.peer_a):null;
  const peerAssigned=!!a&&!!other&&await assigned(db,a.id,other);
- const permitted=access(user,{thread,board,staff,subjectMember,assigned:member,closedMember,peerAssigned,assignmentStatus:a?.status,assignmentExists:!!a});
+ const assignmentOffice=!!a&&(user.role==="owner"||(user.role==="manager"&&a.manager_id===user.id));
+ const permitted=access(user,{thread,board,staff,subjectMember,assigned:member,closedMember,peerAssigned,assignmentOffice,officeCanSend:user.role==="owner"||user.permissions?.["cases.edit"]===true,assignmentStatus:a?.status,assignmentExists:!!a});
  assert(permitted.read,404,"Conversation unavailable.");
  return {thread,board,a,other,...permitted};
 }
@@ -75,7 +76,7 @@ async function participants(db,ctx,user){
    return (await q(db,"SELECT m.user_id FROM legalflow.connect_board_members m JOIN legalflow.users u ON u.id=m.user_id WHERE m.board_id=$1 AND m.member_type='staff' AND u.status='Active' AND u.deleted_at IS NULL ORDER BY m.user_id",[t.board_id])).map(x=>x.user_id);
  }
  if(t.kind==="walkie")return [ctx.other];
- if(t.kind==="site")return (await q(db,"SELECT user_id FROM legalflow.task_crew WHERE assignment_id=$1 AND user_id<>$2 ORDER BY user_id FOR SHARE",[t.assignment_id,user.id])).map(x=>x.user_id);
+ if(t.kind==="site"){const ids=(await q(db,"SELECT user_id FROM legalflow.task_crew WHERE assignment_id=$1 AND user_id<>$2 ORDER BY user_id FOR SHARE",[t.assignment_id,user.id])).map(x=>x.user_id);if(ctx.a?.manager_id&&ctx.a.manager_id!==user.id)ids.push(ctx.a.manager_id);return ids;}
  return [];
 }
 async function send(db,ctx,user,clientId,text,file=null,buffer=null){
@@ -197,12 +198,14 @@ connectRouter.get("/unread",async(req,res)=>{
  JOIN legalflow.connect_threads t ON t.id=m.thread_id
  LEFT JOIN legalflow.connect_boards b ON b.id=t.board_id
  LEFT JOIN legalflow.task_assignments a ON a.id=t.assignment_id
+ LEFT JOIN legalflow.cases ac ON ac.id=a.case_id
  LEFT JOIN legalflow.connect_reads r ON r.thread_id=t.id AND r.user_id=$1
  WHERE m.hidden_at IS NULL AND m.actor_id IS DISTINCT FROM $1 AND m.id>COALESCE(r.through,0)
  AND (t.kind='status' OR m.actor_id IS NULL OR NOT legalflow.content_pair_blocked($1,m.actor_id))
  AND ((t.kind='status' AND t.subject_id=$1)
  OR (t.kind='board' AND ($2='owner' OR ($2 IN ('manager','staff') AND EXISTS(SELECT 1 FROM legalflow.connect_board_members bm WHERE bm.board_id=t.board_id AND bm.user_id=$1 AND bm.member_type='staff'))
  OR (t.subject_id=$1 AND b.kind=$2 AND EXISTS(SELECT 1 FROM legalflow.connect_board_members bm WHERE bm.board_id=t.board_id AND bm.user_id=$1 AND bm.member_type='participant'))))
+ OR (t.kind='site' AND a.id IS NOT NULL AND ($2='owner' OR ($2='manager' AND coalesce(ac.manager_id,a.standalone_manager_id)=$1)))
  OR ($2='crew' AND t.kind IN ('site','walkie') AND (t.kind='site' OR $1 IN(t.peer_a,t.peer_b)) AND
  (((t.closed_at IS NOT NULL OR a.id IS NULL OR a.data->>'status' IN ('Completed','Cancelled')) AND EXISTS(SELECT 1 FROM legalflow.connect_closed_members cm WHERE cm.thread_id=t.id AND cm.user_id=$1))
  OR (t.closed_at IS NULL AND a.id IS NOT NULL AND COALESCE(a.data->>'status','') NOT IN ('Completed','Cancelled') AND EXISTS(SELECT 1 FROM legalflow.task_crew tc WHERE tc.assignment_id=t.assignment_id AND tc.user_id=$1)))))`,[req.user.id,req.user.role]);
@@ -227,17 +230,57 @@ connectRouter.get("/threads",async(req,res)=>{
      FROM legalflow.connect_threads t
      LEFT JOIN legalflow.connect_boards b ON b.id=t.board_id
      LEFT JOIN legalflow.task_assignments a ON a.id=t.assignment_id
+ LEFT JOIN legalflow.cases ac ON ac.id=a.case_id
      LEFT JOIN legalflow.users subject ON subject.id=t.subject_id
      LEFT JOIN legalflow.users peer ON peer.id=CASE WHEN t.peer_a=$1 THEN t.peer_b ELSE t.peer_a END
      WHERE (t.kind='status' AND t.subject_id=$1)
       OR (t.kind='board' AND (($2='owner') OR ($2 IN ('manager','staff') AND EXISTS(SELECT 1 FROM legalflow.connect_board_members m WHERE m.board_id=t.board_id AND m.user_id=$1 AND m.member_type='staff'))
        OR (t.subject_id=$1 AND b.kind=$2 AND EXISTS(SELECT 1 FROM legalflow.connect_board_members m WHERE m.board_id=t.board_id AND m.user_id=$1 AND m.member_type='participant'))))
-      OR ($2='crew' AND t.kind IN ('site','walkie') AND (t.kind='site' OR $1 IN (t.peer_a,t.peer_b)) AND
+      OR (t.kind='site' AND a.id IS NOT NULL AND ($2='owner' OR ($2='manager' AND coalesce(ac.manager_id,a.standalone_manager_id)=$1)))
+ OR ($2='crew' AND t.kind IN ('site','walkie') AND (t.kind='site' OR $1 IN (t.peer_a,t.peer_b)) AND
        (((t.closed_at IS NOT NULL OR a.id IS NULL OR a.data->>'status' IN ('Completed','Cancelled')) AND EXISTS(SELECT 1 FROM legalflow.connect_closed_members m WHERE m.thread_id=t.id AND m.user_id=$1))
         OR (t.closed_at IS NULL AND a.id IS NOT NULL AND COALESCE(a.data->>'status','') NOT IN ('Completed','Cancelled') AND EXISTS(SELECT 1 FROM legalflow.task_crew tc WHERE tc.assignment_id=t.assignment_id AND tc.user_id=$1))))
      ORDER BY (t.kind='status') DESC, (SELECT max(m.id) FROM legalflow.connect_messages m WHERE m.thread_id=t.id) DESC NULLS LAST,t.created_at DESC,t.id LIMIT $3 OFFSET $4`,[req.user.id,req.user.role,v.limit,v.offset]);
    return rows;
  });res.json({items,nextOffset:v.offset+items.length,hasMore:items.length===v.limit});
+});
+// Site Groups: one card per accessible assignment, independently of the number of private threads.
+const siteScope=`($2='owner' OR ($2='manager' AND coalesce(c.manager_id,a.standalone_manager_id)=$1)
+ OR ($2='crew' AND (EXISTS(SELECT 1 FROM legalflow.task_crew tc WHERE tc.assignment_id=a.id AND tc.user_id=$1)
+ OR EXISTS(SELECT 1 FROM legalflow.connect_closed_members cm WHERE cm.thread_id=t.id AND cm.user_id=$1))))`;
+connectRouter.get("/site-groups",async(req,res)=>{
+ const v=z.object({limit:z.coerce.number().int().min(1).max(100).default(50),offset:z.coerce.number().int().min(0).max(50000).default(0),q:z.string().trim().max(200).default("")}).parse(req.query);
+ const rows=await q(pool,`SELECT a.id,a.data->>'title' AS title,a.data->>'status' AS status,
+ a.data->>'date' AS date,coalesce(nullif(c.data->>'residentAddress',''),c.data->>'address',a.data->'location'->>'address') AS address,
+ t.id AS "threadId",t.closed_at,
+ (SELECT count(*)::int FROM legalflow.task_crew tc WHERE tc.assignment_id=a.id) AS "crewCount"
+ FROM legalflow.task_assignments a LEFT JOIN legalflow.cases c ON c.id=a.case_id
+ LEFT JOIN legalflow.connect_threads t ON t.thread_key='site:'||a.id
+ WHERE ${siteScope} AND (t.id IS NOT NULL OR EXISTS(SELECT 1 FROM legalflow.task_crew tc WHERE tc.assignment_id=a.id))
+ AND ($3='' OR strpos(lower(concat_ws(' ',a.data->>'title',c.data->>'residentAddress',c.data->>'address',a.data->'location'->>'address')) ,lower($3))>0)
+ ORDER BY (COALESCE(a.data->>'status','') IN ('Completed','Cancelled') OR t.closed_at IS NOT NULL),a.data->>'date' DESC NULLS LAST,a.id
+ LIMIT $4 OFFSET $5`,[req.user.id,req.user.role,v.q,v.limit+1,v.offset]);
+ res.json({items:rows.slice(0,v.limit),hasMore:rows.length>v.limit,nextOffset:v.offset+Math.min(rows.length,v.limit)});
+});
+connectRouter.get("/assignments/:id/channels",async(req,res)=>{
+ const id=uid.parse(req.params.id);
+ const result=await transaction(async db=>{
+   const a=await assignment(db,id);assert(a,404,"Assignment unavailable.");
+   const office=req.user.role==="owner"||(req.user.role==="manager"&&a.manager_id===req.user.id);
+   const site=await one(db,"SELECT * FROM legalflow.connect_threads WHERE thread_key=$1",["site:"+id]);
+   const member=req.user.role==="crew"&&await assigned(db,id,req.user.id);
+   const historical=req.user.role==="crew"&&site&&await one(db,"SELECT 1 FROM legalflow.connect_closed_members WHERE thread_id=$1 AND user_id=$2",[site.id,req.user.id]);
+   assert(office||member||historical,404,"Assignment unavailable.");
+   const group=site||(!closedStatus(a.status)&&(await one(db,"SELECT 1 FROM legalflow.task_crew WHERE assignment_id=$1 LIMIT 1",[id]))?await ensureThread(db,"site:"+id,"site",{assignmentId:id}):null);
+   const shared=group&&(office||((group.closed_at||closedStatus(a.status))?historical:member))?{id:group.id,kind:"site",assignment_id:id,assignment_title:a.title,status:a.status,closed_at:group.closed_at}:null;
+   // Office staff never receive crew-to-crew private thread IDs or previews.
+   const walkies=req.user.role==="crew"?await q(db,`SELECT t.id,t.kind,t.assignment_id,$3::text AS assignment_title,$4::text AS status,t.closed_at,u.name AS peer_name
+   FROM legalflow.connect_threads t JOIN legalflow.users u ON u.id=CASE WHEN t.peer_a=$1 THEN t.peer_b ELSE t.peer_a END
+   WHERE t.assignment_id=$2 AND t.kind='walkie' AND $1 IN(t.peer_a,t.peer_b)
+   AND ((t.closed_at IS NULL AND $4 NOT IN ('Completed','Cancelled') AND $5::boolean) OR EXISTS(SELECT 1 FROM legalflow.connect_closed_members cm WHERE cm.thread_id=t.id AND cm.user_id=$1))
+   ORDER BY u.name,t.id`,[req.user.id,id,a.title,a.status,!!member]):[];
+   return {id,title:a.title,status:a.status,closed:!!group?.closed_at||closedStatus(a.status),group:shared,walkies};
+ });res.json(result);
 });
 connectRouter.get("/assignments/:id/peers",async(req,res)=>{
  assert(req.user.role==="crew",403,"Crew access required.");
@@ -268,9 +311,9 @@ connectRouter.get("/threads/:id/messages",async(req,res)=>{
        (SELECT json_build_object('name',f.name,'mime',f.mime,'bytes',f.bytes) FROM legalflow.connect_message_attachments f WHERE f.message_id=m.id) AS attachment
      FROM legalflow.connect_messages m
      LEFT JOIN legalflow.users u ON u.id=m.actor_id WHERE m.thread_id=$1 AND m.hidden_at IS NULL
-     AND ($2::bigint IS NULL OR m.id<$2)
+     AND ($2::bigint IS NULL OR (m.sent_at,m.id)<(SELECT prior.sent_at,prior.id FROM legalflow.connect_messages prior WHERE prior.id=$2 AND prior.thread_id=m.thread_id))
      AND ($5='status' OR m.actor_id IS NULL OR m.actor_id=$3 OR NOT legalflow.content_pair_blocked($3,m.actor_id))
-     ORDER BY m.id DESC LIMIT $4`,[c.thread.id,v.before??null,req.user.id,v.limit+1,c.thread.kind]);
+     ORDER BY m.sent_at DESC,m.id DESC LIMIT $4`,[c.thread.id,v.before??null,req.user.id,v.limit+1,c.thread.kind]);
    const messages=rows.slice(0,v.limit).reverse().map(m=>({id:m.id,body:m.body,sentAt:m.sent_at,attachment:m.attachment,...publishedIdentity({kind:c.thread.kind,actorId:m.actor_id,actorName:m.name,actorRole:m.role,viewerId:req.user.id}),
      ...(officeRole(req.user)&&c.thread.kind==="board"?{auditActorId:m.actor_id,auditActorName:m.name}:{})}));
    return {messages,canSend:c.send,hasOlder:rows.length>v.limit};
@@ -307,8 +350,8 @@ connectRouter.post("/threads/:id/read",async(req,res)=>{
  await transaction(async db=>{
    const c=await getContext(db,req.user,req.params.id);
    const id=seq.parse(req.body?.through);
-   const row=await one(db,"SELECT id::text AS through FROM legalflow.connect_messages WHERE thread_id=$1 AND id=$2",[c.thread.id,id]);
-   assert(row,404,"Message unavailable.");const through=row.through;
+   const row=await one(db,"SELECT max(m.id)::text AS through FROM legalflow.connect_messages m JOIN legalflow.connect_messages cursor ON cursor.thread_id=m.thread_id AND cursor.id=$2 WHERE m.thread_id=$1 AND (m.sent_at,m.id)<=(cursor.sent_at,cursor.id)",[c.thread.id,id]);
+   assert(row?.through,404,"Message unavailable.");const through=row.through;
    await db.query(`INSERT INTO legalflow.connect_reads(thread_id,user_id,through) VALUES($1,$2,$3) ON CONFLICT(thread_id,user_id) DO UPDATE SET through=greatest(connect_reads.through,EXCLUDED.through)`,[c.thread.id,req.user.id,through]);
  });res.json({ok:true});
 });

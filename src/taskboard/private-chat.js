@@ -10,11 +10,11 @@ import {env} from "../config/env.js";
 import {z} from "zod";
 import {pool,transaction} from "../config/database.js";
 import {assert} from "../utils/errors.js";
-const joins=`FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id JOIN legalflow.users u ON u.id=tc.user_id`;
+const joins=`FROM (SELECT assignment_id,user_id FROM legalflow.task_crew UNION SELECT t.assignment_id,cm.user_id FROM legalflow.connect_closed_members cm JOIN legalflow.connect_threads t ON t.id=cm.thread_id WHERE t.kind='site' AND t.assignment_id IS NOT NULL) tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id JOIN legalflow.users u ON u.id=tc.user_id`;
 const scope=`($2='owner' OR ($2='manager' AND coalesce(c.manager_id,a.standalone_manager_id)=$1) OR tc.user_id=$1 OR
  (a.data->>'leadId'=$1 AND a.data->'chatGrants'->($1::text) ? tc.user_id AND EXISTS(SELECT 1 FROM legalflow.task_crew lc WHERE lc.assignment_id=a.id AND lc.user_id=$1)))`;
 const reads=`LEFT JOIN legalflow.field_reads r ON r.assignment_id=a.id AND r.member_id=tc.user_id AND r.reader=$1`;
-export async function allowed(db,req){const result=await db.query(`SELECT a.id ${joins} WHERE ${scope} AND a.id=$3 AND tc.user_id=$4 FOR SHARE OF a,tc`,[req.user.id,req.user.role,req.params.id,req.params.member]);assert(result.rowCount,403,"Conversation access unavailable.");}
+export async function allowed(db,req,write=false){const result=await db.query(`SELECT a.id,a.data->>'status' AS status,EXISTS(SELECT 1 FROM legalflow.connect_threads t WHERE t.thread_key='site:'||a.id AND t.closed_at IS NOT NULL) AS closed ${joins} WHERE ${scope} AND a.id=$3 AND tc.user_id=$4 FOR SHARE OF a`,[req.user.id,req.user.role,req.params.id,req.params.member]);assert(result.rowCount,403,"Conversation access unavailable.");const canSend=!result.rows[0].closed&&!["Completed","Cancelled"].includes(result.rows[0].status)&&(req.user.role!=="manager"||req.user.permissions?.["cases.edit"]===true);if(write)assert(canSend,403,"This assignment conversation is read-only.");return canSend;}
 async function propertyRecipient(db,req){
  const target=req.params.member;
  let recipient=target;
@@ -38,7 +38,7 @@ export function privateChat(router,assignment,signal){
   const {rows}=await pool.query(`SELECT a.id AS assignment,tc.user_id AS member,u.name,
    CASE WHEN tc.user_id=$1 THEN coalesce(c.manager_id,a.standalone_manager_id) ELSE tc.user_id END AS "peerId",
    CASE WHEN tc.user_id=$1 THEN (SELECT name FROM legalflow.users WHERE id=coalesce(c.manager_id,a.standalone_manager_id)) ELSE u.name END AS "peerName",
-   u.avatar_version AS "avatarVersion",a.data->>'title' AS title,coalesce(nullif(c.data->>'residentAddress',''),c.data->>'address',a.data->'location'->>'address') AS address,
+   u.avatar_version AS "avatarVersion",a.data->>'status' AS status,a.data->>'title' AS title,coalesce(nullif(c.data->>'residentAddress',''),c.data->>'address',a.data->'location'->>'address') AS address,
    count(m.id) FILTER(WHERE m.user_id<>$1 AND m.id>coalesce(r.through,0))::int AS unread,max(m.sent_at) AS "lastAt",
    (array_agg(m.body ORDER BY m.id DESC) FILTER(WHERE m.id IS NOT NULL))[1] AS preview ${joins} ${reads}
    LEFT JOIN legalflow.task_messages m ON m.assignment_id=a.id AND m.member_id=tc.user_id AND legalflow.content_message_visible($1,m.user_id,m.moderated_at)
@@ -74,10 +74,10 @@ export function privateChat(router,assignment,signal){
  router.get(path,async(req,res)=>{
   const before=z.string().regex(/^[1-9]\d{0,17}$/).optional().parse(req.query.before);
   const search=z.string().trim().max(200).default("").parse(req.query.q);
-  const rows=await transaction(async db=>{await allowed(db,req);return (await db.query(`SELECT m.id::text,m.user_id AS "authorId",u.name AS "authorName",u.avatar_version AS "avatarVersion",m.sent_at AS "sentAt",body,
+  const result=await transaction(async db=>{const canSend=await allowed(db,req);const rows=(await db.query(`SELECT m.id::text,m.user_id AS "authorId",u.name AS "authorName",u.avatar_version AS "avatarVersion",m.sent_at AS "sentAt",body,
    (SELECT json_build_object('name',f.name,'mime',f.mime,'bytes',f.bytes) FROM legalflow.task_message_attachments f WHERE f.message_id=m.id) AS attachment
-   FROM legalflow.task_messages m JOIN legalflow.users u ON u.id=m.user_id WHERE assignment_id=$1 AND member_id=$2 AND legalflow.content_message_visible($5,m.user_id,m.moderated_at) AND ($3::bigint IS NULL OR m.id<$3) AND ($4='' OR strpos(lower(m.body),lower($4))>0) ORDER BY m.id DESC LIMIT 51`,[req.params.id,req.params.member,before??null,search,req.user.id])).rows;});
-  res.json({messages:rows.slice(0,50).reverse(),hasOlder:rows.length>50});
+   FROM legalflow.task_messages m JOIN legalflow.users u ON u.id=m.user_id WHERE assignment_id=$1 AND member_id=$2 AND legalflow.content_message_visible($5,m.user_id,m.moderated_at) AND ($3::bigint IS NULL OR m.id<$3) AND ($4='' OR strpos(lower(m.body),lower($4))>0) ORDER BY m.id DESC LIMIT 51`,[req.params.id,req.params.member,before??null,search,req.user.id])).rows;return {rows,canSend};});
+  res.json({messages:result.rows.slice(0,50).reverse(),hasOlder:result.rows.length>50,canSend:result.canSend});
  });
  const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:10*1024*1024,files:1,fields:2}});
  router.post(path+"/attachment",upload.single("file"),async(req,res)=>{
@@ -92,7 +92,7 @@ export function privateChat(router,assignment,signal){
   const name=file.originalname.replace(/[\\/\x00-\x1f]/g,"_").slice(0,240)||"attachment";
   const hash=createHash("sha256").update(file.buffer).digest("hex");
   const result=await transaction(async db=>{
-   await allowed(db,req);await checkPropertyBlock(db,req);
+   await allowed(db,req,true);await checkPropertyBlock(db,req);
    const lockKey=JSON.stringify([req.params.id,req.user.id,clientId]);
    await db.query("SELECT pg_advisory_xact_lock(hashtext($1))",[lockKey]);
    const existing=(await db.query(`SELECT m.id,m.member_id,m.body,f.sha256,f.name,f.mime,f.bytes FROM legalflow.task_messages m
@@ -131,7 +131,7 @@ export function privateChat(router,assignment,signal){
  });
  router.post(path,async(req,res)=>{
   const {clientId,body}=z.object({clientId:z.string().uuid(),body:z.string().trim().min(1).max(4000)}).parse(req.body);
-  const result=await transaction(async db=>{const a=await assignment(db,req.user,req.params.id);await allowed(db,req);await checkPropertyBlock(db,req);
+  const result=await transaction(async db=>{const a=await assignment(db,req.user,req.params.id);await allowed(db,req,true);await checkPropertyBlock(db,req);
    const r=await db.query(`INSERT INTO legalflow.task_messages(assignment_id,member_id,user_id,client_id,body) VALUES($1,$2,$3,$4,$5) ON CONFLICT(assignment_id,user_id,client_id) DO UPDATE SET client_id=excluded.client_id WHERE task_messages.member_id=excluded.member_id AND task_messages.body=excluded.body RETURNING id::text,user_id AS "authorId",body,sent_at AS "sentAt"`,[a.id,req.params.member,req.user.id,clientId,body]);assert(r.rowCount,409,"Duplicate message identifier.");await pushPropertyMessage(db,req,r.rows[0].id);return {a,msg:r.rows[0]};});
   signal(result.a);res.json({...result.msg,authorName:req.user.name});
  });

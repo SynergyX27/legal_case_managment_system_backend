@@ -9,7 +9,7 @@ test("Connect via real app: route mounting, authorized board creation, private s
   const db = await PGlite.create();
   const folder = new URL("../migrations/", import.meta.url);
   for (const f of (await readdir(folder))
-    .filter((x) => x.endsWith(".sql"))
+    .filter((x) => x.endsWith(".sql") && !x.startsWith("063_"))
     .sort())
     await db.exec(await readFile(new URL(f, folder), "utf8"));
   await db.exec(`
@@ -28,6 +28,11 @@ test("Connect via real app: route mounting, authorized board creation, private s
  INSERT INTO legalflow.task_assignments(id,case_id,data) VALUES('job','case','{"title":"Service","status":"Scheduled","leadId":"c"}');
  INSERT INTO legalflow.task_crew(assignment_id,user_id) VALUES('job','c'),('job','d');
  `);
+  // Simulate a previously deployed database, including legacy private and shared history.
+  await db.query("INSERT INTO legalflow.task_messages(assignment_id,member_id,user_id,client_id,body,sent_at) VALUES ('job',NULL,'m',$1,'Historic public message','2026-01-01'),('job','c','m',$2,'Historic private message','2026-01-02')",[randomUUID(),randomUUID()]);
+  await db.exec(await readFile(new URL("063_unified_assignment_connect.sql",folder),"utf8"));
+  const copied=await db.query("SELECT body,source_task_message_id FROM legalflow.connect_messages WHERE source_task_message_id IS NOT NULL");
+  assert.equal(copied.rows.length,1);assert.equal(copied.rows[0].body,"Historic public message");
   const socket = new PGLiteSocketServer({ db, host: "127.0.0.1", port: 0 });
   await socket.start();
   Object.assign(process.env, {
@@ -155,6 +160,33 @@ test("Connect via real app: route mounting, authorized board creation, private s
     for(const u of ["c","d","other","s","review"])await expect(call(u,"/connect/admin/announcements"),403);
     assert((await expect(call("c","/connect/threads/"+status.id+"/messages"),200)).messages.some(m=>m.body==="Old office announcement"));
 
+    // Unified site: same thread ID for office and crew, one group card per assignment.
+    const groupCards=await expect(call("o","/connect/site-groups"),200);
+    assert.equal(groupCards.items.filter(g=>g.id==="job").length,1);
+    const crewChannels=await expect(call("c","/connect/assignments/job/channels"),200);
+    const officeChannels=await expect(call("m","/connect/assignments/job/channels"),200);
+    assert.equal(crewChannels.group.id,site.id);
+    assert.equal(officeChannels.group.id,site.id);
+    await expect(call("other","/connect/assignments/job/channels"),404);
+    await expect(call("s","/connect/assignments/job/channels"),404);
+    const groupPath="/connect/threads/"+site.id+"/messages";
+    await expect(call("m",groupPath,"POST",{clientId:randomUUID(),body:"One shared group message"}),201);
+    const sharedHistory=(await expect(call("c",groupPath),200)).messages;
+    assert.equal(sharedHistory[0].body,"Historic public message");
+    assert(sharedHistory.some(x=>x.body==="One shared group message"));
+    assert(!sharedHistory.some(x=>x.body==="Historic private message"));
+    await expect(call("other",groupPath),404);
+    const oldPrivate="/taskboard/assignments/job/private/c/messages";
+    await expect(call("m",oldPrivate,"POST",{clientId:randomUUID(),body:"Legacy private conversation"}),200);
+    assert((await expect(call("c",oldPrivate),200)).messages.some(x=>x.body==="Historic private message"));
+    assert((await expect(call("c",oldPrivate),200)).messages.some(x=>x.body==="Legacy private conversation"));
+    await expect(call("d",oldPrivate),403);
+    assert(!(await expect(call("d",groupPath),200)).messages.some(x=>x.body==="Legacy private conversation"));
+    const single=await pool.query("INSERT INTO legalflow.task_assignments(id,case_id,data) VALUES('single','case','{\"title\":\"Single crew service\",\"status\":\"Scheduled\"}')");
+    await pool.query("INSERT INTO legalflow.task_crew(assignment_id,user_id) VALUES('single','c')");
+    assert((await expect(call("c","/connect/assignments/single/channels"),200)).group);
+    assert.equal((await expect(call("c","/connect/site-groups"),200)).items.length,2);
+    assert.equal((await expect(call("d","/connect/site-groups"),200)).items.length,1);
     const peers=await expect(call("c","/connect/assignments/job/peers"),200);
     assert(peers.some(x=>x.id==="d"));
     const wt=await expect(call("c","/connect/assignments/job/walkie","POST",{peerId:"d"}),201);
@@ -168,6 +200,17 @@ test("Connect via real app: route mounting, authorized board creation, private s
     assert.equal((await expect(call("d",privateMsg),200)).messages.at(-1).attachment.mime,"image/png");
 
     await pool.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,'{status}',to_jsonb($1::text)) WHERE id='job'",["Completed"]);
+    assert.equal((await expect(call("m","/connect/assignments/job/channels"),200)).walkies.length,0);
+    assert.equal((await expect(call("c","/connect/assignments/job/channels"),200)).walkies.length,1);
+    await expect(call("m",privateMsg),404);
+    assert.equal((await expect(call("m",groupPath),200)).canSend,false);
+    await expect(call("m",groupPath,"POST",{clientId:randomUUID(),body:"Closed group"}),403);
+    assert.equal((await expect(call("m",oldPrivate),200)).canSend,false);
+    await expect(call("c",oldPrivate,"POST",{clientId:randomUUID(),body:"Closed legacy private"}),403);
+    await expect(call("c",oldPrivate+"/attachment","POST",form(randomUUID())),403);
+    await pool.query("DELETE FROM legalflow.task_crew WHERE assignment_id='job' AND user_id='c'");
+    assert((await expect(call("c",oldPrivate),200)).messages.some(x=>x.body==="Legacy private conversation"));
+    assert((await expect(call("c","/connect/site-groups"),200)).items.some(g=>g.id==="job"));
     assert.equal((await expect(call("d",privateMsg),200)).canSend,false);
     await expect(call("d",privateMsg,"POST",{clientId:randomUUID(),body:"Not allowed"}),403);
     await expect(call("d",walkieUpload,"POST",form(randomUUID())),403);

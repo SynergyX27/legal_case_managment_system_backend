@@ -4,7 +4,7 @@ export const boardAdmin = user => user.role === "owner" || (user.role==="manager
 export const closedStatus = status => ["Completed","Cancelled"].includes(status);
 export function access(user, context) {
   const {thread:t,board,staff=false,subjectMember=false,assigned=false,
-    closedMember=false,peerAssigned=false,assignmentStatus,assignmentExists=true}=context;
+    closedMember=false,peerAssigned=false,assignmentOffice=false,officeCanSend=false,assignmentStatus,assignmentExists=true}=context;
   if (t.kind === "status") return {read:t.subject_id===user.id,send:false};
   if (t.kind === "board") {
     const asStaff=officeRole(user)&&(user.role==="owner"||staff);
@@ -13,6 +13,7 @@ export function access(user, context) {
     const read=!!board&&(asStaff||asParticipant);
     return {read,send:read&&subjectMember&&!board.archived_at&&(asStaff||(asParticipant&&board.direction==="two_way"))};
   }
+  if(t.kind==="site" && assignmentOffice) return {read:true,send:officeCanSend && assignmentExists && !t.closed_at && !closedStatus(assignmentStatus)};
   if (!["site","walkie"].includes(t.kind)||user.role!=="crew") return {read:false,send:false};
   const closed=!!t.closed_at||closedStatus(assignmentStatus)||!assignmentExists;
   const isPeer=t.kind==="site"||[t.peer_a,t.peer_b].includes(user.id);
