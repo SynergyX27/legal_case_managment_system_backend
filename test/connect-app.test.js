@@ -135,6 +135,26 @@ test("Connect via real app: route mounting, authorized board creation, private s
     const status=mine.items.find(x=>x.kind==="status");
     await expect(call("c","/connect/threads/"+status.id+"/attachment","POST",form(randomUUID())),403);
 
+    // Existing persisted manual broadcasts must appear once each, never as one row per crew.
+    const announcementId=randomUUID();
+    const announcement={clientId:announcementId,body:"Old office announcement",allCrew:true};
+    assert.equal((await expect(call("m","/connect/admin/announcements","POST",announcement),201)).recipientCount,2);
+    await expect(call("m","/connect/admin/announcements","POST",announcement),201);
+    await expect(call("o","/connect/admin/announcements","POST",{clientId:randomUUID(),body:"New targeted announcement",recipients:["c"]}),201);
+    await pool.query("INSERT INTO legalflow.connect_messages(thread_id,client_id,body,author_role) VALUES($1,$2,'Automatic system notification','system')",[status.id,randomUUID()]);
+    const archive=await expect(call("o","/connect/admin/announcements"),200);
+    assert.equal(archive.items.length,2);
+    assert.equal(archive.items[0].body,"New targeted announcement");
+    assert.equal(archive.items[1].body,"Old office announcement");
+    assert.equal(archive.items[1].recipientCount,2);
+    assert.equal(archive.items[1].senderName,"Manager");
+    assert.equal((await expect(call("m","/connect/admin/announcements?q=Old%20office"),200)).items.length,1);
+    const page=await expect(call("o","/connect/admin/announcements?limit=1"),200);
+    assert.equal(page.hasMore,true);
+    assert.equal((await expect(call("o","/connect/admin/announcements?limit=1&offset="+page.nextOffset),200)).items[0].body,"Old office announcement");
+    for(const u of ["c","d","other","s","review"])await expect(call(u,"/connect/admin/announcements"),403);
+    assert((await expect(call("c","/connect/threads/"+status.id+"/messages"),200)).messages.some(m=>m.body==="Old office announcement"));
+
     const peers=await expect(call("c","/connect/assignments/job/peers"),200);
     assert(peers.some(x=>x.id==="d"));
     const wt=await expect(call("c","/connect/assignments/job/walkie","POST",{peerId:"d"}),201);

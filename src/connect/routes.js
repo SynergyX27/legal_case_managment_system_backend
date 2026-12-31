@@ -161,6 +161,23 @@ connectRouter.put("/admin/boards/:id/members",writeLimit,async(req,res)=>{
    for(const subjectId of v.participants)await ensureThread(db,"board:"+JSON.stringify([id,subjectId]),"board",{boardId:id,subjectId});
  });res.json({ok:true});
 });
+// One row per manual broadcast, reconstructed from the existing per-recipient status messages.
+connectRouter.get("/admin/announcements",async(req,res)=>{
+ admin(req);
+ const v=z.object({limit:z.coerce.number().int().min(1).max(100).default(25),offset:z.coerce.number().int().min(0).max(50000).default(0),q:z.string().trim().max(200).default("")}).parse(req.query);
+ const rows=await q(pool,`SELECT min(m.id)::text AS id,m.body,min(m.sent_at) AS "sentAt",
+   COALESCE(u.name,'Former team member') AS "senderName",
+   count(DISTINCT t.subject_id)::int AS "recipientCount",
+   count(*) FILTER (WHERE m.hidden_at IS NOT NULL)::int AS "hiddenCount"
+   FROM legalflow.connect_messages m
+   JOIN legalflow.connect_threads t ON t.id=m.thread_id AND t.kind='status'
+   LEFT JOIN legalflow.users u ON u.id=m.actor_id
+   WHERE m.actor_id IS NOT NULL AND m.author_role IN ('owner','manager')
+     AND ($1='' OR strpos(lower(m.body),lower($1))>0)
+   GROUP BY m.actor_id,m.client_id,m.body,u.name
+   ORDER BY min(m.sent_at) DESC,min(m.id) DESC LIMIT $2 OFFSET $3`,[v.q,v.limit+1,v.offset]);
+ res.json({items:rows.slice(0,v.limit),nextOffset:v.offset+Math.min(rows.length,v.limit),hasMore:rows.length>v.limit});
+});
 connectRouter.post("/admin/announcements",writeLimit,async(req,res)=>{
  admin(req);
  const v=z.object({clientId:uuid,body,allCrew:z.boolean().default(false),recipients:uniqueIds.default([])}).parse(req.body);
