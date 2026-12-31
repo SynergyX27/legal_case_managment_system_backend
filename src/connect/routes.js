@@ -3,6 +3,7 @@ import {z} from "zod";
 import {rateLimit} from "express-rate-limit";
 import {pool,transaction} from "../config/database.js";
 import {assert} from "../utils/errors.js";
+import {enqueuePush} from "../services/push.service.js";
 import {assertNotBlocked,requireTerms} from "../services/moderation.service.js";
 import {access,boardAdmin,officeRole,closedStatus,publishedIdentity,walkieKey} from "./policy.js";
 
@@ -65,7 +66,7 @@ async function participants(db,ctx,user){
  const t=ctx.thread;
  if(t.kind==="board"){
    if(user.id!==t.subject_id)return [t.subject_id];
-   return (await q(db,"SELECT user_id FROM legalflow.connect_board_members WHERE board_id=$1 AND member_type='staff' ORDER BY user_id",[t.board_id])).map(x=>x.user_id);
+   return (await q(db,"SELECT m.user_id FROM legalflow.connect_board_members m JOIN legalflow.users u ON u.id=m.user_id WHERE m.board_id=$1 AND m.member_type='staff' AND u.status='Active' AND u.deleted_at IS NULL ORDER BY m.user_id",[t.board_id])).map(x=>x.user_id);
  }
  if(t.kind==="walkie")return [ctx.other];
  if(t.kind==="site")return (await q(db,"SELECT user_id FROM legalflow.task_crew WHERE assignment_id=$1 AND user_id<>$2 ORDER BY user_id FOR SHARE",[t.assignment_id,user.id])).map(x=>x.user_id);
@@ -80,7 +81,14 @@ async function send(db,ctx,user,clientId,text){
    assert(existing.actor_id===user.id&&existing.body===text,409,"Message identifier already used.");
    return {id:existing.id};
  }
- return one(db,"INSERT INTO legalflow.connect_messages(thread_id,actor_id,client_id,body,author_role) VALUES($1,$2,$3,$4,$5) RETURNING id::text",[ctx.thread.id,user.id,clientId,text,user.role]);
+ const result=await one(db,"INSERT INTO legalflow.connect_messages(thread_id,actor_id,client_id,body,author_role) VALUES($1,$2,$3,$4,$5) RETURNING id::text",[ctx.thread.id,user.id,clientId,text,user.role]);
+ const recipients=[...new Set(await participants(db,ctx,user))].filter(id=>id&&id!==user.id);
+ await push(db,recipients,"connect-message:"+result.id,ctx.thread.id,"New Connect message");
+ return result;
+}
+async function push(db,recipients,key,threadId,title){
+ if(!recipients.length)return;
+ await enqueuePush(db,recipients,key,{title,body:"Open RELMM Connect to view the update.",channelId:"messages",data:{type:"connect",threadId}});
 }
 async function statusMessage(db,recipient,eventId,text,actorId=null,actorRole="system"){
  const active=await activeUser(db,recipient);
@@ -89,6 +97,7 @@ async function statusMessage(db,recipient,eventId,text,actorId=null,actorRole="s
  const existing=await one(db,"SELECT body,actor_id FROM legalflow.connect_messages WHERE thread_id=$1 AND client_id=$2",[t.id,eventId]);
  if(existing){assert(existing.body===text&&existing.actor_id===actorId,409,"Announcement identifier already used.");return true;}
  await db.query("INSERT INTO legalflow.connect_messages(thread_id,actor_id,client_id,body,author_role) VALUES($1,$2,$3,$4,$5)",[t.id,actorId,eventId,text,actorRole]);
+ if(actorId)await push(db,[recipient],"connect-status:"+t.id+":"+eventId,t.id,"Status Notification");
  return true;
 }
 // Call this from approved RELMM event handlers using the existing transaction.
@@ -154,6 +163,22 @@ connectRouter.post("/admin/announcements",writeLimit,async(req,res)=>{
    return count;
  });res.status(201).json({recipientCount:count});
 });
+connectRouter.get("/unread",async(req,res)=>{
+ const row=await one(pool,`SELECT count(*)::int AS count FROM legalflow.connect_messages m
+ JOIN legalflow.connect_threads t ON t.id=m.thread_id
+ LEFT JOIN legalflow.connect_boards b ON b.id=t.board_id
+ LEFT JOIN legalflow.task_assignments a ON a.id=t.assignment_id
+ LEFT JOIN legalflow.connect_reads r ON r.thread_id=t.id AND r.user_id=$1
+ WHERE m.hidden_at IS NULL AND m.actor_id IS DISTINCT FROM $1 AND m.id>COALESCE(r.through,0)
+ AND (t.kind='status' OR m.actor_id IS NULL OR NOT legalflow.content_pair_blocked($1,m.actor_id))
+ AND ((t.kind='status' AND t.subject_id=$1)
+ OR (t.kind='board' AND ($2='owner' OR ($2 IN ('manager','staff') AND EXISTS(SELECT 1 FROM legalflow.connect_board_members bm WHERE bm.board_id=t.board_id AND bm.user_id=$1 AND bm.member_type='staff'))
+ OR (t.subject_id=$1 AND b.kind=$2 AND EXISTS(SELECT 1 FROM legalflow.connect_board_members bm WHERE bm.board_id=t.board_id AND bm.user_id=$1 AND bm.member_type='participant'))))
+ OR ($2='crew' AND t.kind IN ('site','walkie') AND (t.kind='site' OR $1 IN(t.peer_a,t.peer_b)) AND
+ (((t.closed_at IS NOT NULL OR a.id IS NULL OR a.data->>'status' IN ('Completed','Cancelled')) AND EXISTS(SELECT 1 FROM legalflow.connect_closed_members cm WHERE cm.thread_id=t.id AND cm.user_id=$1))
+ OR (t.closed_at IS NULL AND a.id IS NOT NULL AND COALESCE(a.data->>'status','') NOT IN ('Completed','Cancelled') AND EXISTS(SELECT 1 FROM legalflow.task_crew tc WHERE tc.assignment_id=t.assignment_id AND tc.user_id=$1)))))`,[req.user.id,req.user.role]);
+ res.json(row||{count:0});
+});
 connectRouter.get("/threads",async(req,res)=>{
  const v=z.object({limit:z.coerce.number().int().min(1).max(100).default(50),offset:z.coerce.number().int().min(0).max(50000).default(0)}).parse(req.query);
  const items=await transaction(async db=>{
@@ -162,7 +187,14 @@ connectRouter.get("/threads",async(req,res)=>{
    const rows=await q(db,`SELECT t.id,t.kind,t.assignment_id,t.closed_at,b.name AS board_name,b.direction,b.archived_at,
        a.data->>'status' AS status,a.data->>'title' AS assignment_title,
        CASE WHEN $2 IN ('owner','manager','staff') THEN subject.name ELSE NULL END AS participant_name,
-       CASE WHEN t.kind='walkie' THEN peer.name ELSE NULL END AS peer_name
+       CASE WHEN t.kind='walkie' THEN peer.name ELSE NULL END AS peer_name,
+       COALESCE((SELECT count(*)::int FROM legalflow.connect_messages m
+        WHERE m.thread_id=t.id AND m.hidden_at IS NULL AND m.actor_id IS DISTINCT FROM $1
+        AND m.id>COALESCE((SELECT r.through FROM legalflow.connect_reads r WHERE r.thread_id=t.id AND r.user_id=$1),0)
+        AND (t.kind='status' OR m.actor_id IS NULL OR NOT legalflow.content_pair_blocked($1,m.actor_id))),0) AS unread,
+       (SELECT m.body FROM legalflow.connect_messages m WHERE m.thread_id=t.id AND m.hidden_at IS NULL
+        AND (t.kind='status' OR m.actor_id IS NULL OR m.actor_id=$1 OR NOT legalflow.content_pair_blocked($1,m.actor_id))
+        ORDER BY m.id DESC LIMIT 1) AS preview
      FROM legalflow.connect_threads t
      LEFT JOIN legalflow.connect_boards b ON b.id=t.board_id
      LEFT JOIN legalflow.task_assignments a ON a.id=t.assignment_id
@@ -221,7 +253,9 @@ connectRouter.post("/threads/:id/messages",writeLimit,async(req,res)=>{
 connectRouter.post("/threads/:id/read",async(req,res)=>{
  await transaction(async db=>{
    const c=await getContext(db,req.user,req.params.id);
-   const through=(await one(db,"SELECT COALESCE(max(id),0)::text AS through FROM legalflow.connect_messages WHERE thread_id=$1",[c.thread.id])).through;
+   const id=seq.parse(req.body?.through);
+   const row=await one(db,"SELECT id::text AS through FROM legalflow.connect_messages WHERE thread_id=$1 AND id=$2",[c.thread.id,id]);
+   assert(row,404,"Message unavailable.");const through=row.through;
    await db.query(`INSERT INTO legalflow.connect_reads(thread_id,user_id,through) VALUES($1,$2,$3) ON CONFLICT(thread_id,user_id) DO UPDATE SET through=greatest(connect_reads.through,EXCLUDED.through)`,[c.thread.id,req.user.id,through]);
  });res.json({ok:true});
 });

@@ -1,0 +1,1 @@
+export async function enqueuePush(db,recipients,key,payload){await db.query("INSERT INTO legalflow.test_push(key,recipients,payload) VALUES($1,$2::jsonb,$3::jsonb) ON CONFLICT DO NOTHING",[key,JSON.stringify(recipients),JSON.stringify(payload)]);}
