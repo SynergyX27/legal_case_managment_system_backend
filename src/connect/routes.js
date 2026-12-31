@@ -1,4 +1,10 @@
 import {Router} from "express";
+import {createHash} from "node:crypto";
+import {Readable} from "node:stream";
+import {pipeline} from "node:stream/promises";
+import {env} from "../config/env.js";
+import * as dropbox from "../services/dropbox.service.js";
+import {chatUpload,inspectChatFile} from "../taskboard/chat-file.js";
 import {z} from "zod";
 import {rateLimit} from "express-rate-limit";
 import {pool,transaction} from "../config/database.js";
@@ -19,7 +25,7 @@ const admin=req=>assert(boardAdmin(req.user),403,"Connect management permission 
 const ownerOrModeration=req=>assert(req.user.role==="owner"||(req.user.role==="manager"&&req.user.permissions?.["moderation.manage"]===true),403,"Moderation permission required.");
 const writeLimit=rateLimit({windowMs:60000,limit:60,standardHeaders:"draft-8",legacyHeaders:false});
 connectRouter.use(async(req,res,next)=>{
- if(req.method==="POST"&&(/^\/threads\/[^/]+\/messages$/.test(req.path)||req.path==="/admin/announcements"))await requireTerms(pool,req.user.id);
+ if(req.method==="POST"&&(/^\/threads\/[^/]+\/(messages|attachment)$/.test(req.path)||req.path==="/admin/announcements"))await requireTerms(pool,req.user.id);
  next();
 });
 connectRouter.use((req,res,next)=>{res.setHeader("Cache-Control","no-store");next();});
@@ -72,16 +78,22 @@ async function participants(db,ctx,user){
  if(t.kind==="site")return (await q(db,"SELECT user_id FROM legalflow.task_crew WHERE assignment_id=$1 AND user_id<>$2 ORDER BY user_id FOR SHARE",[t.assignment_id,user.id])).map(x=>x.user_id);
  return [];
 }
-async function send(db,ctx,user,clientId,text){
+async function send(db,ctx,user,clientId,text,file=null,buffer=null){
  assert(ctx.send,403,"This conversation is read-only.");
  // Block controls are enforced before accepting any two-way message.
  for(const other of [...new Set(await participants(db,ctx,user))].filter(Boolean).sort())await assertNotBlocked(db,user.id,other);
- const existing=await one(db,"SELECT id::text,actor_id,body FROM legalflow.connect_messages WHERE thread_id=$1 AND client_id=$2",[ctx.thread.id,clientId]);
+ const existing=await one(db,"SELECT m.id::text,m.actor_id,m.body,f.sha256,f.name FROM legalflow.connect_messages m LEFT JOIN legalflow.connect_message_attachments f ON f.message_id=m.id WHERE m.thread_id=$1 AND m.client_id=$2",[ctx.thread.id,clientId]);
  if(existing){
-   assert(existing.actor_id===user.id&&existing.body===text,409,"Message identifier already used.");
+   assert(existing.actor_id===user.id&&existing.body===text&& (file?existing.sha256===file.hash&&existing.name===file.name:existing.sha256==null),409,"Message identifier already used.");
    return {id:existing.id};
  }
  const result=await one(db,"INSERT INTO legalflow.connect_messages(thread_id,actor_id,client_id,body,author_role) VALUES($1,$2,$3,$4,$5) RETURNING id::text",[ctx.thread.id,user.id,clientId,text,user.role]);
+ if(file){
+   const key=createHash("sha256").update(ctx.thread.id+":"+user.id+":"+clientId).digest("hex");
+   const location=env.DROPBOX_ROOT.replace(/\/$/,"")+"/connect-chat/"+key+"/"+file.hash;
+   await dropbox.uploadReservedFile(location,buffer);
+   await db.query("INSERT INTO legalflow.connect_message_attachments(message_id,name,mime,bytes,sha256,dropbox_path) VALUES($1,$2,$3,$4,$5,$6)",[result.id,file.name,file.mime,file.bytes,file.hash,location]);
+ }
  const recipients=[...new Set(await participants(db,ctx,user))].filter(id=>id&&id!==user.id);
  await push(db,recipients,"connect-message:"+result.id,ctx.thread.id,"New Connect message");
  return result;
@@ -235,12 +247,14 @@ connectRouter.get("/threads/:id/messages",async(req,res)=>{
  const v=z.object({before:seq.optional(),limit:z.coerce.number().int().min(1).max(100).default(50)}).parse(req.query);
  const result=await transaction(async db=>{
    const c=await getContext(db,req.user,req.params.id);
-   const rows=await q(db,`SELECT m.id::text,m.actor_id,m.body,m.sent_at,u.name,m.author_role AS role FROM legalflow.connect_messages m
+   const rows=await q(db,`SELECT m.id::text,m.actor_id,m.body,m.sent_at,u.name,m.author_role AS role,
+       (SELECT json_build_object('name',f.name,'mime',f.mime,'bytes',f.bytes) FROM legalflow.connect_message_attachments f WHERE f.message_id=m.id) AS attachment
+     FROM legalflow.connect_messages m
      LEFT JOIN legalflow.users u ON u.id=m.actor_id WHERE m.thread_id=$1 AND m.hidden_at IS NULL
      AND ($2::bigint IS NULL OR m.id<$2)
      AND ($5='status' OR m.actor_id IS NULL OR m.actor_id=$3 OR NOT legalflow.content_pair_blocked($3,m.actor_id))
      ORDER BY m.id DESC LIMIT $4`,[c.thread.id,v.before??null,req.user.id,v.limit+1,c.thread.kind]);
-   const messages=rows.slice(0,v.limit).reverse().map(m=>({id:m.id,body:m.body,sentAt:m.sent_at,...publishedIdentity({kind:c.thread.kind,actorId:m.actor_id,actorName:m.name,actorRole:m.role,viewerId:req.user.id}),
+   const messages=rows.slice(0,v.limit).reverse().map(m=>({id:m.id,body:m.body,sentAt:m.sent_at,attachment:m.attachment,...publishedIdentity({kind:c.thread.kind,actorId:m.actor_id,actorName:m.name,actorRole:m.role,viewerId:req.user.id}),
      ...(officeRole(req.user)&&c.thread.kind==="board"?{auditActorId:m.actor_id,auditActorName:m.name}:{})}));
    return {messages,canSend:c.send,hasOlder:rows.length>v.limit};
  });res.json(result);
@@ -249,6 +263,28 @@ connectRouter.post("/threads/:id/messages",writeLimit,async(req,res)=>{
  const v=z.object({clientId:uuid,body}).parse(req.body);
  const result=await transaction(async db=>send(db,await getContext(db,req.user,req.params.id),req.user,v.clientId,v.body));
  res.status(201).json(result);
+});
+connectRouter.post("/threads/:id/attachment",writeLimit,chatUpload.single("file"),async(req,res)=>{
+ const v=z.object({clientId:uuid,body:z.string().trim().max(4000).default("")}).parse(req.body);
+ const file=await inspectChatFile(req.file);
+ const result=await transaction(async db=>send(db,await getContext(db,req.user,req.params.id),req.user,v.clientId,v.body||file.name,file,req.file.buffer));
+ res.status(201).json(result);
+});
+connectRouter.get("/threads/:id/messages/:messageId/attachment",async(req,res)=>{
+ const messageId=seq.parse(req.params.messageId);
+ const file=await transaction(async db=>{
+   const c=await getContext(db,req.user,req.params.id);
+   return one(db,`SELECT f.* FROM legalflow.connect_message_attachments f JOIN legalflow.connect_messages m ON m.id=f.message_id
+      WHERE m.id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL
+      AND (m.actor_id IS NULL OR m.actor_id=$3 OR NOT legalflow.content_pair_blocked($3,m.actor_id))`,[messageId,c.thread.id,req.user.id]);
+ });
+ assert(file,404,"Attachment not found.");
+ const stream=await dropbox.downloadFile(file.dropbox_path);
+ res.setHeader("Content-Type",file.mime);
+ res.setHeader("X-Content-Type-Options","nosniff");
+ res.setHeader("Cache-Control","private, no-store");
+ res.setHeader("Content-Disposition","attachment; filename*=UTF-8''"+encodeURIComponent(file.name));
+ await pipeline(Readable.fromWeb(stream),res);
 });
 connectRouter.post("/threads/:id/read",async(req,res)=>{
  await transaction(async db=>{

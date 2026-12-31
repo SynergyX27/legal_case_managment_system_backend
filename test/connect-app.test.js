@@ -5,7 +5,7 @@ import { readFile, readdir } from "node:fs/promises";
 import { PGlite } from "@electric-sql/pglite";
 import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 
-test("Connect via real app: route mounting, authorized board creation, private sender identity, assignment history", async () => {
+test("Connect via real app: route mounting, authorized board creation, private sender identity, attachments and assignment history", async () => {
   const db = await PGlite.create();
   const folder = new URL("../migrations/", import.meta.url);
   for (const f of (await readdir(folder))
@@ -43,6 +43,7 @@ test("Connect via real app: route mounting, authorized board creation, private s
     APP_ORIGIN: "http://localhost:8080",
     DROPBOX_REDIRECT_URI: "http://localhost:8080/callback",
     TWILIO_SMS_ENABLED: "false",
+    DROPBOX_APP_KEY:"test-app",DROPBOX_APP_SECRET:"test-secret",DROPBOX_REFRESH_TOKEN:"test-refresh",
   });
   const { pool } = await import("../src/config/database.js");
   const { createApp } = await import("../src/app.js");
@@ -50,6 +51,18 @@ test("Connect via real app: route mounting, authorized board creation, private s
     await import("../src/services/mobile-auth.service.js");
   const { findUser } = await import("../src/models/user.model.js");
   let server;
+  const originalFetch=globalThis.fetch,files=new Map();
+  let uploads=0;
+  globalThis.fetch=async(url,options)=>{
+    if(String(url)==="https://api.dropboxapi.com/oauth2/token")return Response.json({access_token:"fake",expires_in:3600});
+    if(String(url).startsWith("https://content.dropboxapi.com/2/")){
+      const path=JSON.parse(options.headers["Dropbox-API-Arg"]).path;
+      if(String(url).endsWith("/files/upload")){uploads++;files.set(path,Buffer.from(options.body));return Response.json({name:"test"});}
+      if(String(url).endsWith("/files/download"))return files.has(path)?new Response(files.get(path)):Response.json({error_summary:"not_found"},{status:409});
+      throw new Error("Unexpected Dropbox request in test");
+    }
+    return originalFetch(url,options);
+  };
   try {
     const tokens = {};
     for (const u of ["o", "m", "review", "other", "c", "d", "s", "t"])
@@ -95,15 +108,54 @@ test("Connect via real app: route mounting, authorized board creation, private s
     await expect(call("m",msg,"POST",{clientId:randomUUID(),body:"Private management test"}),201);
     assert.equal((await expect(call("c",msg),200)).messages[0].authorName,"Compliance");
     await expect(call("d",msg),404);
+    const attachmentPath="/connect/threads/"+chat.id+"/attachment",fileClientId=randomUUID();
+    const form=(id=fileClientId,contents="A private file",mime="text/plain",name="note.txt")=>{const form=new FormData();form.append("clientId",id);form.append("body","");form.append("file",new Blob([contents],{type:mime}),name);return form;};
+    const attached=await expect(call("m",attachmentPath,"POST",form()),201);
+    assert.equal((await expect(call("m",attachmentPath,"POST",form()),201)).id,attached.id);
+    assert.equal(uploads,1);
+    await expect(call("m",attachmentPath,"POST",form(fileClientId,"Changed bytes")),409);
+    await expect(call("m",msg,"POST",{clientId:fileClientId,body:"note.txt"}),409);
+    const history=await expect(call("c",msg),200);
+    const attachedMessage=history.messages.find(m=>m.id===attached.id);
+    assert.deepEqual(attachedMessage.attachment,{name:"note.txt",mime:"text/plain",bytes:14});
+    assert.equal(attachedMessage.authorName,"Compliance");
+    const download=msg+"/"+attached.id+"/attachment";
+    const fetchFile=(u,path=download)=>fetch("http://127.0.0.1:"+server.address().port+"/api"+path,{headers:{Authorization:"Bearer "+tokens[u]}});
+    const downloaded=await fetchFile("c");assert.equal(downloaded.status,200);assert.equal(await downloaded.text(),"A private file");
+    assert.equal((await fetchFile("d")).status,404);
+    await expect(call("d",attachmentPath,"POST",form(randomUUID())),404);
+    await expect(call("m",attachmentPath,"POST",form(randomUUID(),"<html>no</html>","text/html","bad.html")),422);
+    await pool.query("INSERT INTO legalflow.content_user_blocks(blocker_id,blocked_id) VALUES('c','m')");
+    assert.equal((await fetchFile("c")).status,404);
+    await pool.query("DELETE FROM legalflow.content_user_blocks WHERE blocker_id='c' AND blocked_id='m'");
+    await expect(call("c","/connect/threads/"+chat.id+"/reports","POST",{messageId:attached.id,reason:"Test attachment report"}),201);
+    const reports=await expect(call("o","/connect/admin/reports"),200);
+    await expect(call("o","/connect/admin/reports/"+reports[0].id+"/resolve","POST",{resolution:"hidden"}),200);
+    assert.equal((await fetchFile("c")).status,404);
+    const status=mine.items.find(x=>x.kind==="status");
+    await expect(call("c","/connect/threads/"+status.id+"/attachment","POST",form(randomUUID())),403);
+
     const peers=await expect(call("c","/connect/assignments/job/peers"),200);
     assert(peers.some(x=>x.id==="d"));
     const wt=await expect(call("c","/connect/assignments/job/walkie","POST",{peerId:"d"}),201);
     const privateMsg="/connect/threads/"+wt.id+"/messages";
     await expect(call("c",privateMsg,"POST",{clientId:randomUUID(),body:"Private site message"}),201);
+    const walkieUpload="/connect/threads/"+wt.id+"/attachment";
+    const photo=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+W0kUAAAAASUVORK5CYII=","base64");
+    const photoId=randomUUID(),photoForm=new FormData();photoForm.append("clientId",photoId);photoForm.append("file",new Blob([photo],{type:"image/png"}),"test.png");
+    const uploadedPhoto=await expect(call("c",walkieUpload,"POST",photoForm),201);
+    const photoPath=privateMsg+"/"+uploadedPhoto.id+"/attachment";
+    assert.equal((await expect(call("d",privateMsg),200)).messages.at(-1).attachment.mime,"image/png");
+
     await pool.query("UPDATE legalflow.task_assignments SET data=jsonb_set(data,'{status}',to_jsonb($1::text)) WHERE id='job'",["Completed"]);
     assert.equal((await expect(call("d",privateMsg),200)).canSend,false);
     await expect(call("d",privateMsg,"POST",{clientId:randomUUID(),body:"Not allowed"}),403);
+    await expect(call("d",walkieUpload,"POST",form(randomUUID())),403);
+    const closedDownload=await fetchFile("d",photoPath);assert.equal(closedDownload.status,200);
+    assert.deepEqual(Buffer.from(await closedDownload.arrayBuffer()),photo);
+
   } finally {
+    globalThis.fetch=originalFetch;
     if (server) await new Promise((r) => server.close(r));
     await pool.end();
     await socket.stop();

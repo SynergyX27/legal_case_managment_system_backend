@@ -14,7 +14,7 @@ CREATE TABLE legalflow.blocks(a text,b text);
 CREATE FUNCTION legalflow.content_pair_blocked(a text,b text) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT EXISTS(SELECT 1 FROM legalflow.blocks WHERE (blocks.a=$1 AND blocks.b=$2) OR (blocks.a=$2 AND blocks.b=$1)) $$;
 INSERT INTO legalflow.users(id,name,role) VALUES ('o','Owner','owner'),('m','Bridget','manager'),('s','Mark','staff'),('c1','John','crew'),('c2','David','crew'),('c3','Other','crew'),('x','Client','customer');
 INSERT INTO legalflow.task_assignments VALUES ('a','{"status":"Scheduled","title":"Test"}');`);
-for(const f of ["060_connect.sql","061_connect_notifications.sql"])await pool.exec(readFileSync(new URL("../../migrations/"+f,import.meta.url),"utf8"));
+for(const f of ["060_connect.sql","061_connect_notifications.sql","062_connect_attachments.sql"])await pool.exec(readFileSync(new URL("../../migrations/"+f,import.meta.url),"utf8"));
 const app=express();app.use(express.json());app.use(async(req,res,next)=>{const r=await pool.query("SELECT id,name,role FROM legalflow.users WHERE id=$1",[req.headers["x-test-user"]]);req.user=r.rows[0];if(!req.user)return res.sendStatus(401);next();});
 app.use("/connect",connectRouter);app.use((err,req,res,next)=>{console.error("Route failure",err.message);res.status(err.status||500).json({error:err.message});});
 const server=app.listen(0,"127.0.0.1");await new Promise(r=>server.once("listening",r));const url="http://127.0.0.1:"+server.address().port+"/connect";
@@ -50,5 +50,5 @@ try{
  await req("c3","/threads/"+w.id+"/messages","GET",undefined,404);
  await req("c2","/threads/"+w.id+"/reports","POST",{messageId:h.messages[0].id,reason:"Test report"},201);
  const reports=await req("o","/admin/reports");await req("o","/admin/reports/"+reports[0].id+"/resolve","POST",{resolution:"hidden"});assert.equal((await req("c2","/threads/"+w.id+"/messages")).messages.length,0);
- console.log("PASS: both SQL migrations, private board privacy, anonymous sender, retry, unread, announcements, automatic notification mirror, site group trigger, assigned Walkie Talkie, read-only closure, and report/hide via HTTP routes.");
+ console.log("PASS: all Connect SQL migrations, private board privacy, anonymous sender, retry, unread, announcements, automatic notification mirror, site group trigger, assigned Walkie Talkie, read-only closure, and report/hide via HTTP routes.");
 }finally{server.close();await pool.close();}
