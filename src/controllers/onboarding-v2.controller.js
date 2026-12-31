@@ -45,15 +45,17 @@ async function lockEnrollment(db,member){
 async function ownItem(db,user,id){
  const lookup=await queryRow(db,"SELECT member FROM legalflow.onboarding_items WHERE id=$1",[id]);
  assert(lookup?.member===user.id&&user.role==="crew",404,"Requirement not found.");
- await lockEnrollment(db,user.id);
+ const e=await lockEnrollment(db,user.id);
+ assert(!e.completed_at&&["Draft","Changes requested"].includes(e.submission_status),409,"Onboarding is locked while awaiting review or approved.");
  const item=await queryRow(db,"SELECT "+itemFields+" FROM legalflow.onboarding_items WHERE id=$1 FOR UPDATE",[id]);
  assert(["Pending","Changes requested"].includes(item.status),409,"This requirement cannot be edited.");
  return item;
 }
-async function notifySubmission(db,user,item){
- await audit(db,user,"onboarding.item.submitted",item.id);
- await notifyReviewers(db,["onboarding.approve","onboarding.review"],"employee_onboarding",user.name+" submitted "+item.code+" for review.");
+// Every mandatory item must be complete. Optional items may be skipped only if untouched.
+export function packetItemReady(i){
+ return i.status==="Approved" || (i.kind==="document"?!!i.file_name: i.questions.length>0&&i.questions.every(q=>typeof i.answers[q.id]==="string"&&i.answers[q.id].trim().length>0));
 }
+function packetItemStarted(i){return i.required||i.status==="Approved"||!!i.file_name||Object.values(i.answers||{}).some(a=>typeof a==="string"&&a.trim());}
 export const onboardingV2=Router();
 onboardingV2.get("/mine",async(req,res)=>{
  assert(req.user.role==="crew",403,"Crew access required.");
@@ -82,7 +84,7 @@ onboardingV2.get("/office",async(req,res)=>{
  const rows=(await pool.query(`SELECT e.*,u.name,u.email,
  (SELECT count(*)::int FROM legalflow.onboarding_items i WHERE i.member=e.member AND required) total,
  (SELECT count(*)::int FROM legalflow.onboarding_items i WHERE i.member=e.member AND required AND status='Approved') approved,
- (SELECT count(*)::int FROM legalflow.onboarding_items i WHERE i.member=e.member AND status='Submitted') submitted
+ CASE WHEN e.submission_status='Submitted' THEN 1 ELSE 0 END AS submitted
  FROM legalflow.onboarding_enrollments e JOIN legalflow.users u ON u.id=e.member WHERE u.deleted_at IS NULL ORDER BY e.started_at DESC`)).rows;
  res.json(rows.map(r=>({...r,color:r.completed_at||r.mode==="manual"||r.stage<2?"Green":r.stage<4?"Yellow":"Red"})));
 });
@@ -92,7 +94,7 @@ onboardingV2.get("/office/:member",async(req,res)=>{
 onboardingV2.post("/office/:member/assign",async(req,res)=>{
  permit(req.user,"onboarding.approve");const {requirementId}=z.object({requirementId:z.string().min(1).max(100)}).parse(req.body);
  await transaction(async db=>{
-  const e=await lockEnrollment(db,req.params.member);assert(!e.completed_at,409,"Completed onboarding is retained.");
+  const e=await lockEnrollment(db,req.params.member);assert(!e.completed_at&&e.submission_status!=="Submitted",409,"Requirements cannot be added during review or after completion.");
   const r=await queryRow(db,"SELECT * FROM legalflow.onboarding_requirements WHERE id=$1 AND active",[requirementId]);assert(r,404,"Active requirement not found.");
   const result=await db.query("INSERT INTO legalflow.onboarding_items(id,member,requirement_id,code,name,kind,questions,required,position) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(member,requirement_id) DO NOTHING RETURNING id",[randomUUID(),e.member,r.id,r.code,r.name,r.kind,JSON.stringify(withExamples(r.questions)),r.required,r.position]);
   assert(result.rowCount,409,"Requirement already assigned.");
@@ -112,52 +114,69 @@ onboardingV2.put("/items/:id/answers",async(req,res)=>{
  await transaction(async db=>{
   const i=await ownItem(db,req.user,req.params.id);assert(i.kind==="questions",422,"Not a questionnaire.");
   const answers=Object.fromEntries(i.questions.map(q=>[q.id,i.decisions[q.id]?.approved?i.answers[q.id]:(v.answers[q.id]||"").trim()]));
-  if(v.submit)assert(i.questions.every(q=>answers[q.id]?.length),422,"Answer every question before submitting.");
-  await db.query("UPDATE legalflow.onboarding_items SET answers=$2,status=$3 WHERE id=$1",[i.id,JSON.stringify(answers),v.submit?"Submitted":i.status]);
-  if(v.submit)await notifySubmission(db,req.user,i);
+  assert(!v.submit,409,"Save each section, then submit all onboarding requirements together using the updated app.");
+  await db.query("UPDATE legalflow.onboarding_items SET answers=$2 WHERE id=$1",[i.id,JSON.stringify(answers)]);
  });res.json({ok:true});
 });
 onboardingV2.post("/items/:id/upload",chatUpload.single("file"),async(req,res)=>{
  const f=await inspectChatFile(req.file);assert(["application/pdf","image/jpeg","image/png","image/webp"].includes(f.mime),422,"Upload a PDF, JPEG, PNG or WebP.");
  await transaction(async db=>{const i=await ownItem(db,req.user,req.params.id);assert(i.kind==="document",422,"Not a document requirement.");
-  await db.query("UPDATE legalflow.onboarding_items SET file_name=$2,file_mime=$3,file_content=$4,status='Submitted' WHERE id=$1",[i.id,f.name,f.mime,req.file.buffer]);await notifySubmission(db,req.user,i);
+  await db.query("UPDATE legalflow.onboarding_items SET file_name=$2,file_mime=$3,file_content=$4 WHERE id=$1",[i.id,f.name,f.mime,req.file.buffer]);
  });res.status(201).json({ok:true});
 });
-onboardingV2.post("/items/:id/review",async(req,res)=>{
- permit(req.user,"onboarding.approve");
- const v=z.object({approve:z.boolean().optional(),note:z.string().trim().max(3000).default(""),decisions:z.record(z.object({approved:z.boolean(),reason:z.string().trim().max(3000).default("")})).default({})}).parse(req.body);
+onboardingV2.post("/submit",async(req,res)=>{
+ assert(req.user.role==="crew",403,"Crew access required.");
  await transaction(async db=>{
-  const lookup=await queryRow(db,"SELECT member FROM legalflow.onboarding_items WHERE id=$1",[req.params.id]);assert(lookup,404,"Requirement not found.");
-  await lockEnrollment(db,lookup.member);
-  const i=await queryRow(db,"SELECT "+itemFields+" FROM legalflow.onboarding_items WHERE id=$1 FOR UPDATE",[req.params.id]);assert(i.status==="Submitted",409,"Only submitted requirements can be reviewed.");
-  let decisions={},approved=false,note=v.note;
-  if(i.kind==="questions"){
-   decisions=Object.fromEntries(i.questions.map(q=>[q.id,i.decisions[q.id]?.approved?i.decisions[q.id]:v.decisions[q.id]]));
-   assert(i.questions.every(q=>decisions[q.id]&&(decisions[q.id].approved||decisions[q.id].reason.length>=3)),422,"Review every unanswered decision and provide reasons for rejected answers.");
-   approved=Object.values(decisions).every(x=>x.approved);note=approved?"":Object.values(decisions).filter(x=>!x.approved).map(x=>x.reason).join("; ").slice(0,3000);
-  }else{assert(typeof v.approve==="boolean"&&(v.approve||note.length>=3),422,"Provide a reason for rejecting the document.");approved=v.approve;}
-  const hadPending=(await db.query("SELECT 1 FROM legalflow.onboarding_items WHERE member=$1 AND required AND status IN ('Pending','Changes requested') LIMIT 1",[i.member])).rowCount;
-  if(!approved&&i.required&&!hadPending)await db.query("UPDATE legalflow.onboarding_enrollments SET next_from=now() WHERE member=$1",[i.member]);
-  await db.query("UPDATE legalflow.onboarding_items SET status=$2,decisions=$3,note=$4,reviewer=$5,approved_at=CASE WHEN $6 THEN now() ELSE NULL END WHERE id=$1",[i.id,approved?"Approved":"Changes requested",JSON.stringify(decisions),note,req.user.id,approved]);
-  if(approved&&i.kind==="questions"){
-   const u=await queryRow(db,"SELECT name,email FROM legalflow.users WHERE id=$1",[i.member]);
-   const pdf=await render({...u,questions:i.questions,answers:i.answers,reviewer_name:req.user.name,completed_at:new Date(),document_title:i.code+" | "+i.name});
-   await db.query("UPDATE legalflow.onboarding_items SET file_name=$2,file_mime='application/pdf',file_content=$3 WHERE id=$1",[i.id,"onboarding-"+i.code.replace(/[^a-zA-Z0-9_-]/g,"-")+".pdf",pdf]);
-  }
-  await audit(db,req.user,approved?"onboarding.item.approved":"onboarding.item.changes_requested",i.id);
-  await automatic(db,approved?"onboarding_item_approved":"onboarding_changes",i.id+":"+randomUUID(),i.member,{item:i.code+" "+i.name,reason:i.code+": "+note});
+  const e=await lockEnrollment(db,req.user.id);
+  assert(!e.completed_at&&["Draft","Changes requested"].includes(e.submission_status),409,"Onboarding has already been submitted or approved.");
+  const items=(await db.query("SELECT "+itemFields+" FROM legalflow.onboarding_items WHERE member=$1 ORDER BY position,id FOR UPDATE",[e.member])).rows;
+  const included=items.filter(packetItemStarted);
+  assert(included.length&&included.every(packetItemReady),422,"Complete all required questionnaires and document uploads before submitting.");
+  await db.query("UPDATE legalflow.onboarding_items SET status='Submitted' WHERE member=$1 AND id=ANY($2::text[]) AND status<>'Approved'",[e.member,included.map(i=>i.id)]);
+  await db.query("UPDATE legalflow.onboarding_enrollments SET submission_status='Submitted',submitted_at=now(),submission_note='',submission_revision=submission_revision+1 WHERE member=$1",[e.member]);
+  await audit(db,req.user,"onboarding.packet.submitted",e.member);
+  await notifyReviewers(db,["onboarding.approve","onboarding.review"],"employee_onboarding",req.user.name+" submitted onboarding for review.");
  });res.json({ok:true});
 });
-onboardingV2.post("/office/:member/complete",async(req,res)=>{
- permit(req.user,"onboarding.approve");const {training}=z.object({training:z.array(z.string())}).parse(req.body);
- assert(trainingRequirements.every(t=>training.includes(t)),422,"Confirm all supervisor training requirements.");
+onboardingV2.post("/office/:member/review",async(req,res)=>{
+ permit(req.user,"onboarding.approve");
+ const v=z.object({approve:z.boolean(),reason:z.string().trim().max(3000).default(""),training:z.array(z.string()).default([]),revision:z.number().int().min(1)}).parse(req.body);
+ assert(v.approve?trainingRequirements.every(t=>v.training.includes(t)):v.reason.length>=3,422,v.approve?"Confirm all supervisor training requirements.":"Explain why the entire submission is rejected.");
  await transaction(async db=>{
-  const e=await lockEnrollment(db,req.params.member);assert(!e.completed_at,409,"Already completed.");
-  assert(!(await db.query("SELECT 1 FROM legalflow.onboarding_items WHERE member=$1 AND required AND status<>'Approved'",[e.member])).rowCount,409,"All mandatory requirements must be approved.");
-  await db.query("UPDATE legalflow.onboarding_enrollments SET completed_at=now(),training=$2 WHERE member=$1",[e.member,JSON.stringify(trainingRequirements)]);
+  const e=await lockEnrollment(db,req.params.member);
+  assert(!e.completed_at&&e.submission_status==="Submitted"&&e.submission_revision===v.revision,409,"This submission has changed. Reopen it before reviewing.");
+  const items=(await db.query("SELECT "+itemFields+" FROM legalflow.onboarding_items WHERE member=$1 ORDER BY position,id FOR UPDATE",[e.member])).rows;
+  if(!v.approve){
+   // Retain all answers and uploads; reopen every item in this packet, including migrated approvals.
+   await db.query("UPDATE legalflow.onboarding_items SET status='Changes requested',decisions='{}',note='',reviewer=$2,approved_at=NULL,file_name=CASE WHEN kind='questions' THEN NULL ELSE file_name END,file_mime=CASE WHEN kind='questions' THEN NULL ELSE file_mime END,file_content=CASE WHEN kind='questions' THEN NULL ELSE file_content END WHERE member=$1 AND status IN ('Submitted','Approved')",[e.member,req.user.id]);
+   await db.query("UPDATE legalflow.onboarding_enrollments SET submission_status='Changes requested',submission_note=$2,next_from=now() WHERE member=$1",[e.member,v.reason]);
+   await audit(db,req.user,"onboarding.packet.rejected",e.member);
+   await automatic(db,"onboarding_changes","packet:"+e.member+":"+e.submission_revision,e.member,{reason:v.reason});
+   return;
+  }
+  assert(items.filter(i=>i.required).every(i=>["Submitted","Approved"].includes(i.status)&&packetItemReady(i)),409,"All required items must be submitted.");
+  const u=await queryRow(db,"SELECT name,email FROM legalflow.users WHERE id=$1",[e.member]);
+  for(const i of items.filter(i=>i.status==="Submitted")){
+   assert(packetItemReady(i),409,"The submitted item is incomplete.");
+   const decisions=Object.fromEntries(i.questions.map(q=>[q.id,{approved:true,reason:""}]));
+   await db.query("UPDATE legalflow.onboarding_items SET status='Approved',decisions=$2,note='',reviewer=$3,approved_at=now() WHERE id=$1",[i.id,JSON.stringify(decisions),req.user.id]);
+   if(i.kind==="questions"){
+    const pdf=await render({...u,questions:i.questions,answers:i.answers,reviewer_name:req.user.name,completed_at:new Date(),document_title:i.code+" | "+i.name});
+    await db.query("UPDATE legalflow.onboarding_items SET file_name=$2,file_mime='application/pdf',file_content=$3 WHERE id=$1",[i.id,"onboarding-"+i.code.replace(/[^a-zA-Z0-9_-]/g,"-")+".pdf",pdf]);
+   }
+  }
+  await db.query("UPDATE legalflow.onboarding_enrollments SET submission_status='Approved',submission_note='',completed_at=now(),training=$2 WHERE member=$1",[e.member,JSON.stringify(trainingRequirements)]);
   await db.query("UPDATE legalflow.crew_onboarding SET status='Completed',completed_at=now(),onboarding_reviewer=$2,training_completed=$3 WHERE member=$1",[e.member,req.user.id,JSON.stringify(trainingRequirements)]);
-  await audit(db,req.user,"onboarding.completed",e.member);await automatic(db,"onboarding_approved","v2:"+e.member,e.member);
+  await audit(db,req.user,"onboarding.completed",e.member);
+  await automatic(db,"onboarding_approved","v2:"+e.member,e.member);
  });res.json({ok:true});
+});
+// Prevent outdated clients from bypassing the single-packet review.
+onboardingV2.post("/items/:id/review",async(req,res)=>{
+ permit(req.user,"onboarding.approve");assert(false,409,"Review the complete onboarding submission from the crew directory.");
+});
+onboardingV2.post("/office/:member/complete",async(req,res)=>{
+ permit(req.user,"onboarding.approve");assert(false,409,"Approve the entire onboarding submission from the crew directory.");
 });
 onboardingV2.get("/items/:id/file",async(req,res)=>{
  const i=await queryRow(pool,"SELECT member,status,file_name,file_mime,file_content FROM legalflow.onboarding_items WHERE id=$1",[req.params.id]);
@@ -172,10 +191,10 @@ export async function processOnboardingReminders(now=new Date()){
  const members=(await pool.query("SELECT e.member FROM legalflow.onboarding_enrollments e JOIN legalflow.users u ON u.id=e.member WHERE e.completed_at IS NULL AND e.mode='automatic' AND e.stage<4 AND u.status='Active' AND u.deleted_at IS NULL ORDER BY e.next_from")).rows;
  for(const {member} of members){
   try{await transaction(async db=>{
-   const e=await lockEnrollment(db,member);if(e.completed_at||e.mode!=="automatic"||e.stage>=4)return;
+   const e=await lockEnrollment(db,member);if(e.completed_at||e.mode!=="automatic"||e.stage>=4||e.submission_status==="Submitted")return;
    const cfg=await policy(db),stage=e.stage+1,delay=cfg.days[stage-1]-(e.stage?cfg.days[e.stage-1]:0);
    if(+now<+new Date(e.next_from)+delay*86400000)return;
-   if(!(await db.query("SELECT 1 FROM legalflow.onboarding_items WHERE member=$1 AND required AND status IN ('Pending','Changes requested') LIMIT 1",[member])).rowCount)return;
+
    const kpi=cfg.kpi[stage-1],ppi=cfg.ppi[stage-1],key="onboarding:"+member+":"+stage;
    const inserted=await db.query("INSERT INTO legalflow.onboarding_reminders(member,stage,kpi,ppi) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING stage",[member,stage,kpi,ppi]);if(!inserted.rowCount)return;
    const reason="Overdue onboarding — reminder "+stage;

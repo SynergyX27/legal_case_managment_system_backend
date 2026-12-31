@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {PGlite} from "@electric-sql/pglite";
 import {PGLiteSocketServer} from "@electric-sql/pglite-socket";
 
-test("new onboarding: enrollment, manual mode, escalation, private documents, answer corrections and completion",async()=>{
+test("new onboarding: enrollment, manual mode, escalation, single submission, full rejection, resubmission and completion",async()=>{
  const db=await PGlite.create(),socket=new PGLiteSocketServer({db,host:"127.0.0.1",port:0});
  await socket.start();
  const port=socket.getServer?.()?.address()?.port??socket.server?.address()?.port??socket.port;
@@ -69,34 +69,52 @@ test("new onboarding: enrollment, manual mode, escalation, private documents, an
   const status=(await call("/connect/threads","GET",undefined,token)).data.items.find(t=>t.kind==="status");
   const msgs=(await call("/connect/threads/"+status.id+"/messages","GET",undefined,token)).data.messages;
   assert.equal(msgs.filter(m=>m.automaticEvent?.startsWith("onboarding_reminder_")).length,4);
+  const submit=()=>post("/onboarding/v2/submit",{},token);
+  const review=(body)=>post("/onboarding/v2/office/"+member+"/review",body);
+  const counts=async()=> (await call("/onboarding/office-counts","GET",undefined,office)).data;
+  assert.equal((await submit()).status,422);
   for(const i of snapshot.items){
    const path="/onboarding/v2/items/"+i.id;
    if(i.kind==="document"){
     const f=new FormData();f.append("file",new Blob([png],{type:"image/png"}),"photo.png");
     assert.equal((await post(path+"/upload",f,token)).status,201);
-    assert.equal((await post(path+"/review",{approve:false,note:"Upload a clearer image."})).status,200);
-    assert.equal((await post(path+"/upload",f,token)).status,201);
-    assert.equal((await post(path+"/review",{approve:true})).status,200);
    }else{
     const answers=Object.fromEntries(i.questions.map(q=>[q.id,"My answer"]));
-    assert.equal((await put(path+"/answers",{answers:{},submit:true},token)).status,422);
-    assert.equal((await put(path+"/answers",{answers,submit:true},token)).status,200);
-    const decisions=Object.fromEntries(i.questions.map((q,j)=>[q.id,j?{approved:true}:{approved:false,reason:"Clarify this answer."}]));
-    assert.equal((await post(path+"/review",{decisions})).status,200);
-    const correction=(await mine()).items.find(x=>x.id===i.id);
-    assert.equal(correction.status,"Changes requested");
-    const corrected=Object.fromEntries(i.questions.map(q=>[q.id,"Corrected"]));
-    assert.equal((await put(path+"/answers",{answers:corrected,submit:true},token)).status,200);
-    if(i.questions.length>1)assert.equal((await mine()).items.find(x=>x.id===i.id).answers[i.questions[1].id],"My answer");
-    assert.equal((await post(path+"/review",{decisions:Object.fromEntries(i.questions.map(q=>[q.id,{approved:true}]))})).status,200);
+    assert.equal((await put(path+"/answers",{answers,submit:true},token)).status,409);
+    assert.equal((await put(path+"/answers",{answers,submit:false},token)).status,200);
    }
+   assert.equal((await mine()).items.find(x=>x.id===i.id).status,"Pending");
+   assert.equal((await counts()).submissions,0);
   }
+  assert.equal((await submit()).status,200);
+  let full=await mine();assert.equal(full.submission_status,"Submitted");assert.equal(full.items.filter(x=>x.status==="Submitted").length,9);
+  assert.equal((await counts()).submissions,1);
+  assert.equal((await call("/onboarding/v2/office","GET",undefined,office)).data.find(x=>x.member===member).submitted,1);
+  assert.equal((await submit()).status,409);
+  assert.equal((await put("/onboarding/v2/items/"+snapshot.items[0].id+"/answers",{answers:{},submit:false},token)).status,409);
+  assert.equal((await post("/onboarding/v2/items/"+snapshot.items[0].id+"/review",{approve:true})).status,409);
+  assert.equal((await review({approve:false,reason:"",revision:full.submission_revision})).status,422);
+  assert.equal((await review({approve:false,reason:"Clarify application and review the ID.",revision:full.submission_revision})).status,200);
+  const rejected=await mine();assert.equal(rejected.submission_status,"Changes requested");assert.equal(rejected.submission_note,"Clarify application and review the ID.");
+  assert.equal(rejected.items.every(x=>x.status==="Changes requested"),true);
+  assert.equal(rejected.items[0].answers[rejected.items[0].questions[0].id],"My answer");
+  assert.equal(rejected.items.find(x=>x.kind==="document").file_name,"photo.png");
+  assert.equal((await counts()).submissions,0);
+  const first=rejected.items[0], corrected={...first.answers,[first.questions[0].id]:"Corrected"};
+  assert.equal((await put("/onboarding/v2/items/"+first.id+"/answers",{answers:corrected,submit:false},token)).status,200);
+  assert.equal((await submit()).status,200);
+  full=await mine();assert.equal(full.submission_revision,2);
+  assert.equal((await counts()).submissions,1);
+  assert.equal((await review({approve:true,training:snapshot.trainingRequirements,revision:1})).status,409);
+  assert.equal((await review({approve:true,training:[],revision:2})).status,422);
+  assert.equal((await review({approve:true,training:snapshot.trainingRequirements,revision:2})).status,200);
+  assert.equal((await counts()).submissions,0);
+  assert.equal((await mine()).submission_status,"Approved");
+  assert.equal((await mine()).items.every(x=>x.status==="Approved"),true);
   const docs=await call("/onboarding/documents/me","GET",undefined,token);
   assert.equal(docs.data.length,9);
   const pdf=await fetch(base+"/onboarding/documents/me/"+docs.data.find(d=>d.mime==="application/pdf").id,{headers:{Authorization:"Bearer "+token}});
   assert.equal(pdf.status,200);assert.equal(Buffer.from(await pdf.arrayBuffer()).subarray(0,5).toString(),"%PDF-");
-  assert.equal((await post("/onboarding/v2/office/"+member+"/complete",{training:[]})).status,422);
-  assert.equal((await post("/onboarding/v2/office/"+member+"/complete",{training:snapshot.trainingRequirements})).status,200);
   assert.equal((await mine()).color,"Green");assert.equal((await mine()).history.length,4);
   assert.equal((await post("/taskboard/availability/"+availabilityBody.day+"/confirm",{},token)).status,200);
   assert.equal(Number((await pool.query("SELECT count(*) FROM legalflow.onboarding_enrollments WHERE member='legacy'")).rows[0].count),0);

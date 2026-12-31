@@ -104,7 +104,7 @@ onboardingRouter.get("/office-counts",async(req,res)=>{
  const registration=authorized(req.user,"employee.approve"),review=authorized(req.user,"onboarding.approve")||authorized(req.user,"onboarding.review");
  assert(registration||review||authorized(req.user,"onboarding.review"),403,"Onboarding permission required.");
  const r=(await pool.query(`SELECT count(*) FILTER(WHERE registration='Pending') AS registrations,
- count(*) FILTER(WHERE status='Submitted') + (SELECT count(DISTINCT member) FROM legalflow.onboarding_items WHERE status='Submitted') + (SELECT count(*) FROM legalflow.onboarding_enrollments e WHERE e.completed_at IS NULL AND NOT EXISTS(SELECT 1 FROM legalflow.onboarding_items i WHERE i.member=e.member AND i.required AND i.status<>'Approved') AND NOT EXISTS(SELECT 1 FROM legalflow.onboarding_items i WHERE i.member=e.member AND i.status='Submitted')) AS submissions FROM legalflow.crew_onboarding`)).rows[0];
+ count(*) FILTER(WHERE status='Submitted' AND NOT EXISTS(SELECT 1 FROM legalflow.onboarding_enrollments e WHERE e.member=crew_onboarding.member)) + (SELECT count(*) FROM legalflow.onboarding_enrollments e JOIN legalflow.users u ON u.id=e.member WHERE e.submission_status='Submitted' AND u.deleted_at IS NULL) AS submissions FROM legalflow.crew_onboarding`)).rows[0];
  const registrations=registration?Number(r.registrations):0,submissions=review?Number(r.submissions):0;
  res.set("Cache-Control","private, no-store").json({registrations,submissions,total:registrations+submissions});
 });
@@ -139,7 +139,7 @@ onboardingRouter.post("/:member/review",async(req,res)=>{
  if(v.approve)assert(trainingRequirements.every(t=>v.training.includes(t)),422,"Confirm all supervisor training requirements before approval.");
  await transaction(async db=>{
   const row=(await db.query("SELECT status FROM legalflow.crew_onboarding WHERE member=$1 FOR UPDATE",[req.params.member])).rows[0];
-  assert(!(await db.query("SELECT 1 FROM legalflow.onboarding_enrollments WHERE member=$1",[req.params.member])).rowCount,409,"Use individual requirement review.");
+  assert(!(await db.query("SELECT 1 FROM legalflow.onboarding_enrollments WHERE member=$1",[req.params.member])).rowCount,409,"Use the complete onboarding review from the crew directory.");
   assert(row?.status==="Submitted",409,"Only submitted forms can be reviewed.");
   await db.query("UPDATE legalflow.crew_onboarding SET status=$2,review_note=$3,onboarding_reviewer=$4,completed_at=CASE WHEN $5 THEN now() ELSE NULL END,training_completed=$6 WHERE member=$1",
    [req.params.member,v.approve?"Completed":"Changes requested",v.note,req.user.id,v.approve,JSON.stringify(trainingRequirements.filter(t=>v.training.includes(t)))]);
