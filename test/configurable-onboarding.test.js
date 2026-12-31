@@ -69,19 +69,28 @@ test("new onboarding: enrollment, manual mode, escalation, single submission, fu
   const status=(await call("/connect/threads","GET",undefined,token)).data.items.find(t=>t.kind==="status");
   const msgs=(await call("/connect/threads/"+status.id+"/messages","GET",undefined,token)).data.messages;
   assert.equal(msgs.filter(m=>m.automaticEvent?.startsWith("onboarding_reminder_")).length,4);
-  const submit=()=>post("/onboarding/v2/submit",{},token);
+  const submit=async()=>post("/onboarding/v2/submit",{questionRevision:(await mine()).question_revision},token);
   const review=(body)=>post("/onboarding/v2/office/"+member+"/review",body);
   const counts=async()=> (await call("/onboarding/office-counts","GET",undefined,office)).data;
+  const draftItem=snapshot.items.find(i=>i.kind==="questions");
+  const draftRoute="/onboarding/v2/office/"+member+"/questions";
+  const templatesBefore=(await call("/onboarding/v2/requirements","GET",undefined,office)).data;
+  assert.equal((await put(draftRoute,{questionRevision:0,changes:[{itemId:draftItem.id,add:[{text:"Member-only draft question."}]}]},token)).status,403);
+  assert.equal((await put(draftRoute,{questionRevision:0,changes:[{itemId:draftItem.id,add:[{text:"Member-only draft question."}]}]},office)).status,200);
+  assert.equal((await put(draftRoute,{questionRevision:0,changes:[{itemId:draftItem.id,add:[{text:"Stale change."}]}]},office)).status,409);
+  const personalized=await mine();
+  assert.equal(personalized.items[0].questions.length,draftItem.questions.length+1);
+  assert.deepEqual((await call("/onboarding/v2/requirements","GET",undefined,office)).data,templatesBefore);
   assert.equal((await submit()).status,422);
-  for(const i of snapshot.items){
+  for(const i of personalized.items){
    const path="/onboarding/v2/items/"+i.id;
    if(i.kind==="document"){
-    const f=new FormData();f.append("file",new Blob([png],{type:"image/png"}),"photo.png");
+    const f=new FormData();f.append("file",new Blob([png],{type:"image/png"}),"photo.png");f.append("questionRevision","1");
     assert.equal((await post(path+"/upload",f,token)).status,201);
    }else{
     const answers=Object.fromEntries(i.questions.map(q=>[q.id,"My answer"]));
-    assert.equal((await put(path+"/answers",{answers,submit:true},token)).status,409);
-    assert.equal((await put(path+"/answers",{answers,submit:false},token)).status,200);
+    assert.equal((await put(path+"/answers",{answers,submit:true,questionRevision:1},token)).status,409);
+    assert.equal((await put(path+"/answers",{answers,submit:false,questionRevision:1},token)).status,200);
    }
    assert.equal((await mine()).items.find(x=>x.id===i.id).status,"Pending");
    assert.equal((await counts()).submissions,0);
@@ -94,14 +103,28 @@ test("new onboarding: enrollment, manual mode, escalation, single submission, fu
   assert.equal((await put("/onboarding/v2/items/"+snapshot.items[0].id+"/answers",{answers:{},submit:false},token)).status,409);
   assert.equal((await post("/onboarding/v2/items/"+snapshot.items[0].id+"/review",{approve:true})).status,409);
   assert.equal((await review({approve:false,reason:"",revision:full.submission_revision})).status,422);
-  assert.equal((await review({approve:false,reason:"Clarify application and review the ID.",revision:full.submission_revision})).status,200);
+  const firstQuestion=full.items[0].questions[0], removeQuestion=full.items[0].questions[1], acceptedQuestion=full.items[0].questions[2];
+  const docItem=full.items.find(x=>x.kind==="document");
+  const changes=[{itemId:full.items[0].id,reject:[{id:firstQuestion.id,reason:"Please clarify."}],remove:[removeQuestion.id],add:[{text:"Follow-up question?"}]},{itemId:docItem.id,replaceDocument:"Please upload a clearer copy."}];
+  assert.equal((await review({approve:false,reason:"Missing specific changes",revision:full.submission_revision})).status,422);
+  assert.equal((await review({approve:false,reason:"Clarify application and review the ID.",revision:full.submission_revision,changes})).status,200);
   const rejected=await mine();assert.equal(rejected.submission_status,"Changes requested");assert.equal(rejected.submission_note,"Clarify application and review the ID.");
-  assert.equal(rejected.items.every(x=>x.status==="Changes requested"),true);
-  assert.equal(rejected.items[0].answers[rejected.items[0].questions[0].id],"My answer");
-  assert.equal(rejected.items.find(x=>x.kind==="document").file_name,"photo.png");
+  assert.equal(rejected.items.filter(x=>x.status==="Changes requested").length,2);
+  const first=rejected.items[0];assert.equal(first.answers[firstQuestion.id],"");assert.equal(first.decisions[firstQuestion.id].previousAnswer,"My answer");
+  assert.equal(first.decisions[acceptedQuestion.id].approved,true);assert.equal(first.answers[acceptedQuestion.id],"My answer");
+  assert.equal(first.questions.some(x=>x.id===removeQuestion.id),false);
+  const added=first.questions.find(x=>x.text==="Follow-up question?");assert.ok(added);
+  assert.equal(rejected.items.find(x=>x.id===docItem.id).file_name,"photo.png");
+  assert.equal(rejected.items.find(x=>x.id===docItem.id).decisions.__document.replacementPending,true);
   assert.equal((await counts()).submissions,0);
-  const first=rejected.items[0], corrected={...first.answers,[first.questions[0].id]:"Corrected"};
-  assert.equal((await put("/onboarding/v2/items/"+first.id+"/answers",{answers:corrected,submit:false},token)).status,200);
+  assert.equal((await submit()).status,422);
+  assert.equal((await put("/onboarding/v2/items/"+first.id+"/answers",{answers:{},submit:false,questionRevision:1},token)).status,409);
+  const corrected={...first.answers,[firstQuestion.id]:"Corrected",[added.id]:"Follow-up answer",[acceptedQuestion.id]:"Tampered"};
+  assert.equal((await put("/onboarding/v2/items/"+first.id+"/answers",{answers:corrected,submit:false,questionRevision:2},token)).status,200);
+  assert.equal((await mine()).items[0].answers[acceptedQuestion.id],"My answer");
+  assert.equal((await submit()).status,422);
+  const replacement=new FormData();replacement.append("file",new Blob([png],{type:"image/png"}),"replacement.png");replacement.append("questionRevision","2");
+  assert.equal((await post("/onboarding/v2/items/"+docItem.id+"/upload",replacement,token)).status,201);
   assert.equal((await submit()).status,200);
   full=await mine();assert.equal(full.submission_revision,2);
   assert.equal((await counts()).submissions,1);
@@ -111,6 +134,8 @@ test("new onboarding: enrollment, manual mode, escalation, single submission, fu
   assert.equal((await counts()).submissions,0);
   assert.equal((await mine()).submission_status,"Approved");
   assert.equal((await mine()).items.every(x=>x.status==="Approved"),true);
+  assert.deepEqual((await call("/onboarding/v2/requirements","GET",undefined,office)).data,templatesBefore);
+  assert.equal(Number((await pool.query("SELECT count(*) FROM legalflow.onboarding_question_changes WHERE member=$1",[member])).rows[0].count),3);
   const docs=await call("/onboarding/documents/me","GET",undefined,token);
   assert.equal(docs.data.length,9);
   const pdf=await fetch(base+"/onboarding/documents/me/"+docs.data.find(d=>d.mime==="application/pdf").id,{headers:{Authorization:"Bearer "+token}});
