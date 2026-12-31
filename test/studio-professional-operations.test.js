@@ -34,6 +34,7 @@ test("professional agreement operations, draft, secure correction, reports and n
   const office=client(),employee=client(),external=client(),guest=client();
   for(const [c,identity] of [[office,"owner"],[employee,"manager"],[external,"customer"]]){
    await c("/auth/session");assert.equal((await c("/auth/login","POST",{identity,password:"Test-password-12345"})).status,200);
+   const terms=await c("/terms-of-use");assert.equal((await c("/moderation/terms","POST",{version:terms.data.version,accepted:true})).status,200);
   }
   const root="/document-studio";
   const {processStudioMail}=await import("../src/services/studio-notifications.service.js");
@@ -65,13 +66,14 @@ test("professional agreement operations, draft, secure correction, reports and n
   assert.equal((await employee(root+"/dashboard")).data.stats.total,0);
   const native=client(),login=await native("/mobile/auth/login","POST",{identity:"crew",password:"Test-password-12345"});assert.equal(login.status,200);
   const auth={Authorization:"Bearer "+login.data.token};
+  const terms=await native("/terms-of-use");assert.equal((await native("/moderation/terms","POST",{version:terms.data.version,accepted:true},auth)).status,200);
   assert.equal((await native("/push/devices","POST",{token:"ExpoPushToken[test_native_studio]",platform:"android"},auth)).status,200);
   const inbox=await native("/signing/inbox-v2","GET",undefined,auth);assert.equal(inbox.status,200);const sid=inbox.data.requests[0].id,sp="/signing/inbox-v2/"+sid;
   assert.equal((await native(sp,"GET",undefined,auth)).data.canSign,false);
   assert.equal((await native(sp+"/pdf","GET",undefined,auth)).status,403);
   await processStudioMail();assert.equal(mails.length,0);
   await pool.query("UPDATE legalflow.studio_envelopes SET scheduled_at=now()-interval '1 minute',expires_at=now()+interval '1 day' WHERE id=$1",[eid]);
-  await processStudioMail();assert.ok((await pool.query("SELECT 1 FROM legalflow.push_outbox WHERE user_id=$1 AND event_key=$2",[crew.id,"studio-invite:"+eid])).rowCount);assert.ok(mails.some(m=>m.subject.startsWith("Signature requested")));assert.ok(mails.some(m=>m.subject.startsWith("Signing deadline approaching")));
+  await processStudioMail();assert.ok((await pool.query("SELECT 1 FROM legalflow.push_outbox WHERE user_id=$1 AND event_key=$2",[crew.id,"studio-invite:"+eid])).rowCount);assert.ok((await pool.query("SELECT 1 FROM legalflow.connect_messages m JOIN legalflow.connect_threads t ON t.id=m.thread_id WHERE t.kind='status' AND t.subject_id=$1 AND m.automatic_event='agreement_requested'",[crew.id])).rowCount);assert.ok(mails.some(m=>m.subject.startsWith("Signature requested")));assert.ok(mails.some(m=>m.subject.startsWith("Signing deadline approaching")));
   const view=await native(sp,"GET",undefined,auth);assert.equal(view.data.canSign,true);assert.equal(view.data.fields.find(f=>f.name==="Company").prefill,"Test Crew");
   assert.equal((await native(sp+"/pdf","GET",undefined,auth)).status,200);
   const data={name:"Test Crew",typedSignature:"Test Crew",signatureStyle:"modern",values:{Role:"Technician",Choice:"Yes",Plan:"B",Check:true,Extras:["Washing","Sweeping"]}};
@@ -89,6 +91,7 @@ test("professional agreement operations, draft, secure correction, reports and n
   const finished=await native(sp+"/complete","POST",{...data,consent:true}, {...auth,"User-Agent":"RELMM mobile test Android"});assert.equal(finished.status,200,JSON.stringify(finished.data));
   const details=(await office(wpath)).data.envelopes.find(e=>e.id===eid);
   assert.ok((await pool.query("SELECT 1 FROM legalflow.push_outbox WHERE user_id=$1 AND event_key=$2",[crew.id,"studio-completed:"+eid])).rowCount);
+  assert.ok((await pool.query("SELECT 1 FROM legalflow.connect_messages m JOIN legalflow.connect_threads t ON t.id=m.thread_id WHERE t.kind='status' AND t.subject_id=$1 AND m.automatic_event='agreement_completed'",[crew.id])).rowCount);
   assert.equal(details.status,"completed");assert.ok(details.signers[0].signedIp);assert.match(details.signers[0].signedAgent,/RELMM mobile test/);
   assert.equal((await native(sp,"GET",undefined,auth)).data.draft,null);
   const final=await office(epath+"/pdf");assert.equal(final.status,200);assert.equal((await PDFDocument.load(final.data)).getForm().getFields().length,0);

@@ -1,3 +1,4 @@
+import {automatic,formatEta} from "../connect/automatic.js";
 import {workdayGpsRoutes} from "./workday-gps.js";
 import {isWorkdayGpsEnabled,requireWorkdayGpsEnabled} from "./workday-gps-feature.js";
 import {requireAssignmentAcceptance} from "./assignment-acceptance.js";
@@ -21,10 +22,6 @@ async function office(db,member){
 }
 async function message(db,member,text,assignmentId,etaId){
  for(const recipient of await office(db,member)){
-  const pair=[member,recipient].sort().join(":");
-  const id=(await db.query("INSERT INTO legalflow.conversations(id,pair) VALUES($1,$2) ON CONFLICT(pair) DO UPDATE SET pair=excluded.pair RETURNING id",[randomUUID(),pair])).rows[0].id;
-  for(const uid of [member,recipient])await db.query("INSERT INTO legalflow.conversation_members(conversation_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING",[id,uid]);
-  await db.query("INSERT INTO legalflow.messages(id,conversation_id,user_id,text) VALUES($1,$2,$3,$4)",[randomUUID(),id,member,"[Automatic travel notice] "+text]);
   await notify(db,[recipient],"travel",text,assignmentId ? "/task-board?"+new URLSearchParams({assignment:assignmentId,tab:"Travel",...(etaId?{eta:etaId}:{})}) : "/task-board");
  }
 }
@@ -38,16 +35,17 @@ export async function recordArrival(db,member,assignment){
   const added=await db.query("INSERT INTO legalflow.travel_alerts(id,member,assignment_id,shift_id,kind) VALUES($1,$2,$3,$4,'missing-eta') ON CONFLICT DO NOTHING RETURNING id",[randomUUID(),member,assignment,key?.id||null]);
   if(added.rowCount){
    const info=(await db.query(`SELECT u.name,a.data->>'title' AS title,a.data->>'date' AS date FROM legalflow.users u CROSS JOIN legalflow.task_assignments a WHERE u.id=$1 AND a.id=$2`,[member,assignment])).rows[0];
-   let automatic=false;
+   let enforced=false;
    if(p.mode==="enforce"&&key){
-    automatic=true;
+    enforced=true;
     await db.query("UPDATE legalflow.task_time SET ended_at=now(),status='Pending' WHERE id=$1",[key.id]);
     await db.query("INSERT INTO legalflow.crew_standing(member) VALUES($1) ON CONFLICT DO NOTHING",[member]);
     await db.query("UPDATE legalflow.crew_standing SET adjustment=adjustment-$2 WHERE member=$1",[member,p.missing_points]);
     await db.query("INSERT INTO legalflow.crew_standing_events(id,member,kind,amount,reason,category) VALUES($1,$2,'adjustment',$3,$4,'Missing ETA')",[randomUUID(),member,-p.missing_points,"Missing ETA: "+(info.title||assignment)]);
     await db.query("UPDATE legalflow.travel_alerts SET reviewed_at=now(),review_reason='Automatic enforcement',deducted_points=$2 WHERE id=$1",[added.rows[0].id,p.missing_points]);
    }
-   await message(db,member,`${info.name} recorded arrival without an ETA for ${info.title||"service"} · ${info.date||"date unavailable"}. ${automatic?"Workday clock closed and "+p.missing_points+" points deducted.":"Review travel flag and decide whether to apply KPI points."}`,assignment);
+   await message(db,member,`${info.name} recorded arrival without an ETA for ${info.title||"service"} · ${info.date||"date unavailable"}. ${enforced?"Workday clock closed and "+p.missing_points+" points deducted.":"Review travel flag and decide whether to apply KPI points."}`,assignment);
+   await automatic(db,"missing_eta",added.rows[0].id,member,{assignment:info.title||"your service",reason:enforced?"Your workday clock was closed and "+p.missing_points+" KPI points were deducted.":"Management may review the missing ETA."},{assignmentId:assignment,officeAlreadyNotified:true});
   }
   return;
  }
@@ -56,6 +54,10 @@ export async function recordArrival(db,member,assignment){
  const minutes=Math.max(0,Math.ceil(seconds/60));
  const label=points ? `Arrival is ${minutes} minutes after the ETA (grace period: ${p.grace_minutes} min). ${p.mode==="enforce"?`Suggested KPI deduction: ${points} points. Review GPS and incident reports before applying.`:"Warning only; no deduction applied."}` : `Travel completed within the ETA grace period. No KPI deduction is needed.`;
  await message(db,member,label,assignment,eta.id);
+ {
+  const title=(await db.query("SELECT data->>'title' AS title FROM legalflow.task_assignments WHERE id=$1",[assignment])).rows[0]?.title||"your service";
+  await automatic(db,seconds<0?"arrival_early":seconds>p.grace_minutes*60?"arrival_late":"arrival_on_time",eta.id,member,{assignment:title,minutes,reason:points&&p.mode==="enforce"?"Management may review a suggested deduction of "+points+" points.":"No automatic deduction was applied."},{assignmentId:assignment,officeAlreadyNotified:true});
+ }
 }
 export async function escalateTravel(db,member){
  const p=await policy(db,member);
@@ -67,7 +69,7 @@ export async function escalateTravel(db,member){
   const id=randomUUID();
   await db.query("INSERT INTO legalflow.crew_standing_events(id,member,kind,reason,category,requirements) VALUES($1,$2,'violation','Overdue travel incident report','Travel report overdue',$3::jsonb)",[id,member,JSON.stringify(["Submit incident report"])]);
   await db.query("UPDATE legalflow.travel_etas SET restriction_event=$2 WHERE id=$1",[e.id,id]);
-  await notify(db,[member],"travel_restriction","Travel report overdue. Contact your manager to clear the restriction.","/task-board");
+  await automatic(db,"travel_overdue",id,member,{}, {assignmentId:e.assignment_id});
  }
 }
 export function travelComplianceRoutes(router,assignment){
@@ -123,7 +125,7 @@ export function travelComplianceRoutes(router,assignment){
     AND abs(p.lat-s.lat)<0.0007 AND abs(p.lng-s.lng)*cos(radians(p.lat))<0.0007`,[shift.id,req.user.id])).rows;
    for(const r of returns){
     const alert=await db.query("INSERT INTO legalflow.travel_alerts(id,member,assignment_id,shift_id,kind) VALUES($1,$2,$3,$4,'return') ON CONFLICT DO NOTHING RETURNING id",[randomUUID(),req.user.id,r.assignment_id,shift.id]);
-    if(alert.rowCount)await message(db,req.user.id,`Possible return to ${r.title||"a previous site"} detected. Check the GPS history before taking action.`,r.assignment_id);
+    if(alert.rowCount){await message(db,req.user.id,`Possible return to ${r.title||"a previous site"} detected. Check the GPS history before taking action.`,r.assignment_id);await automatic(db,"travel_return",alert.rows[0].id,req.user.id,{assignment:r.title||"a previous site"},{assignmentId:r.assignment_id,officeAlreadyNotified:true});}
    }
   });res.json({ok:true});
  });
@@ -142,7 +144,7 @@ export function travelComplianceRoutes(router,assignment){
     await db.query("UPDATE legalflow.crew_standing SET adjustment=adjustment-$2 WHERE member=$1",[e.member,v.deduction]);
     await db.query("INSERT INTO legalflow.crew_standing_events(id,member,kind,amount,reason,actor,category) VALUES($1,$2,'adjustment',$3,$4,$5,'Late arrival')",[randomUUID(),e.member,-v.deduction,v.reason,req.user.id]);
    }
-   await notify(db,[e.member],"travel_review","Travel review: "+v.reason,"/task-board");
+   await automatic(db,"travel_review",e.id,e.member,{reason:v.reason,points:v.deduction},{assignmentId:e.assignment_id});
   });res.json({ok:true});
  });
  router.get("/travel-policy/:member",async(req,res)=>{
@@ -178,11 +180,13 @@ export function travelComplianceRoutes(router,assignment){
    if(recent){
     const updated=(await db.query("UPDATE legalflow.travel_etas SET expected_at=now()+$2*interval '1 second',planned_seconds=$2,origin_lat=$3,origin_lng=$4 WHERE id=$1 RETURNING *",[recent.id,v.quote.seconds,v.quote.lat,v.quote.lng])).rows[0];
     await message(db,req.user.id,`${req.user.name} updated the ETA for ${job.data.title||"the next service"} to ${updated.expected_at.toISOString()}.`,v.destination,updated.id);
+    await automatic(db,"eta_updated",updated.id+":"+new Date(updated.expected_at).toISOString(),req.user.id,{assignment:job.data.title||"your service",eta:formatEta(updated.expected_at)},{assignmentId:v.destination,officeAlreadyNotified:true});
     return updated;
    }
    const id=randomUUID();
    const row=(await db.query("INSERT INTO legalflow.travel_etas(id,member,assignment_id,expected_at,planned_seconds,origin_lat,origin_lng) VALUES($1,$2,$3,now()+$4*interval '1 second',$4,$5,$6) RETURNING *",[id,req.user.id,v.destination,v.quote.seconds,v.quote.lat,v.quote.lng])).rows[0];
    await message(db,req.user.id,`${req.user.name} expects to arrive at ${job.data.title||"the next service"} at ${row.expected_at.toISOString()}.`,v.destination,row.id);
+   await automatic(db,"eta_submitted",row.id,req.user.id,{assignment:job.data.title||"your service",eta:formatEta(row.expected_at)},{assignmentId:v.destination,officeAlreadyNotified:true});
    return row;
   });res.json(result);
  });
@@ -194,6 +198,7 @@ export function travelComplianceRoutes(router,assignment){
    assert(r.rowCount,404,"ETA not found.");
    const report=(await db.query("INSERT INTO legalflow.travel_incident_reports(id,eta_id,member,reason) VALUES($1,$2,$3,$4) RETURNING *",[randomUUID(),etaId,req.user.id,v.reason])).rows[0];
    await notify(db,await office(db,req.user.id),"travel_incident",req.user.name+" submitted a travel incident report.","/task-board?"+new URLSearchParams({assignment:r.rows[0].assignment_id,tab:"Travel",eta:etaId}));
+   await automatic(db,"travel_incident",report.id,req.user.id,{}, {assignmentId:r.rows[0].assignment_id,officeAlreadyNotified:true});
    res.json({ok:true,report});
   });
  });
@@ -232,7 +237,7 @@ export function travelComplianceRoutes(router,assignment){
     await db.query("UPDATE legalflow.crew_standing SET adjustment=adjustment-$2 WHERE member=$1",[t.member,v.deduction]);
     await db.query("INSERT INTO legalflow.crew_standing_events(id,member,kind,amount,reason,actor,category) VALUES($1,$2,'adjustment',$3,$4,$5,'Missing ETA')",[randomUUID(),t.member,-v.deduction,v.reason,req.user.id]);
    }
-   await notify(db,[t.member],"travel_review","Missing ETA review: "+v.reason,"/task-board?"+new URLSearchParams({assignment:t.assignment_id,tab:"Travel"}));
+   await automatic(db,"missing_eta_review",t.id,t.member,{reason:v.reason,points:v.deduction},{assignmentId:t.assignment_id});
   });res.json({ok:true});
  });
  router.get("/assignment-travel/:assignment",async(req,res)=>{

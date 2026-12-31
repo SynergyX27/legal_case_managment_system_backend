@@ -1,3 +1,4 @@
+import {automatic} from "../connect/automatic.js";
 import {applyCrewPayDefaults,initializeCrewRank} from "../services/crew-defaults.service.js";
 import {allocateAttendance} from "./attendance-allocation.js";
 import {randomUUID} from "node:crypto";
@@ -58,6 +59,8 @@ async function eventScore(db,member,kind,source,reason,actor=null,assignment=nul
  const score=Math.max(0,Math.min(100,Number(last?.score_after||0)+pts));
  const st=await standing(db,{role:"owner"},member);
  await db.query("INSERT INTO legalflow.ppi_events(id,member,day,kind,points,score_after,kpi,source_key,reason,actor,assignment_id,earning_policy,occurred_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,clock_timestamp())",[randomUUID(),member,cal.day,kind,pts,score,st.score,source,reason,actor,assignment,JSON.stringify({settings:s,rank:st.rank})]);
+ const delta=score-Number(last?.score_after||0);
+ if(delta)await automatic(db,"ppi_score",source,member,{points:(delta>0?"+":"")+delta,score,reason},{assignmentId:assignment});
 }
 export async function ppiCheckpoint(db,member,source,reason,actor,day=null){
  await eventScore(db,member,"checkpoint",source,reason,actor,null,0,day);

@@ -1,3 +1,4 @@
+import {automatic} from "../connect/automatic.js";
 import {getCrewPayDefaults,applyCrewPayDefaults} from "../services/crew-defaults.service.js";
 import {ensureOnboardingPdf} from "../services/onboarding-pdf.service.js";
 import {withExamples} from "../taskboard/onboarding-examples.js";
@@ -124,6 +125,7 @@ onboardingRouter.post("/:member/registration",async(req,res)=>{
   }
   else await db.query("UPDATE legalflow.crew_onboarding SET registration='Rejected',registration_reviewer=$2,reviewed_at=now() WHERE member=$1",[req.params.member,req.user.id]);
   await audit(db,req.user,approve?"employee.approved":"employee.rejected",req.params.member);
+  if(approve)await automatic(db,"account_approved",req.params.member,req.params.member);
  });
  res.json({ok:true});
 });
@@ -139,6 +141,7 @@ onboardingRouter.post("/:member/review",async(req,res)=>{
    [req.params.member,v.approve?"Completed":"Changes requested",v.note,req.user.id,v.approve,JSON.stringify(trainingRequirements.filter(t=>v.training.includes(t)))]);
   if(v.approve)await ensureOnboardingPdf(db,req.params.member);
   await audit(db,req.user,v.approve?"onboarding.approved":"onboarding.changes_requested",req.params.member);
+  await automatic(db,v.approve?"onboarding_approved":"onboarding_changes",req.params.member+":"+Date.now(),req.params.member,{reason:v.note});
  });
  res.json({ok:true});
 });

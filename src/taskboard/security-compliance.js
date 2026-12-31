@@ -1,3 +1,4 @@
+import {automatic} from "../connect/automatic.js";
 import {syncGaps,gapRoutes} from "./gps-gaps.js";
 import {randomUUID} from "node:crypto";
 import {z} from "zod";
@@ -68,7 +69,7 @@ export function securityComplianceRoutes(router){
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()) ON CONFLICT(member,day) DO UPDATE SET start_time=excluded.start_time,end_time=excluded.end_time,
     off=excluded.off,timezone=excluded.timezone,gps_lat=excluded.gps_lat,gps_lng=excluded.gps_lng,gps_at=now()`,
     [r.member,r.day,r.start_time,r.end_time,r.off,r.timezone,r.lat,r.lng]);
-   await notify(db,[r.member],"availability_decision","Availability "+(v.approve?"approved":"rejected")+" by "+req.user.name+": "+v.reason,"/task-board");
+   await automatic(db,v.approve?"availability_approved":"availability_rejected",r.id,r.member,{date:String(r.day instanceof Date?r.day.toISOString().slice(0,10):r.day),reason:v.reason});
   });res.json({ok:true});
  });
 }

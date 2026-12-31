@@ -1,3 +1,4 @@
+import {automatic} from "../connect/automatic.js";
 import {onboardingReady} from "../controllers/onboarding.controller.js";
 import {escalateTravel} from "./travel-compliance.js";
 import {can} from "../services/access.service.js";
@@ -21,16 +22,10 @@ async function event(db,member,kind,amount,reason,actor=null,category=null,requi
  await db.query("INSERT INTO legalflow.crew_standing_events(id,member,kind,amount,reason,actor,category,requirements) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",[id,member,kind,amount,reason,actor,category,JSON.stringify(requirements)]);
  return id;
 }
-// Send a clearly labeled system message in the crew member's office conversation.
-async function notify(db,member,message){
- await db.query("INSERT INTO legalflow.notifications(id,user_id,kind,text,link) VALUES($1,$2,'crew-standing',$3,'/task-board')",[randomUUID(),member,message]);
+// Keep standing history; automatic communication goes only to Status Notifications.
+async function notify(db,member,message,eventKey,eventId,values){
  await db.query("INSERT INTO legalflow.crew_standing_events(id,member,kind,reason) VALUES($1,$2,'notice',$3)",[randomUUID(),member,message]);
- const manager=(await db.query("SELECT COALESCE((SELECT COALESCE(a.data->>'attendanceManagerId',c.manager_id,a.standalone_manager_id) FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE tc.user_id=$1 ORDER BY a.updated_at DESC LIMIT 1),p.manager_id) AS manager_id FROM legalflow.crew_profiles p WHERE p.user_id=$1",[member])).rows[0]?.manager_id;
- if(!manager||manager===member)return;
- const pair=[member,manager].sort().join(":");
- const conversation=(await db.query("INSERT INTO legalflow.conversations(id,pair) VALUES($1,$2) ON CONFLICT(pair) DO UPDATE SET pair=excluded.pair RETURNING id",[randomUUID(),pair])).rows[0].id;
- for(const id of [member,manager])await db.query("INSERT INTO legalflow.conversation_members(conversation_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING",[conversation,id]);
- await db.query("INSERT INTO legalflow.messages(id,conversation_id,user_id,text) VALUES($1,$2,$3,$4)",[randomUUID(),conversation,manager,"[Relmm automatic notice] "+message]);
+ await automatic(db,eventKey,eventId,member,values);
 }
 export async function standing(db,user,member){
  await access(db,user,member);
@@ -46,9 +41,9 @@ export async function standing(db,user,member){
   const current=(report.kpi.score??startingKpi)+Number(s.adjustment)+(Number(legacy?.adjustment)||0);
   const amount=current==null?0:Math.round(Math.min(elapsed*Number(s.recovery),Math.max(0,100-current))*10)/10;
   await db.query("UPDATE legalflow.crew_standing SET adjustment=adjustment+$2,recovery_day=(now() AT TIME ZONE 'UTC')::date WHERE member=$1",[member,amount]);
-  await event(db,member,"recovery",amount,"Daily KPI recovery");
+  const eventId=await event(db,member,"recovery",amount,"Daily KPI recovery");
   s.adjustment=Number(s.adjustment)+amount;
-  if(amount>0)await notify(db,member,`Daily KPI recovery applied: +${amount.toFixed(1)} points.`);
+  if(amount>0)await notify(db,member,`Daily KPI recovery applied: +${amount.toFixed(1)} points.`,"kpi_recovery",eventId,{points:amount.toFixed(1)});
  }
  const open=(await db.query("SELECT id,category,reason,requirements,created_at FROM legalflow.crew_standing_events WHERE member=$1 AND kind='violation' AND resolved_at IS NULL ORDER BY created_at DESC",[member])).rows;
  const result=standingState(report.kpi.score,Number(s.adjustment)+(Number(legacy?.adjustment)||0),open.length,s.last_activity,s.inactivity_days,Date.now(),startingKpi);
@@ -123,7 +118,7 @@ export function standingRoutes(router){
    await db.query("UPDATE legalflow.crew_standing SET adjustment=adjustment+$2 WHERE member=$1",[req.params.member,v.amount]);
    const id=await event(db,req.params.member,"adjustment",v.amount,v.reason,req.user.id);
    await ppiCheckpoint(db,req.params.member,"kpi-adjust:"+id,"KPI adjustment: "+v.reason,req.user.id);
-   await notify(db,req.params.member,`KPI adjustment ${v.amount>0?"+":""}${v.amount}: ${v.reason}`);
+   await notify(db,req.params.member,`KPI adjustment ${v.amount>0?"+":""}${v.amount}: ${v.reason}`,"kpi_adjustment",id,{points:(v.amount>0?"+":"")+v.amount,reason:v.reason});
   });res.json({ok:true});
  });
  router.post("/standing/:member/violation",async(req,res)=>{
@@ -133,7 +128,7 @@ export function standingRoutes(router){
    await db.query("UPDATE legalflow.crew_standing SET adjustment=adjustment-$2 WHERE member=$1",[req.params.member,v.deduction]);
    await ppiAction(db,req.params.member,"violation","violation:"+id,"Restriction: "+v.category,req.user.id);
    await ppiCheckpoint(db,req.params.member,"violation-kpi:"+id,"Restriction KPI updated",req.user.id);
-   await notify(db,req.params.member,`Restriction: ${v.category}. ${v.reason}. KPI deduction: ${v.deduction}. Review required items in your dashboard.`);
+   await notify(db,req.params.member,`Restriction: ${v.category}. ${v.reason}. KPI deduction: ${v.deduction}. Review required items in your dashboard.`,"kpi_restriction",id,{category:v.category,reason:v.reason,points:v.deduction});
   });res.json({ok:true});
  });
  router.post("/standing/:member/resolve/:id",async(req,res)=>{

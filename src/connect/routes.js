@@ -1,3 +1,4 @@
+import {events,listAutomatic,validTemplate} from "./automatic.js";
 import {Router} from "express";
 import {createHash} from "node:crypto";
 import {Readable} from "node:stream";
@@ -118,6 +119,29 @@ async function statusMessage(db,recipient,eventId,text,actorId=null,actorRole="s
 export async function enqueueConnectStatus(db,recipient,eventId,text){
  return statusMessage(db,uid.parse(recipient),uuid.parse(eventId),body.parse(text),null);
 }
+connectRouter.get("/admin/automatic",async(req,res)=>{
+ admin(req);res.json(await listAutomatic(pool));
+});
+connectRouter.put("/admin/automatic/:event",writeLimit,async(req,res)=>{
+ admin(req);const key=req.params.event;assert(Object.hasOwn(events,key),404,"Unknown message event.");
+ const v=z.object({enabled:z.boolean(),title:z.string().trim().min(1).max(120),template:z.string().trim().min(1).max(3500),crew:z.boolean(),office:z.boolean(),push:z.boolean()}).strict().parse(req.body);
+ assert(validTemplate(v.title,events[key].variables)&&validTemplate(v.template,events[key].variables),422,"Use only the available template variables.");
+ await pool.query(`INSERT INTO legalflow.connect_automatic_settings(event,enabled,title,template,crew,office,push,updated_by)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(event) DO UPDATE SET enabled=excluded.enabled,title=excluded.title,template=excluded.template,crew=excluded.crew,office=excluded.office,push=excluded.push,updated_by=excluded.updated_by,updated_at=now()`,[key,v.enabled,v.title,v.template,v.crew,v.office,v.push,req.user.id]);
+ res.json({ok:true});
+});
+connectRouter.get("/admin/automatic/history",async(req,res)=>{
+ admin(req);
+ const v=z.object({event:z.string().max(100).default(""),status:z.enum(["","sent","skipped","failed"]).default(""),q:z.string().trim().max(200).default(""),offset:z.coerce.number().int().min(0).max(100000).default(0)}).parse(req.query);
+ const rows=await q(pool,`SELECT h.*,coalesce(s.name,'Former crew member') AS subject_name,coalesce(u.name,'Former recipient') AS recipient_name,
+ CASE WHEN NOT h.push_requested THEN 'not_requested' WHEN NOT EXISTS(SELECT 1 FROM legalflow.push_outbox p WHERE p.event_key=COALESCE(h.push_event_key,'automatic:'||h.id::text) AND p.user_id=h.recipient_id) THEN 'no_device'
+ WHEN EXISTS(SELECT 1 FROM legalflow.push_outbox p WHERE p.event_key=COALESCE(h.push_event_key,'automatic:'||h.id::text) AND p.user_id=h.recipient_id AND p.state IN ('pending','receipt')) THEN 'queued'
+ WHEN EXISTS(SELECT 1 FROM legalflow.push_outbox p WHERE p.event_key=COALESCE(h.push_event_key,'automatic:'||h.id::text) AND p.user_id=h.recipient_id AND p.state='failed') THEN 'failed_or_partial' ELSE 'processed' END AS push_status
+ FROM legalflow.connect_automatic_history h LEFT JOIN legalflow.users u ON u.id=h.recipient_id LEFT JOIN legalflow.users s ON s.id=h.subject_id
+ WHERE ($1='' OR h.event=$1) AND ($2='' OR h.status=$2) AND ($3='' OR concat_ws(' ',u.name,s.name,h.title,h.body) ILIKE '%'||$3||'%')
+ ORDER BY h.created_at DESC,h.id DESC LIMIT 51 OFFSET $4`,[v.event,v.status,v.q,v.offset]);
+ res.json({items:rows.slice(0,50),hasMore:rows.length>50});
+});
 connectRouter.get("/admin/boards",async(req,res)=>{
  admin(req);
  res.json(await q(pool,`SELECT b.*, (SELECT count(*)::int FROM legalflow.connect_board_members m WHERE m.board_id=b.id) member_count FROM legalflow.connect_boards b ORDER BY b.created_at DESC LIMIT 500`));
@@ -307,14 +331,14 @@ connectRouter.get("/threads/:id/messages",async(req,res)=>{
  const v=z.object({before:seq.optional(),limit:z.coerce.number().int().min(1).max(100).default(50)}).parse(req.query);
  const result=await transaction(async db=>{
    const c=await getContext(db,req.user,req.params.id);
-   const rows=await q(db,`SELECT m.id::text,m.actor_id,m.body,m.sent_at,u.name,m.author_role AS role,
+   const rows=await q(db,`SELECT m.id::text,m.actor_id,m.body,m.sent_at,u.name,m.author_role AS role,m.automatic_title,m.automatic_tone,m.automatic_event,
        (SELECT json_build_object('name',f.name,'mime',f.mime,'bytes',f.bytes) FROM legalflow.connect_message_attachments f WHERE f.message_id=m.id) AS attachment
      FROM legalflow.connect_messages m
      LEFT JOIN legalflow.users u ON u.id=m.actor_id WHERE m.thread_id=$1 AND m.hidden_at IS NULL
      AND ($2::bigint IS NULL OR (m.sent_at,m.id)<(SELECT prior.sent_at,prior.id FROM legalflow.connect_messages prior WHERE prior.id=$2 AND prior.thread_id=m.thread_id))
      AND ($5='status' OR m.actor_id IS NULL OR m.actor_id=$3 OR NOT legalflow.content_pair_blocked($3,m.actor_id))
      ORDER BY m.sent_at DESC,m.id DESC LIMIT $4`,[c.thread.id,v.before??null,req.user.id,v.limit+1,c.thread.kind]);
-   const messages=rows.slice(0,v.limit).reverse().map(m=>({id:m.id,body:m.body,sentAt:m.sent_at,attachment:m.attachment,...publishedIdentity({kind:c.thread.kind,actorId:m.actor_id,actorName:m.name,actorRole:m.role,viewerId:req.user.id}),
+   const messages=rows.slice(0,v.limit).reverse().map(m=>({id:m.id,body:m.body,sentAt:m.sent_at,attachment:m.attachment,automaticTitle:m.automatic_title,automaticTone:m.automatic_tone,automaticEvent:m.automatic_event,...publishedIdentity({kind:c.thread.kind,actorId:m.actor_id,actorName:m.name,actorRole:m.role,viewerId:req.user.id}),
      ...(officeRole(req.user)&&c.thread.kind==="board"?{auditActorId:m.actor_id,auditActorName:m.name}:{})}));
    return {messages,canSend:c.send,hasOlder:rows.length>v.limit};
  });res.json(result);

@@ -1,7 +1,7 @@
+import {automaticAgreement} from "../connect/automatic.js";
 import {createHash,createHmac,randomUUID} from "node:crypto";
 import {pool,transaction} from "../config/database.js";
 import {env} from "../config/env.js";
-import {enqueuePush} from "./push.service.js";
 import {digest} from "./signing-pdf.service.js";
 import {smtpTransport,safeMailError} from "./email.service.js";
 import {deliveryChannels,smsEnabled,channelEnabled,sendStudioSms,studioSmsBody} from "./studio-sms.service.js";
@@ -85,7 +85,7 @@ async function scheduleOperations(){
   await db.query("UPDATE legalflow.studio_signers s SET draft=NULL FROM legalflow.studio_envelopes e WHERE e.id=s.envelope_id AND s.draft IS NOT NULL AND (e.status<>'pending' OR e.expires_at<=now())");
   if(!env.SMTP_ENABLED&&!smsEnabled())return;
   const scheduled=(await db.query(`UPDATE legalflow.studio_envelopes SET dispatched_at=now() WHERE id IN (SELECT id FROM legalflow.studio_envelopes WHERE status='pending' AND expires_at>now() AND scheduled_at<=now() AND dispatched_at IS NULL ORDER BY scheduled_at LIMIT 20 FOR UPDATE SKIP LOCKED) RETURNING id`)).rows;
-  for(const e of scheduled){const signers=(await db.query("SELECT id,user_id FROM legalflow.studio_signers WHERE envelope_id=$1",[e.id])).rows;for(const s of signers)await enqueueStudioMail(db,e.id,s.id,"invitation");await enqueuePush(db,signers.map(s=>s.user_id),"studio-invite:"+e.id,{title:"New signing request",body:"An agreement is available to review.",data:{type:"agreement"},channelId:"agreements"});}
+  for(const e of scheduled){const signers=(await db.query("SELECT id,user_id FROM legalflow.studio_signers WHERE envelope_id=$1",[e.id])).rows;for(const s of signers)await enqueueStudioMail(db,e.id,s.id,"invitation");await automaticAgreement(db,"agreement_requested","studio-invite:"+e.id,signers.map(s=>s.user_id),{title:"New signing request",body:"An agreement is available to review.",data:{type:"agreement"},channelId:"agreements"});}
   const warnings=(await db.query(`SELECT s.id,s.envelope_id,s.identity_version FROM legalflow.studio_signers s JOIN legalflow.studio_envelopes e ON e.id=s.envelope_id WHERE e.status='pending' AND e.expires_at>now() AND (e.scheduled_at IS NULL OR e.dispatched_at IS NOT NULL) AND e.expiration_warning_days>0 AND e.expires_at<=now()+e.expiration_warning_days*interval '1 day' AND s.signed_at IS NULL AND s.declined_at IS NULL AND NOT EXISTS(SELECT 1 FROM legalflow.studio_mail_jobs j WHERE j.id IN (('expiration:'||s.id||CASE WHEN s.identity_version=0 THEN '' ELSE ':'||s.identity_version::text END),('expiration:'||s.id||CASE WHEN s.identity_version=0 THEN '' ELSE ':'||s.identity_version::text END||':sms'))) LIMIT 100`)).rows;
   for(const s of warnings)await enqueueStudioMail(db,s.envelope_id,s.id,"expiration","expiration:"+s.id+(s.identity_version?":"+s.identity_version:""));
  });

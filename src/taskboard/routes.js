@@ -1,3 +1,4 @@
+import {automatic,formatDay} from "../connect/automatic.js";
 import { onsiteDutyDefinitions, onsiteDutyKind, onsiteDutyMembers, syncOnsiteDuties, pendingOnsiteDuties, openForOnsiteDuties, requireOnsiteDutyAccess, requireOnsiteDutiesComplete, validOnsiteMime } from "./onsite-duties.js";
 import {assignOnboarding} from "../controllers/onboarding.controller.js";
 import {requireElapsedAttendance} from "./attendance-approval.js";
@@ -36,7 +37,7 @@ import { pool, transaction } from "../config/database.js";
 import { hashPassword } from "../services/password.service.js";
 import { assert } from "../utils/errors.js";
 import { activity, notify } from "../models/audit.model.js";
-import {enqueuePush} from "../services/push.service.js";
+
 import * as dropbox from "../services/dropbox.service.js";
 import {
   access,
@@ -741,13 +742,16 @@ async function saveJob(req, key) {
     );
     await notify(
       db,
-      [...crew, c.manager_id],
+      [c.manager_id],
       "task_assignment",
       "Assignment updated: " + v.title,
       "/task-board",
     );
-    await enqueuePush(db,[...new Set(crew)].filter(m=>m!==req.user.id&&!old?.crew.includes(m)),"assignment:"+target+":"+(old?old.version+1:1),
-      {title:"New assignment",body:"You have been assigned new work.",channelId:"assignments",data:{type:"assignment",assignmentId:target}});
+    for(const member of new Set(crew)){
+      const existing=old?.crew.includes(member);
+      const key=target+":"+(old?old.version+1:1);
+      await automatic(db,existing?"assignment_updated":"assignment_new",key,member,{assignment:v.title},{assignmentId:target,officeRecipients:[c.manager_id],...(!existing?{pushKey:"assignment:"+key,pushData:{type:"assignment",assignmentId:target},pushChannelId:"assignments"}:{})});
+    }
     return target;
   });
 }
@@ -777,7 +781,8 @@ taskboard.post("/assignments/:id/link-case", async (req, res) => {
       [service.id, caseId]);
     await audit(db, req.user, service.id, "Standalone service linked to case", service.data, { ...service.data, caseId });
     await activity(db, req.user, caseId, "Task Board service linked: " + service.data.title);
-    await notify(db, [...service.crew, linkedCase.manager_id], "task_assignment", "Service linked to case: " + service.data.title, "/task-board");
+    await notify(db, [linkedCase.manager_id], "task_assignment", "Service linked to case: " + service.data.title, "/task-board");
+    for(const member of service.crew)await automatic(db,"assignment_linked",service.id+":"+linkedCase.id,member,{assignment:service.data.title},{assignmentId:service.id,officeRecipients:[linkedCase.manager_id]});
   });
   res.json({ ok: true });
 });
@@ -1002,10 +1007,9 @@ taskboard.post(["/assignments/from-cases", "/assignments/from-cases/preview"], a
         );
         await audit(db, req.user, key, "Assignment saved", null, data);
         await activity(db, req.user, c.id, "Task Board assignment created: " + data.title);
-        await notify(db, [...crew, c.manager_id], "task_assignment", "Assignment created: " + data.title,
+        await notify(db, [c.manager_id], "task_assignment", "Assignment created: " + data.title,
           "/task-board?assignment=" + encodeURIComponent(key));
-        await enqueuePush(db,crew.filter(m=>m!==req.user.id),"assignment:"+key,
-          {title:"New assignment",body:"You have been assigned new work.",channelId:"assignments",data:{type:"assignment",assignmentId:key}});
+        for(const member of new Set(crew))await automatic(db,"assignment_new",key+":1",member,{assignment:data.title},{assignmentId:key,officeRecipients:[c.manager_id],pushKey:"assignment:"+key,pushData:{type:"assignment",assignmentId:key},pushChannelId:"assignments"});
       }
       assignments.push({ id: key, number: c.number, title: data.title, date: data.date, created: !!inserted.rowCount });
     }
@@ -1510,13 +1514,7 @@ taskboard.post("/assignments/:id/review", async (req, res) => {
       a.case_id,
       (v.accept ? "Crew work accepted. " : "Changes requested: ") + v.feedback,
     );
-    await notify(
-      db,
-      a.crew,
-      "task_review",
-      v.accept ? "Your work was accepted." : "Changes requested: " + v.feedback,
-      "/task-board",
-    );
+    for(const member of a.crew)await automatic(db,v.accept?"service_accepted":"service_changes",a.id+":"+a.version,member,{assignment:a.data.title,reason:v.feedback},{assignmentId:a.id});
   });
   res.json({ ok: true });
 });
@@ -1786,6 +1784,9 @@ taskboard.post("/time/:id/review", async (req, res) => {
     );
     if (!t.assignment_id) await syncAttendanceEarnings(db,t.user_id,[t.started_at,t.ended_at]);
     await audit(db, req.user, t.id, "Time approved", t, { status: "Approved" });
+    await automatic(db,"attendance_approved",t.id,t.user_id,{date:formatDay(t.started_at)});
+    const earnings=(await db.query(`SELECT COALESCE(sum(incentive_amount),0) AS total FROM legalflow.ppi_slots WHERE member=$1 AND approved AND slot_start >= $2 AND slot_end <= $3`,[t.user_id,t.started_at,t.ended_at])).rows[0];
+    if(Number(earnings.total)>0)await automatic(db,"ppi_approved",t.id,t.user_id,{date:formatDay(t.started_at),amount:Number(earnings.total).toFixed(2)});
   });
   res.json({ ok: true });
 });
@@ -1859,6 +1860,7 @@ taskboard.patch("/time/:id", async (req, res) => {
       );
     if (!t.assignment_id) await syncAttendanceEarnings(db,t.user_id,[t.started_at,t.ended_at,v.start,v.end]);
     await audit(db, req.user, t.id, "Correction: " + v.reason, t, v);
+    if(!t.assignment_id)await automatic(db,"attendance_corrected",t.id+":"+id(),t.user_id,{date:formatDay(v.start),reason:v.reason});
   });
   res.json({ ok: true });
 });

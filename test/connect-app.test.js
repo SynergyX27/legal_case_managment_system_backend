@@ -9,7 +9,7 @@ test("Connect via real app: route mounting, authorized board creation, private s
   const db = await PGlite.create();
   const folder = new URL("../migrations/", import.meta.url);
   for (const f of (await readdir(folder))
-    .filter((x) => x.endsWith(".sql") && !x.startsWith("063_"))
+    .filter((x) => x.endsWith(".sql") && !x.startsWith("063_") && !x.startsWith("064_"))
     .sort())
     await db.exec(await readFile(new URL(f, folder), "utf8"));
   await db.exec(`
@@ -31,6 +31,7 @@ test("Connect via real app: route mounting, authorized board creation, private s
   // Simulate a previously deployed database, including legacy private and shared history.
   await db.query("INSERT INTO legalflow.task_messages(assignment_id,member_id,user_id,client_id,body,sent_at) VALUES ('job',NULL,'m',$1,'Historic public message','2026-01-01'),('job','c','m',$2,'Historic private message','2026-01-02')",[randomUUID(),randomUUID()]);
   await db.exec(await readFile(new URL("063_unified_assignment_connect.sql",folder),"utf8"));
+  await db.exec(await readFile(new URL("064_connect_automatic_messages.sql",folder),"utf8"));
   const copied=await db.query("SELECT body,source_task_message_id FROM legalflow.connect_messages WHERE source_task_message_id IS NOT NULL");
   assert.equal(copied.rows.length,1);assert.equal(copied.rows[0].body,"Historic public message");
   const socket = new PGLiteSocketServer({ db, host: "127.0.0.1", port: 0 });
@@ -160,6 +161,66 @@ test("Connect via real app: route mounting, authorized board creation, private s
     for(const u of ["c","d","other","s","review"])await expect(call(u,"/connect/admin/announcements"),403);
     assert((await expect(call("c","/connect/threads/"+status.id+"/messages"),200)).messages.some(m=>m.body==="Old office announcement"));
 
+    // New automatic-message settings, private delivery, deduplication, history and push controls.
+    const rules=await expect(call("o","/connect/admin/automatic"),200);
+    assert(rules.some(r=>r.event==="kpi_recovery"&&r.enabled));
+    for(const u of ["c","d","other","s","review"]){
+      await expect(call(u,"/connect/admin/automatic"),403);
+      await expect(call(u,"/connect/admin/automatic/history"),403);
+    }
+    const config={enabled:true,title:"KPI update",template:"Your KPI recovered {points} points.",crew:true,office:true,push:true};
+    await expect(call("m","/connect/admin/automatic/kpi_recovery","PUT",{...config,template:"Invalid {unsupported}"}),422);
+    await expect(call("c","/connect/admin/automatic/kpi_recovery","PUT",config),403);
+    await expect(call("m","/connect/admin/automatic/kpi_recovery","PUT",config),200);
+    const {automatic}=await import("../src/connect/automatic.js");
+    const {transaction}=await import("../src/config/database.js");
+    await transaction(async client=>{
+      await automatic(client,"kpi_recovery","test-recovery","c",{points:"0.5"});
+      await automatic(client,"kpi_recovery","test-recovery","c",{points:"0.5"});
+    });
+    const statusMessages=(await expect(call("c","/connect/threads/"+status.id+"/messages"),200)).messages;
+    const auto=statusMessages.filter(m=>m.automaticEvent==="kpi_recovery");
+    assert.equal(auto.length,1);assert.equal(auto[0].automaticTitle,"KPI update");assert.equal(auto[0].body,"Your KPI recovered 0.5 points.");assert.equal(auto[0].authorName,"RELMM");
+    await expect(call("d","/connect/threads/"+status.id+"/messages"),404);
+    assert.equal((await pool.query("SELECT count(*)::int n FROM legalflow.notifications WHERE kind='automatic-office' AND user_id='m'")).rows[0].n,1);
+    const automaticHistory=await expect(call("o","/connect/admin/automatic/history?event=kpi_recovery"),200);
+    assert.equal(automaticHistory.items.length,2);
+    assert(automaticHistory.items.every(x=>x.status==="sent"&&x.push_status==="no_device"));
+    await expect(call("m","/connect/admin/automatic/kpi_recovery","PUT",{...config,enabled:false}),200);
+    await transaction(client=>automatic(client,"kpi_recovery","disabled-recovery","c",{points:"1.0"}));
+    const skipped=await expect(call("o","/connect/admin/automatic/history?status=skipped"),200);
+    assert.equal(skipped.items.filter(x=>x.event==="kpi_recovery").length,2);
+    assert.equal((await expect(call("c","/connect/threads/"+status.id+"/messages"),200)).messages.filter(m=>m.automaticEvent==="kpi_recovery").length,1);
+    assert.equal((await expect(call("o","/connect/admin/announcements"),200)).items.length,2);
+    // Prior raw notification mirror is removed, preserving manually sent messages.
+    await pool.query("INSERT INTO legalflow.notifications(id,user_id,kind,text,link) VALUES($1,'c','crew-standing','Do not mirror twice','/task-board')",[randomUUID()]);
+    assert(!(await expect(call("c","/connect/threads/"+status.id+"/messages"),200)).messages.some(m=>m.body==="Do not mirror twice"));
+    // Exercise real business hooks, not just the dispatcher.
+    await expect(call("m","/connect/admin/automatic/kpi_recovery","PUT",{...config,enabled:true,office:false,push:false}),200);
+    await pool.query("INSERT INTO legalflow.crew_standing(member,adjustment,recovery_day) VALUES('c',-10,(now() AT TIME ZONE 'UTC')::date-1) ON CONFLICT(member) DO UPDATE SET adjustment=-10,recovery_day=(now() AT TIME ZONE 'UTC')::date-1");
+    const {standing}=await import("../src/taskboard/standing.js");
+    await transaction(client=>standing(client,{role:"owner"},"c"));
+    await transaction(client=>standing(client,{role:"owner"},"c"));
+    const recoveries=(await expect(call("c","/connect/threads/"+status.id+"/messages"),200)).messages.filter(m=>m.automaticEvent==="kpi_recovery");
+    assert.equal(recoveries.length,2);
+    assert(recoveries.some(m=>m.body.includes("0.5 points")));
+    assert.equal((await pool.query("SELECT count(*)::int n FROM legalflow.messages WHERE text LIKE '[Relmm automatic notice]%'")).rows[0].n,0);
+    const {recordArrival}=await import("../src/taskboard/travel-compliance.js");
+    await pool.query("INSERT INTO legalflow.travel_etas(id,member,assignment_id,expected_at,planned_seconds,origin_lat,origin_lng) VALUES($1,'c','job',now()+interval '20 minutes',1200,0,0)",[randomUUID()]);
+    await transaction(client=>recordArrival(client,"c","job"));
+    assert((await expect(call("c","/connect/threads/"+status.id+"/messages"),200)).messages.some(m=>m.automaticEvent==="arrival_early"&&m.automaticTitle==="Great job arriving early!"));
+    assert((await pool.query("SELECT count(*)::int n FROM legalflow.notifications WHERE kind='travel' AND user_id='m'")).rows[0].n>0);
+    assert.equal((await pool.query("SELECT count(*)::int n FROM legalflow.messages WHERE text LIKE '[Automatic travel notice]%'")).rows[0].n,0);
+    await pool.query("INSERT INTO legalflow.travel_etas(id,member,assignment_id,expected_at,planned_seconds,origin_lat,origin_lng) VALUES($1,'d','job',now()-interval '20 minutes',1200,0,0)",[randomUUID()]);
+    await transaction(client=>recordArrival(client,"d","job"));
+    const dStatus=other.items.find(t=>t.kind==="status");
+    assert((await expect(call("d","/connect/threads/"+dStatus.id+"/messages"),200)).messages.some(m=>m.automaticEvent==="arrival_late"));
+    // Push is enqueued only if enabled, and a registered device exists.
+    await pool.query("INSERT INTO legalflow.push_devices(id,user_id,session_id,token,platform) SELECT 'auto-device','c',id,'ExpoPushToken[automatic_test]','android' FROM legalflow.mobile_sessions WHERE user_id='c' LIMIT 1");
+    await expect(call("m","/connect/admin/automatic/kpi_recovery","PUT",{...config,office:false}),200);
+    await transaction(client=>automatic(client,"kpi_recovery","push-test","c",{points:"0.5"}));
+    assert((await expect(call("o","/connect/admin/automatic/history?event=kpi_recovery"),200)).items.some(h=>h.push_status==="queued"));
+    assert.equal((await pool.query("SELECT count(*)::int n FROM legalflow.push_outbox WHERE event_key LIKE 'automatic:%'")).rows[0].n,1);
     // Unified site: same thread ID for office and crew, one group card per assignment.
     const groupCards=await expect(call("o","/connect/site-groups"),200);
     assert.equal(groupCards.items.filter(g=>g.id==="job").length,1);

@@ -1,3 +1,4 @@
+import {automaticAgreement} from "../connect/automatic.js";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { z } from "zod";
 import { pool, transaction } from "../config/database.js";
@@ -12,7 +13,6 @@ import { digest, signingFields, signaturePng, completePdf, preparePendingPdf } f
 import { PDFDocument } from "pdf-lib";
 import {workspaceScope,accessibleWorkspace,accessibleEnvelope} from "../services/studio-access.service.js";
 import {fieldRulesSchema,fieldValuesSchema,validateRules,pickPrefill,validateValues} from "../services/studio-fields.service.js";
-import {enqueuePush} from "../services/push.service.js";
 import {normalizeUSPhone,deliveryChannels,channelEnabled,smsEnabled} from "../services/studio-sms.service.js";
 
 export function studioAccess(req, _res, next) {
@@ -212,7 +212,7 @@ export async function sendEnvelope(req,res){
     await audit(db,req.user,"studio.envelope.sent",eid);
     await studioEvent(db,eid,null,"request_created");
     if(scheduled)await studioEvent(db,eid,null,"scheduled",scheduled.toISOString());
-    else await enqueuePush(db,resolved.map(s=>s.userId),"studio-invite:"+eid,{title:"New signing request",body:"An agreement is available to review.",data:{type:"agreement"},channelId:"agreements"});
+    else await automaticAgreement(db,"agreement_requested","studio-invite:"+eid,resolved.map(s=>s.userId),{title:"New signing request",body:"An agreement is available to review.",data:{type:"agreement"},channelId:"agreements"});
     return {signers:resolved,envelope};
   });
   if(scheduled)return res.status(201).json({id:eid,sent:0,failed:0,scheduled:true});
@@ -301,14 +301,14 @@ async function finish(req,res,account){
       await audit(db,req.user||null,"studio.envelope.completed",e.id);
       await studioEvent(db,e.id,null,"completed");
       await archiveCompletedAgreement(db,e.id);
-      await enqueuePush(db,all.map(s=>s.user_id),"studio-completed:"+e.id,{title:"Agreement completed",body:"Your signed agreement is available.",data:{type:"agreement"},channelId:"agreements"});
+      await automaticAgreement(db,"agreement_completed","studio-completed:"+e.id,all.map(s=>s.user_id),{title:"Agreement completed",body:"Your signed agreement is available.",data:{type:"agreement"},channelId:"agreements"});
       if(e.notify_complete)for(const signer of all)await enqueueStudioMail(db,e.id,signer.id,"completed");
     }else if(e.ordered){
       const next=all.find(p=>p.id!==s.id&&!p.signed_at);
       if(next){
         if(e.reminder_days>0)await db.query("UPDATE legalflow.studio_signers SET next_reminder_at=now()+($2::int*interval '1 day') WHERE id=$1",[next.id,e.reminder_days]);
         if(e.notify_next)await enqueueStudioMail(db,e.id,next.id,"ready");
-        await enqueuePush(db,[next.user_id],"studio-ready:"+next.id,{title:"Your turn to sign",body:"An agreement is ready for your signature.",data:{type:"agreement"},channelId:"agreements"});
+        await automaticAgreement(db,"agreement_ready","studio-ready:"+next.id,[next.user_id],{title:"Your turn to sign",body:"An agreement is ready for your signature.",data:{type:"agreement"},channelId:"agreements"});
       }
     }
   });
@@ -480,7 +480,7 @@ export async function correctSigner(req,res){
   await db.query("UPDATE legalflow.studio_signers SET user_id=$2,email=$3,display_name=$4,token_hash=$5,notification_token_hash=NULL,viewed_at=NULL,draft=NULL,delivery='sending',prefill=$6,identity_version=identity_version+1,phone=$7,delivery_method=$8,sms_consent_at=CASE WHEN $8 IN ('sms','both') THEN now() ELSE NULL END,email_delivery=CASE WHEN $8 IN ('email','both') THEN 'sending' ELSE NULL END,sms_delivery=CASE WHEN $8 IN ('sms','both') THEN 'sending' ELSE NULL END WHERE id=$1",[s.id,u?.id||null,addr,display,hash(token()),JSON.stringify(pref),phone,method]);
   await db.query("UPDATE legalflow.studio_mail_jobs SET state='skipped' WHERE signer_id=$1 AND state='pending'",[s.id]);
   await audit(db,req.user,"studio.signer.corrected",s.id);await studioEvent(db,e.id,s.id,"corrected","Recipient contact updated ("+s.delivery_method+" to "+method+"); previous link revoked");
-  if(envelopeStatus(e)==="pending"){await enqueueStudioMail(db,e.id,s.id,"invitation","correction:"+randomUUID());await enqueuePush(db,[u?.id],"studio-corrected:"+randomUUID(),{title:"New signing request",body:"An agreement is available to review.",data:{type:"agreement"},channelId:"agreements"});}
+  if(envelopeStatus(e)==="pending"){await enqueueStudioMail(db,e.id,s.id,"invitation","correction:"+randomUUID());await automaticAgreement(db,"agreement_requested","studio-corrected:"+s.id+":"+(Number(s.identity_version)+1),[u?.id],{title:"New signing request",body:"An agreement is available to review.",data:{type:"agreement"},channelId:"agreements"});}
  });res.json({ok:true});
 }
 export async function duplicateAgreement(req,res){
