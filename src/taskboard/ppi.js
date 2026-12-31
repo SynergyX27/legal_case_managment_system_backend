@@ -1,3 +1,4 @@
+import {onboardingAccess} from "./onboarding-policy.js";
 import {automatic} from "../connect/automatic.js";
 import {applyCrewPayDefaults,initializeCrewRank} from "../services/crew-defaults.service.js";
 import {allocateAttendance} from "./attendance-allocation.js";
@@ -48,7 +49,7 @@ async function calendar(db,tz,at=new Date()){
  (((($1::timestamptz AT TIME ZONE $2)::date+1)::timestamp) AT TIME ZONE $2) AS finish`,[at,tz])).rows[0];
 }
 async function lock(db,member){await db.query("SELECT pg_advisory_xact_lock(hashtext('ppi:'||$1))",[member]);}
-async function eventScore(db,member,kind,source,reason,actor=null,assignment=null,custom=null,targetDay=null){
+export async function eventScore(db,member,kind,source,reason,actor=null,assignment=null,custom=null,targetDay=null){
  await lock(db,member);
  const s=await config(db,member), cal=await calendar(db,s.timezone);
  if(targetDay&&targetDay>cal.day)cal.day=targetDay;
@@ -262,6 +263,8 @@ export function ppiRoutes(router){
    assert(a&&a.data.status!=="Cancelled",404,"Assignment unavailable.");
    await lock(db,req.user.id);
    if(a.accepted_at)return;
+   const onboarding=await onboardingAccess(db,req.user.id);
+   assert(!onboarding.modern||!onboarding.blocked,409,"Complete overdue onboarding before accepting assignments.");
    await db.query("UPDATE legalflow.ppi_invitations SET accepted_at=now() WHERE assignment_id=$1 AND member=$2",[a.id,req.user.id]);
    const s=await config(db,req.user.id),minutes=Math.max(0,(Date.now()-+new Date(a.created_at))/60000);
    const kind=minutes<=30?"accept30":minutes<=60?"accept60":"accept120";

@@ -1,3 +1,4 @@
+import {onboardingV2} from "../controllers/onboarding-v2.controller.js";
 import * as studioDashboard from "../controllers/studio-dashboard.controller.js";
 import {publicDeletionRouter,accountDeletionRouter} from "../controllers/account-deletion.controller.js";
 import * as studio from "../controllers/studio.controller.js";
@@ -141,6 +142,7 @@ api.delete("/push/devices",async(req,res)=>{
  const {token}=z.object({token:expoToken}).parse(req.body);
  await unregisterDevice(pool,req.user.id,token);res.json({ok:true});
 });
+api.use("/onboarding/v2",onboardingV2);
 api.use("/onboarding",onboardingRouter);
 const avatarUpload=multer({storage:multer.memoryStorage(),limits:{fileSize:5*1024*1024,files:1,fields:0}});
 api.post("/profile/avatar",avatarUpload.single("file"),avatars.uploadAvatar);

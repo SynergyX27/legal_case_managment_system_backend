@@ -277,7 +277,7 @@ taskboard.get("/state", async (req, res) => {
   }
   const people = (
     await pool.query(
-      `SELECT u.id,u.name,u.email,u.phone,u.username,u.status,u.avatar_version AS "avatarVersion",p.manager_id,p.data, (SELECT status FROM legalflow.crew_onboarding o WHERE o.member=u.id) AS onboarding_status, (SELECT registration FROM legalflow.crew_onboarding o WHERE o.member=u.id) AS registration_status FROM legalflow.users u JOIN legalflow.crew_profiles p ON p.user_id=u.id WHERE u.deleted_at IS NULL AND ${u.role === "owner" ? "TRUE" : u.role === "manager" ? "(p.manager_id=$1 OR EXISTS(SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE tc.user_id=u.id AND (COALESCE(c.manager_id,a.standalone_manager_id)=$1 OR a.data->>'attendanceManagerId'=$1)))" : "u.id=$1"} ORDER BY u.name`,
+      `SELECT u.id,u.name,u.email,u.phone,u.username,u.status,u.avatar_version AS "avatarVersion",p.manager_id,p.data, (SELECT status FROM legalflow.crew_onboarding o WHERE o.member=u.id) AS onboarding_status, (SELECT registration FROM legalflow.crew_onboarding o WHERE o.member=u.id) AS registration_status, EXISTS(SELECT 1 FROM legalflow.onboarding_enrollments e WHERE e.member=u.id) AS onboarding_managed FROM legalflow.users u JOIN legalflow.crew_profiles p ON p.user_id=u.id WHERE u.deleted_at IS NULL AND ${u.role === "owner" ? "TRUE" : u.role === "manager" ? "(p.manager_id=$1 OR EXISTS(SELECT 1 FROM legalflow.task_crew tc JOIN legalflow.task_assignments a ON a.id=tc.assignment_id LEFT JOIN legalflow.cases c ON c.id=a.case_id WHERE tc.user_id=u.id AND (COALESCE(c.manager_id,a.standalone_manager_id)=$1 OR a.data->>'attendanceManagerId'=$1)))" : "u.id=$1"} ORDER BY u.name`,
       u.role === "owner" ? [] : [u.id],
     )
   ).rows;
@@ -433,7 +433,7 @@ taskboard.post("/crew/:id/start-onboarding", async (req,res)=>{
     assert(user,404,"Active crew account not found.");
     assert(!(await db.query("SELECT 1 FROM legalflow.crew_onboarding WHERE member=$1",[user.id])).rowCount,409,
       "An onboarding record already exists. Open the pending employee reviews to check its status.");
-    await assignOnboarding(db,user.id,req.user.id);
+    await assignOnboarding(db,user.id,req.user.id,false);
     await audit(db,req.user,user.id,"Crew onboarding started");
   });
   res.status(201).json({ok:true});

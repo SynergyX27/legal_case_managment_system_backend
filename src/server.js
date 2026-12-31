@@ -1,3 +1,4 @@
+import {processOnboardingReminders} from "./controllers/onboarding-v2.controller.js";
 import {startStudioMailWorker} from "./services/studio-notifications.service.js";
 import {startPushWorker} from "./services/push-worker.js";
 import {syncPpiLedger} from "./taskboard/ppi.js";
@@ -60,6 +61,10 @@ const runRecovery=async()=>{
  recoveryRunning=true;
  try{await recoverCrewStanding();}catch(error){console.error("Crew recovery unavailable",error.message);}finally{recoveryRunning=false;}
 };
+let onboardingRunning=false;
+const runOnboarding=async()=>{if(onboardingRunning)return;onboardingRunning=true;try{await processOnboardingReminders();}catch(e){console.error("Onboarding worker unavailable",e.message);}finally{onboardingRunning=false;}};
+await pool.query("SELECT 1 FROM legalflow.onboarding_enrollments LIMIT 1");
+const onboardingTimer=setInterval(()=>void runOnboarding(),60000);onboardingTimer.unref();void runOnboarding();
 const recoveryTimer=setInterval(()=>void runRecovery(),60*60*1000);
 recoveryTimer.unref();
 void runRecovery();
@@ -82,6 +87,7 @@ async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(recoveryTimer);
+  clearInterval(onboardingTimer);
   clearInterval(ppiTimer);
   const timer = setTimeout(() => process.exit(1), 15000).unref();
   server.close(async () => {

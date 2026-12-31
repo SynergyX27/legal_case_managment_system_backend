@@ -48,6 +48,8 @@ test("employee registration approval automatically assigns onboarding and preser
   assert.equal((await call("/onboarding/crew-defaults/fill-missing","POST",{},owner.data.token)).status,200);
   assert.equal(Number((await pool.query("SELECT hourly FROM legalflow.field_rates WHERE member=$1",[member])).rows[0].hourly),21);
   assert.equal((await call("/onboarding/"+member+"/registration","POST",{approve:true},owner.data.token)).status,200);
+  // Simulate a previously assigned legacy questionnaire (modern cohorts are tested separately).
+  await pool.query("DELETE FROM legalflow.onboarding_enrollments WHERE member=$1",[member]);
   const crew=await login("testcrew");assert.equal(crew.status,200);
   assert.equal((await call("/moderation/terms","GET",undefined,crew.data.token)).data.accepted,true);
   const token=crew.data.token,formData=await call("/onboarding/mine","GET",undefined,token);

@@ -1,3 +1,4 @@
+import {onboardingAccess} from "./onboarding-policy.js";
 import {automatic} from "../connect/automatic.js";
 import {onboardingReady} from "../controllers/onboarding.controller.js";
 import {escalateTravel} from "./travel-compliance.js";
@@ -54,6 +55,8 @@ export async function requireAssignable(db,member){
  assert(paused!=="true",409,"This crew member is marked unavailable by the office.");
  const active=(await db.query("SELECT 1 FROM legalflow.users WHERE id=$1 AND status='Active' AND deleted_at IS NULL",[member])).rowCount;
  assert(active,409,"Only active crew members can receive assignments.");
+ const onboarding=await onboardingAccess(db,member);
+ assert(!onboarding.modern||!onboarding.blocked,409,"This crew member has overdue onboarding requirements.");
  await escalateTravel(db,member);
  const r=await standing(db,{role:"owner"},member);
  assert(r.status!=="Deactivated" && r.status!=="Restricted",409,"Resolve this crew member’s KPI or restrictions before assigning new work.");

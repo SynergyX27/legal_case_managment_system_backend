@@ -1,3 +1,4 @@
+import {onboardingAccess} from "./onboarding-policy.js";
 import {automatic} from "../connect/automatic.js";
 import {syncGaps,gapRoutes} from "./gps-gaps.js";
 import {randomUUID} from "node:crypto";
@@ -15,22 +16,23 @@ async function officeIds(db){return (await db.query("SELECT id FROM legalflow.us
 export async function requireOnboardingComplete(db,member){
  const paused=(await db.query("SELECT data->>'availabilityPaused' AS paused FROM legalflow.crew_profiles WHERE user_id=$1",[member])).rows[0]?.paused;
  assert(paused!=="true",409,"Your availability is restricted until the office sets you available.");
- const row=(await db.query("SELECT status FROM legalflow.crew_onboarding WHERE member=$1",[member])).rows[0];
- assert(!row||row.status==="Completed",409,"Complete onboarding and wait for office approval before setting availability.");
+ const access=await onboardingAccess(db,member);
+ assert(!access.blocked,409,"Complete onboarding and wait for office approval before setting availability.");
 }
 export async function workAccess(db,member){
  const paused=(await db.query("SELECT data->>'availabilityPaused' AS paused FROM legalflow.crew_profiles WHERE user_id=$1",[member])).rows[0]?.paused==="true";
  if(paused)return {blocked:true,availabilityPaused:true,onboardingRequired:false,availability:null};
  // Registration approval grants access to onboarding, while work remains locked.
  const onboarding=(await db.query("SELECT status FROM legalflow.crew_onboarding WHERE member=$1",[member])).rows[0];
- if(onboarding&&onboarding.status!=="Completed")return {blocked:true,onboardingRequired:true,onboardingStatus:onboarding.status,availability:null};
+ const requirement=await onboardingAccess(db,member);
+ if(requirement.blocked)return {blocked:true,onboardingRequired:true,onboardingStatus:onboarding?.status,onboardingModern:requirement.modern,onboardingColor:requirement.color,availability:null};
  const r=(await db.query(`SELECT off, (off OR NOT (now() AT TIME ZONE timezone >= day+start_time AND now() AT TIME ZONE timezone < day+end_time)) AS blocked,
  to_char(day,'YYYY-MM-DD') AS day,left(start_time::text,5) AS start,left(end_time::text,5) AS end,timezone
  FROM legalflow.crew_availability WHERE member=$1 AND day=(now() AT TIME ZONE timezone)::date
  ORDER BY day DESC LIMIT 1`,[member])).rows[0];
- const needsInitialAvailability=onboarding?.status==="Completed"&&!r&&
+ const needsInitialAvailability=(onboarding?.status==="Completed"||requirement.modern)&&!r&&
   !(await db.query("SELECT 1 FROM legalflow.crew_availability WHERE member=$1 LIMIT 1",[member])).rowCount;
- return {blocked:!r||!!r.blocked,onboardingRequired:false,needsInitialAvailability:!!needsInitialAvailability,availability:r||null};
+ return {blocked:!r||!!r.blocked,onboardingRequired:false,onboardingModern:requirement.modern,onboardingColor:requirement.color,needsInitialAvailability:!!needsInitialAvailability,availability:r||null};
 }
 export function securityComplianceRoutes(router){
  gapRoutes(router);
