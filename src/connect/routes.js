@@ -1,0 +1,249 @@
+import {Router} from "express";
+import {z} from "zod";
+import {rateLimit} from "express-rate-limit";
+import {pool,transaction} from "../config/database.js";
+import {assert} from "../utils/errors.js";
+import {assertNotBlocked,requireTerms} from "../services/moderation.service.js";
+import {access,boardAdmin,officeRole,closedStatus,publishedIdentity,walkieKey} from "./policy.js";
+
+export const connectRouter=Router();
+const uuid=z.string().uuid(), uid=z.string().min(1).max(200);
+const body=z.string().trim().min(1).max(4000);
+const seq=z.string().regex(/^[1-9][0-9]{0,17}$/);
+const uniqueIds=z.array(uid).max(500).transform(v=>[...new Set(v)]);
+const roles=["owner","manager","staff"];
+const q=async(db,sql,args=[]) => (await db.query(sql,args)).rows;
+const one=async(db,sql,args=[]) => (await q(db,sql,args))[0];
+const admin=req=>assert(boardAdmin(req.user),403,"Connect management permission required.");
+const ownerOrModeration=req=>assert(req.user.role==="owner"||(req.user.role==="manager"&&req.user.permissions?.["moderation.manage"]===true),403,"Moderation permission required.");
+const writeLimit=rateLimit({windowMs:60000,limit:60,standardHeaders:"draft-8",legacyHeaders:false});
+connectRouter.use(async(req,res,next)=>{
+ if(req.method==="POST"&&(/^\/threads\/[^/]+\/messages$/.test(req.path)||req.path==="/admin/announcements"))await requireTerms(pool,req.user.id);
+ next();
+});
+connectRouter.use((req,res,next)=>{res.setHeader("Cache-Control","no-store");next();});
+
+async function activeUser(db,id){
+ return one(db,"SELECT id,name,role FROM legalflow.users WHERE id=$1 AND deleted_at IS NULL AND status='Active' FOR SHARE",[id]);
+}
+async function membership(db,boardId,userId,type){
+ return !!(await one(db,"SELECT 1 FROM legalflow.connect_board_members WHERE board_id=$1 AND user_id=$2 AND member_type=$3 FOR SHARE",[boardId,userId,type]));
+}
+async function assignment(db,id){
+ if(!id)return null;
+ return one(db,"SELECT id,data->>'status' AS status,data->>'title' AS title FROM legalflow.task_assignments WHERE id=$1 FOR SHARE",[id]);
+}
+async function assigned(db,a,userId){
+ if(!a)return false;
+ return !!(await one(db,"SELECT 1 FROM legalflow.task_crew WHERE assignment_id=$1 AND user_id=$2 FOR SHARE",[a,userId]));
+}
+async function ensureThread(db,key,kind,{boardId=null,subjectId=null,assignmentId=null,peerA=null,peerB=null}={}){
+ const result=await one(db,`INSERT INTO legalflow.connect_threads(thread_key,kind,board_id,subject_id,assignment_id,peer_a,peer_b)
+ VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(thread_key) DO UPDATE SET thread_key=EXCLUDED.thread_key RETURNING *`,
+ [key,kind,boardId,subjectId,assignmentId,peerA,peerB]);
+ return result;
+}
+async function getContext(db,user,id){
+ const t=await one(db,"SELECT * FROM legalflow.connect_threads WHERE id=$1",[uuid.parse(id)]);
+ assert(t,404,"Conversation unavailable.");
+ // For board/assignment writes, lock the parent before acquiring a thread lock.
+ const board=t.board_id?await one(db,"SELECT * FROM legalflow.connect_boards WHERE id=$1 FOR SHARE",[t.board_id]):null;
+ const a=t.assignment_id?await assignment(db,t.assignment_id):null;
+ const thread=await one(db,"SELECT * FROM legalflow.connect_threads WHERE id=$1 FOR UPDATE",[t.id]);
+ assert(thread,404,"Conversation unavailable.");
+ const staff=!!board&&await membership(db,board.id,user.id,"staff");
+ const subjectMember=!!board&&await membership(db,board.id,t.subject_id,"participant");
+ const member=!!a&&await assigned(db,a.id,user.id);
+ const closedMember=!!(await one(db,"SELECT 1 FROM legalflow.connect_closed_members WHERE thread_id=$1 AND user_id=$2",[t.id,user.id]));
+ const other=t.kind==="walkie"?(t.peer_a===user.id?t.peer_b:t.peer_a):null;
+ const peerAssigned=!!a&&!!other&&await assigned(db,a.id,other);
+ const permitted=access(user,{thread,board,staff,subjectMember,assigned:member,closedMember,peerAssigned,assignmentStatus:a?.status,assignmentExists:!!a});
+ assert(permitted.read,404,"Conversation unavailable.");
+ return {thread,board,a,other,...permitted};
+}
+async function participants(db,ctx,user){
+ const t=ctx.thread;
+ if(t.kind==="board"){
+   if(user.id!==t.subject_id)return [t.subject_id];
+   return (await q(db,"SELECT user_id FROM legalflow.connect_board_members WHERE board_id=$1 AND member_type='staff' ORDER BY user_id",[t.board_id])).map(x=>x.user_id);
+ }
+ if(t.kind==="walkie")return [ctx.other];
+ if(t.kind==="site")return (await q(db,"SELECT user_id FROM legalflow.task_crew WHERE assignment_id=$1 AND user_id<>$2 ORDER BY user_id FOR SHARE",[t.assignment_id,user.id])).map(x=>x.user_id);
+ return [];
+}
+async function send(db,ctx,user,clientId,text){
+ assert(ctx.send,403,"This conversation is read-only.");
+ // Block controls are enforced before accepting any two-way message.
+ for(const other of [...new Set(await participants(db,ctx,user))].filter(Boolean).sort())await assertNotBlocked(db,user.id,other);
+ const existing=await one(db,"SELECT id::text,actor_id,body FROM legalflow.connect_messages WHERE thread_id=$1 AND client_id=$2",[ctx.thread.id,clientId]);
+ if(existing){
+   assert(existing.actor_id===user.id&&existing.body===text,409,"Message identifier already used.");
+   return {id:existing.id};
+ }
+ return one(db,"INSERT INTO legalflow.connect_messages(thread_id,actor_id,client_id,body,author_role) VALUES($1,$2,$3,$4,$5) RETURNING id::text",[ctx.thread.id,user.id,clientId,text,user.role]);
+}
+async function statusMessage(db,recipient,eventId,text,actorId=null,actorRole="system"){
+ const active=await activeUser(db,recipient);
+ if(!active||active.role!=="crew")return false;
+ const t=await ensureThread(db,"status:"+recipient,"status",{subjectId:recipient});
+ const existing=await one(db,"SELECT body,actor_id FROM legalflow.connect_messages WHERE thread_id=$1 AND client_id=$2",[t.id,eventId]);
+ if(existing){assert(existing.body===text&&existing.actor_id===actorId,409,"Announcement identifier already used.");return true;}
+ await db.query("INSERT INTO legalflow.connect_messages(thread_id,actor_id,client_id,body,author_role) VALUES($1,$2,$3,$4,$5)",[t.id,actorId,eventId,text,actorRole]);
+ return true;
+}
+// Call this from approved RELMM event handlers using the existing transaction.
+// Supply a stable UUID per event, never a client-supplied system identity.
+export async function enqueueConnectStatus(db,recipient,eventId,text){
+ return statusMessage(db,uid.parse(recipient),uuid.parse(eventId),body.parse(text),null);
+}
+connectRouter.get("/admin/boards",async(req,res)=>{
+ admin(req);
+ res.json(await q(pool,`SELECT b.*, (SELECT count(*)::int FROM legalflow.connect_board_members m WHERE m.board_id=b.id) member_count FROM legalflow.connect_boards b ORDER BY b.created_at DESC LIMIT 500`));
+});
+connectRouter.get("/admin/users",async(req,res)=>{
+ admin(req);
+ const search=z.string().trim().max(120).default("").parse(req.query.q);
+ res.json(await q(pool,`SELECT id,name,role FROM legalflow.users WHERE deleted_at IS NULL AND status='Active'
+ AND role IN ('crew','customer','owner','manager','staff') AND ($1='' OR strpos(lower(name),lower($1))>0) ORDER BY name,id LIMIT 200`,[search]));
+});
+const boardInput=z.object({name:z.string().trim().min(1).max(100),kind:z.enum(["crew","customer"]),direction:z.enum(["one_way","two_way"])});
+connectRouter.post("/admin/boards",writeLimit,async(req,res)=>{
+ admin(req);const v=boardInput.parse(req.body);
+ const result=await one(pool,"INSERT INTO legalflow.connect_boards(name,kind,direction,created_by) VALUES($1,$2,$3,$4) RETURNING *",[v.name,v.kind,v.direction,req.user.id]);
+ res.status(201).json(result);
+});
+connectRouter.patch("/admin/boards/:id",writeLimit,async(req,res)=>{
+ admin(req);const id=uuid.parse(req.params.id);
+ const v=z.object({name:boardInput.shape.name,direction:boardInput.shape.direction,archived:z.boolean()}).parse(req.body);
+ const result=await one(pool,"UPDATE legalflow.connect_boards SET name=$2,direction=$3,archived_at=CASE WHEN $4 THEN COALESCE(archived_at,now()) ELSE NULL END WHERE id=$1 RETURNING *",[id,v.name,v.direction,v.archived]);
+ assert(result,404,"Board unavailable.");res.json(result);
+});
+connectRouter.get("/admin/boards/:id/members",async(req,res)=>{
+ admin(req);res.json(await q(pool,`SELECT m.user_id AS id,m.member_type,u.name,u.role FROM legalflow.connect_board_members m JOIN legalflow.users u ON u.id=m.user_id WHERE m.board_id=$1 ORDER BY m.member_type,u.name`,[uuid.parse(req.params.id)]));
+});
+connectRouter.put("/admin/boards/:id/members",writeLimit,async(req,res)=>{
+ admin(req);const id=uuid.parse(req.params.id);
+ const v=z.object({staff:uniqueIds,participants:uniqueIds}).parse(req.body);
+ assert(!v.staff.some(x=>v.participants.includes(x)),422,"A user cannot have both board roles.");
+ await transaction(async db=>{
+   const b=await one(db,"SELECT * FROM legalflow.connect_boards WHERE id=$1 FOR UPDATE",[id]);
+   assert(b,404,"Board unavailable.");assert(!b.archived_at,409,"Board is archived.");
+   for(const [type,ids] of [["staff",v.staff],["participant",v.participants]]){
+     for(const id2 of ids){
+       const u=await activeUser(db,id2);assert(u&&(type==="staff"?roles.includes(u.role):u.role===b.kind),422,"Choose active users matching the board audience.");
+     }
+   }
+   await db.query("DELETE FROM legalflow.connect_board_members WHERE board_id=$1",[id]);
+   for(const [type,ids] of [["staff",v.staff],["participant",v.participants]]){
+     for(const id2 of ids)await db.query("INSERT INTO legalflow.connect_board_members(board_id,user_id,member_type) VALUES($1,$2,$3)",[id,id2,type]);
+   }
+   for(const subjectId of v.participants)await ensureThread(db,"board:"+JSON.stringify([id,subjectId]),"board",{boardId:id,subjectId});
+ });res.json({ok:true});
+});
+connectRouter.post("/admin/announcements",writeLimit,async(req,res)=>{
+ admin(req);
+ const v=z.object({clientId:uuid,body,allCrew:z.boolean().default(false),recipients:uniqueIds.default([])}).parse(req.body);
+ assert(v.allCrew||v.recipients.length,422,"Choose recipients.");
+ assert(!(v.allCrew&&v.recipients.length),422,"Choose all crew or selected crew, not both.");
+ const count=await transaction(async db=>{
+   const ids=v.allCrew?(await q(db,"SELECT id FROM legalflow.users WHERE deleted_at IS NULL AND status='Active' AND role='crew' ORDER BY id LIMIT 10001")).map(x=>x.id):v.recipients.sort();
+   assert(ids.length<=10000,422,"Send smaller announcement batches.");
+   let count=0;
+   for(const id of ids)if(await statusMessage(db,id,v.clientId,v.body,req.user.id,req.user.role))count++;
+   assert(count===ids.length,422,"Choose active crew members only.");
+   return count;
+ });res.status(201).json({recipientCount:count});
+});
+connectRouter.get("/threads",async(req,res)=>{
+ const v=z.object({limit:z.coerce.number().int().min(1).max(100).default(50),offset:z.coerce.number().int().min(0).max(50000).default(0)}).parse(req.query);
+ const items=await transaction(async db=>{
+   if(req.user.role==="crew")await ensureThread(db,"status:"+req.user.id,"status",{subjectId:req.user.id});
+   // Filter membership in SQL before paging. No customer may access internal chats.
+   const rows=await q(db,`SELECT t.id,t.kind,t.assignment_id,t.closed_at,b.name AS board_name,b.direction,b.archived_at,
+       a.data->>'status' AS status,a.data->>'title' AS assignment_title,
+       CASE WHEN $2 IN ('owner','manager','staff') THEN subject.name ELSE NULL END AS participant_name,
+       CASE WHEN t.kind='walkie' THEN peer.name ELSE NULL END AS peer_name
+     FROM legalflow.connect_threads t
+     LEFT JOIN legalflow.connect_boards b ON b.id=t.board_id
+     LEFT JOIN legalflow.task_assignments a ON a.id=t.assignment_id
+     LEFT JOIN legalflow.users subject ON subject.id=t.subject_id
+     LEFT JOIN legalflow.users peer ON peer.id=CASE WHEN t.peer_a=$1 THEN t.peer_b ELSE t.peer_a END
+     WHERE (t.kind='status' AND t.subject_id=$1)
+      OR (t.kind='board' AND (($2='owner') OR ($2 IN ('manager','staff') AND EXISTS(SELECT 1 FROM legalflow.connect_board_members m WHERE m.board_id=t.board_id AND m.user_id=$1 AND m.member_type='staff'))
+       OR (t.subject_id=$1 AND b.kind=$2 AND EXISTS(SELECT 1 FROM legalflow.connect_board_members m WHERE m.board_id=t.board_id AND m.user_id=$1 AND m.member_type='participant'))))
+      OR ($2='crew' AND t.kind IN ('site','walkie') AND (t.kind='site' OR $1 IN (t.peer_a,t.peer_b)) AND
+       (((t.closed_at IS NOT NULL OR a.id IS NULL OR a.data->>'status' IN ('Completed','Cancelled')) AND EXISTS(SELECT 1 FROM legalflow.connect_closed_members m WHERE m.thread_id=t.id AND m.user_id=$1))
+        OR (t.closed_at IS NULL AND a.id IS NOT NULL AND COALESCE(a.data->>'status','') NOT IN ('Completed','Cancelled') AND EXISTS(SELECT 1 FROM legalflow.task_crew tc WHERE tc.assignment_id=t.assignment_id AND tc.user_id=$1))))
+     ORDER BY (t.kind='status') DESC, (SELECT max(m.id) FROM legalflow.connect_messages m WHERE m.thread_id=t.id) DESC NULLS LAST,t.created_at DESC,t.id LIMIT $3 OFFSET $4`,[req.user.id,req.user.role,v.limit,v.offset]);
+   return rows;
+ });res.json({items,nextOffset:v.offset+items.length,hasMore:items.length===v.limit});
+});
+connectRouter.get("/assignments/:id/peers",async(req,res)=>{
+ assert(req.user.role==="crew",403,"Crew access required.");
+ const id=uid.parse(req.params.id);
+ const rows=await transaction(async db=>{
+   const a=await assignment(db,id);
+   assert(a&&!closedStatus(a.status)&&await assigned(db,id,req.user.id),404,"Active assignment unavailable.");
+   return q(db,`SELECT u.id,u.name FROM legalflow.task_crew tc JOIN legalflow.users u ON u.id=tc.user_id
+     WHERE tc.assignment_id=$1 AND u.id<>$2 AND u.role='crew' AND u.deleted_at IS NULL AND u.status='Active' AND NOT legalflow.content_pair_blocked($2,u.id) ORDER BY u.name`,[id,req.user.id]);
+ });res.json(rows);
+});
+connectRouter.post("/assignments/:id/walkie",writeLimit,async(req,res)=>{
+ assert(req.user.role==="crew",403,"Crew access required.");
+ const id=uid.parse(req.params.id),peer=uid.parse(req.body.peerId);
+ const t=await transaction(async db=>{
+   const a=await assignment(db,id),u=await activeUser(db,peer);
+   assert(peer!==req.user.id&&a&&!closedStatus(a.status)&&u?.role==="crew"&&await assigned(db,id,req.user.id)&&await assigned(db,id,peer),404,"Active assigned crew member unavailable.");
+   await assertNotBlocked(db,req.user.id,peer);
+   const [peerA,peerB]=[req.user.id,peer].sort();
+   return ensureThread(db,walkieKey(id,peerA,peerB),"walkie",{assignmentId:id,peerA,peerB});
+ });res.status(201).json({id:t.id});
+});
+connectRouter.get("/threads/:id/messages",async(req,res)=>{
+ const v=z.object({before:seq.optional(),limit:z.coerce.number().int().min(1).max(100).default(50)}).parse(req.query);
+ const result=await transaction(async db=>{
+   const c=await getContext(db,req.user,req.params.id);
+   const rows=await q(db,`SELECT m.id::text,m.actor_id,m.body,m.sent_at,u.name,m.author_role AS role FROM legalflow.connect_messages m
+     LEFT JOIN legalflow.users u ON u.id=m.actor_id WHERE m.thread_id=$1 AND m.hidden_at IS NULL
+     AND ($2::bigint IS NULL OR m.id<$2)
+     AND ($5='status' OR m.actor_id IS NULL OR m.actor_id=$3 OR NOT legalflow.content_pair_blocked($3,m.actor_id))
+     ORDER BY m.id DESC LIMIT $4`,[c.thread.id,v.before??null,req.user.id,v.limit+1,c.thread.kind]);
+   const messages=rows.slice(0,v.limit).reverse().map(m=>({id:m.id,body:m.body,sentAt:m.sent_at,...publishedIdentity({kind:c.thread.kind,actorId:m.actor_id,actorName:m.name,actorRole:m.role,viewerId:req.user.id}),
+     ...(officeRole(req.user)&&c.thread.kind==="board"?{auditActorId:m.actor_id,auditActorName:m.name}:{})}));
+   return {messages,canSend:c.send,hasOlder:rows.length>v.limit};
+ });res.json(result);
+});
+connectRouter.post("/threads/:id/messages",writeLimit,async(req,res)=>{
+ const v=z.object({clientId:uuid,body}).parse(req.body);
+ const result=await transaction(async db=>send(db,await getContext(db,req.user,req.params.id),req.user,v.clientId,v.body));
+ res.status(201).json(result);
+});
+connectRouter.post("/threads/:id/read",async(req,res)=>{
+ await transaction(async db=>{
+   const c=await getContext(db,req.user,req.params.id);
+   const through=(await one(db,"SELECT COALESCE(max(id),0)::text AS through FROM legalflow.connect_messages WHERE thread_id=$1",[c.thread.id])).through;
+   await db.query(`INSERT INTO legalflow.connect_reads(thread_id,user_id,through) VALUES($1,$2,$3) ON CONFLICT(thread_id,user_id) DO UPDATE SET through=greatest(connect_reads.through,EXCLUDED.through)`,[c.thread.id,req.user.id,through]);
+ });res.json({ok:true});
+});
+connectRouter.post("/threads/:id/reports",writeLimit,async(req,res)=>{
+ const v=z.object({messageId:seq,reason:z.string().trim().min(1).max(1000)}).parse(req.body);
+ await transaction(async db=>{
+   const c=await getContext(db,req.user,req.params.id);
+   const m=await one(db,`SELECT id FROM legalflow.connect_messages WHERE thread_id=$1 AND id=$2 AND hidden_at IS NULL
+     AND actor_id IS DISTINCT FROM $3 AND (actor_id IS NULL OR NOT legalflow.content_pair_blocked($3,actor_id))`,[c.thread.id,v.messageId,req.user.id]);
+   assert(m,404,"Message unavailable.");
+   await db.query("INSERT INTO legalflow.connect_reports(message_id,reporter_id,reason) VALUES($1,$2,$3) ON CONFLICT(message_id,reporter_id) DO NOTHING",[m.id,req.user.id,v.reason]);
+ });res.status(201).json({ok:true});
+});
+connectRouter.get("/admin/reports",async(req,res)=>{
+ ownerOrModeration(req);res.json(await q(pool,`SELECT r.*,m.thread_id,m.body,m.actor_id FROM legalflow.connect_reports r JOIN legalflow.connect_messages m ON m.id=r.message_id WHERE r.reviewed_at IS NULL ORDER BY r.created_at LIMIT 200`));
+});
+connectRouter.post("/admin/reports/:id/resolve",writeLimit,async(req,res)=>{
+ ownerOrModeration(req);const id=uuid.parse(req.params.id),resolution=z.enum(["dismissed","hidden"]).parse(req.body.resolution);
+ await transaction(async db=>{
+   const r=await one(db,"SELECT * FROM legalflow.connect_reports WHERE id=$1 FOR UPDATE",[id]);
+   assert(r&&!r.reviewed_at,409,"Report unavailable or already reviewed.");
+   if(resolution==="hidden")await db.query("UPDATE legalflow.connect_messages SET hidden_at=COALESCE(hidden_at,now()) WHERE id=$1",[r.message_id]);
+   await db.query("UPDATE legalflow.connect_reports SET reviewed_by=$2,reviewed_at=now(),resolution=$3 WHERE id=$1",[id,req.user.id,resolution]);
+ });res.json({ok:true});
+});
