@@ -14,6 +14,7 @@ import { PDFDocument } from "pdf-lib";
 import {workspaceScope,accessibleWorkspace,accessibleEnvelope} from "../services/studio-access.service.js";
 import {fieldRulesSchema,fieldValuesSchema,validateRules,pickPrefill,validateValues} from "../services/studio-fields.service.js";
 import {normalizeUSPhone,deliveryChannels,channelEnabled,smsEnabled} from "../services/studio-sms.service.js";
+import {hasConfirmedSmsConsent} from "../services/sms-consent.service.js";
 
 export function studioAccess(req, _res, next) {
   permit(req.user, "document_studio.manage");
@@ -47,6 +48,7 @@ async function resolveContact(db,s){
  if(deliveryChannels(method).includes("sms")){
   assert(phone,422,"Enter a valid US-format phone number (+1 and 10 digits).");
   assert(s.smsConsent,422,"Confirm the recipient agreed to receive signing texts.");
+  assert(await hasConfirmedSmsConsent(db,phone),422,"Recipient SMS consent is not confirmed. Ask them to complete https://relmm.com/sms-consent and text START, or use email delivery.");
  }
  return {u,address,phone,method,display:u?.name||s.name||address||phone};
 }

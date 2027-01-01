@@ -7,11 +7,13 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { existsSync } from "node:fs";
 import { env } from "./config/env.js";
-import { pool } from "./config/database.js";
+import { pool, transaction } from "./config/database.js";
 import { api } from "./routes/api.routes.js";
 import { webhook as stripeWebhook } from "./controllers/payments.controller.js";
 import { errorHandler } from "./utils/errors.js";
 import { TWILIO_INCOMING_SMS_PATH, createTwilioIncomingSmsHandler } from "./services/twilio-incoming-webhook.service.js";
+import {createSmsConsentRouter} from "./routes/sms-consent.routes.js";
+import {consentInboundEvent,recordIncomingConsent} from "./services/sms-consent.service.js";
 export function createApp() {
   const app = express();
   app.disable("x-powered-by");
@@ -89,9 +91,14 @@ export function createApp() {
       webhookUrl: env.TWILIO_INCOMING_WEBHOOK_URL,
       accountSid: env.TWILIO_ACCOUNT_SID,
       authToken: env.TWILIO_AUTH_TOKEN,
+      onConsentEvent: async form => {
+        const event=consentInboundEvent(form);
+        if(event) await transaction(db=>recordIncomingConsent(db,event));
+      },
     }),
   );
   app.all(TWILIO_INCOMING_SMS_PATH, (req, res) => res.set("Allow", "POST").status(405).end());
+  app.use("/api/public/sms-consent",createSmsConsentRouter());
   app.use("/api/cases/import/commit", express.json({ limit: "10mb" }));
   app.use("/api", express.json({ limit: "1mb" }));
   const Store = PgStore(session);

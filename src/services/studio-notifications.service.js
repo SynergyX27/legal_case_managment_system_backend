@@ -31,7 +31,7 @@ async function updateDelivery(db,sid,tokenHash,channel,status,notification=false
   ELSE 'sending' END WHERE id=$1`,[sid]);
  return changed.rowCount;
 }
-function smsErrorDetail(error){return error?.code?"Twilio error "+error.code:null;}
+function smsErrorDetail(error){return error?.code?"Twilio error "+error.code:error?.name==="SmsError"?error.message:null;}
 // Reminders and completion emails use a second, server-derived token, not a
 // rotation of the original invitation. Manual resend explicitly revokes both.
 function notificationToken(s){

@@ -11,14 +11,13 @@ export function normalizeConsentPhone(value) {
  return numberPattern.test(phone)?phone:null;
 }
 export function smsConsentConfig(settings=process.env) {
- const number=String(settings.SMS_CONSENT_NUMBER||"").trim();
+ const number=String(settings.TWILIO_FROM_NUMBER||"").trim();
  const service=String(settings.TWILIO_MESSAGING_SERVICE_SID||"").trim();
  const key=String(settings.APP_ENCRYPTION_KEY||"");
  const origins=(settings.SMS_CONSENT_ALLOWED_ORIGINS||"https://relmm.com,https://www.relmm.com").split(",").map(x=>x.trim()).filter(Boolean);
  const configured=numberPattern.test(number)&&!/^\+1\d{3}55501\d{2}$/.test(number)&&/^MG[0-9a-f]{32}$/i.test(service)&&/^[0-9a-f]{64}$/i.test(key)&&
-   /^AC[0-9a-f]{32}$/i.test(settings.TWILIO_ACCOUNT_SID||"")&&!!settings.TWILIO_AUTH_TOKEN&&!!settings.TWILIO_INCOMING_WEBHOOK_URL&&
-   (!settings.TWILIO_FROM_NUMBER||settings.TWILIO_FROM_NUMBER===number);
- return {configured,enabled:settings.SMS_CONSENT_ENABLED==="true"&&configured,number,service,key,origins};
+   /^AC[0-9a-f]{32}$/i.test(settings.TWILIO_ACCOUNT_SID||"")&&!!settings.TWILIO_AUTH_TOKEN&&!!settings.TWILIO_INCOMING_WEBHOOK_URL;
+ return {configured,enabled:(settings.SMS_CONSENT_ENABLED??"true")==="true"&&configured,number,service,key,origins};
 }
 // Store a keyed identifier, not the raw phone number; consent is bound to the
 // brand program, messaging service and sender. Never log this key or a phone.

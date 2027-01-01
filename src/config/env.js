@@ -110,14 +110,9 @@ if (env.IMAP_ENABLED && (!env.IMAP_USER || !env.IMAP_PASSWORD))
   );
 
 if(env.TWILIO_SMS_ENABLED){
- const credentials=env.TWILIO_API_KEY_SID
-  ? /^SK[0-9a-f]{32}$/i.test(env.TWILIO_API_KEY_SID)&&!!env.TWILIO_API_KEY_SECRET
-  : !!env.TWILIO_AUTH_TOKEN;
- const sender=env.TWILIO_MESSAGING_SERVICE_SID
-  ? /^MG[0-9a-f]{32}$/i.test(env.TWILIO_MESSAGING_SERVICE_SID)
-  : /^\+1[2-9]\d{2}[2-9]\d{6}$/.test(env.TWILIO_FROM_NUMBER);
- if(!/^AC[0-9a-f]{32}$/i.test(env.TWILIO_ACCOUNT_SID)||!credentials||!sender)
-  throw new Error("Enabled Twilio SMS requires a valid account SID, API key credentials or auth token, and a messaging service SID or US-format SMS sender number");
+ if(!/^AC[0-9a-f]{32}$/i.test(env.TWILIO_ACCOUNT_SID)||!env.TWILIO_AUTH_TOKEN||
+    !/^\+1[2-9]\d{2}[2-9]\d{6}$/.test(env.TWILIO_FROM_NUMBER))
+  throw new Error("Enabled Twilio SMS requires TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER");
 }
 
 if (env.TWILIO_INCOMING_WEBHOOK_URL) {

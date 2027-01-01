@@ -18,10 +18,11 @@ export function verifyTwilioFormSignature(authToken, canonicalUrl, form, signatu
   return provided.length === expected.length && timingSafeEqual(provided, expected);
 }
 
-// No database writes, reply SMS, attachment downloads or message-body logs.
+// No reply SMS, attachment downloads or message-body logs. Signed consent events
+// are recorded by the application callback.
 // Twilio remains the inbox and manages the provider-side STOP/START responses.
-export function createTwilioIncomingSmsHandler({webhookUrl, accountSid, authToken}) {
-  return (req, res) => {
+export function createTwilioIncomingSmsHandler({webhookUrl, accountSid, authToken, onConsentEvent=async()=>{}}) {
+  return async (req, res) => {
     res.set("Cache-Control", "no-store");
     if (!webhookUrl || !accountSid || !authToken) return res.status(503).type("text/plain").send("Webhook not configured");
     if (req.originalUrl !== TWILIO_INCOMING_SMS_PATH) return res.status(404).end();
@@ -39,6 +40,7 @@ export function createTwilioIncomingSmsHandler({webhookUrl, accountSid, authToke
         !form.get("From") || !form.get("To") || !form.has("Body")) {
       return res.status(400).type("text/plain").send("Invalid incoming message payload");
     }
+    await onConsentEvent(form);
     // Twilio already retains the received text in Messaging Logs. Empty TwiML
     // acknowledges it without generating an outbound text or a duplicate STOP reply.
     return res.status(200).type("text/xml").send(emptyTwiml);

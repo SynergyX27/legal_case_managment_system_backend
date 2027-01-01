@@ -1,4 +1,5 @@
 import test from "node:test";
+import {createHmac} from "node:crypto";
 import assert from "node:assert/strict";
 import {PGlite} from "@electric-sql/pglite";
 import {PGLiteSocketServer} from "@electric-sql/pglite-socket";
@@ -6,7 +7,7 @@ import {PDFDocument,PDFName} from "pdf-lib";
 
 test("studio SMS and email delivery, consent, correction, queued reminders and SMS-only operation",async()=>{
  const db=await PGlite.create(),socket=new PGLiteSocketServer({db,host:"127.0.0.1",port:0});await socket.start();
- Object.assign(process.env,{NODE_ENV:"test",DATABASE_URL:"postgresql://test:test@127.0.0.1:"+socket.getServerConn().split(":").at(-1)+"/test",DB_SSL_MODE:"disable",DB_POOL_MAX:"1",SESSION_SECRET:"test-secret-0123456789-abcdefghijklmnopqrstuvwxyz",APP_ENCRYPTION_KEY:"a".repeat(64),APP_ORIGIN:"http://localhost:8080",DROPBOX_REDIRECT_URI:"http://localhost:8080/api/integrations/dropbox/callback",SMTP_ENABLED:"true",SMTP_HOST:"localhost",SMTP_USER:"test",SMTP_PASSWORD:"test",MAIL_FROM:"test@example.com",TWILIO_SMS_ENABLED:"true",TWILIO_ACCOUNT_SID:"AC"+"a".repeat(32),TWILIO_API_KEY_SID:"SK"+"b".repeat(32),TWILIO_API_KEY_SECRET:"fake-test-key",TWILIO_MESSAGING_SERVICE_SID:"MG"+"c".repeat(32)});
+ Object.assign(process.env,{NODE_ENV:"test",DATABASE_URL:"postgresql://test:test@127.0.0.1:"+socket.getServerConn().split(":").at(-1)+"/test",DB_SSL_MODE:"disable",DB_POOL_MAX:"1",SESSION_SECRET:"test-secret-0123456789-abcdefghijklmnopqrstuvwxyz",APP_ENCRYPTION_KEY:"a".repeat(64),APP_ORIGIN:"http://localhost:8080",DROPBOX_REDIRECT_URI:"http://localhost:8080/api/integrations/dropbox/callback",SMTP_ENABLED:"true",SMTP_HOST:"localhost",SMTP_USER:"test",SMTP_PASSWORD:"test",MAIL_FROM:"test@example.com",TWILIO_SMS_ENABLED:"true",TWILIO_ACCOUNT_SID:"AC"+"a".repeat(32),TWILIO_AUTH_TOKEN:"fake-test-token",TWILIO_FROM_NUMBER:"+12125550234",TWILIO_INCOMING_WEBHOOK_URL:"https://platform.relmm.com/api/twilio/sms/incoming",TWILIO_MESSAGING_SERVICE_SID:"MG"+"c".repeat(32),SMS_CONSENT_ENABLED:"true"});
  const {pool}=await import("../src/config/database.js"),{env}=await import("../src/config/env.js"),{migrate}=await import("../scripts/migrate.js"),{createApp}=await import("../src/app.js"),{createUserRecord}=await import("../src/controllers/auth.controller.js"),{smtpTransport}=await import("../src/services/email.service.js"),{processStudioMail}=await import("../src/services/studio-notifications.service.js"),{normalizeUSPhone}=await import("../src/services/studio-sms.service.js");
  const originalFetch=globalThis.fetch,mails=[],texts=[];
  let rejectPhone=null,server;
@@ -14,9 +15,9 @@ test("studio SMS and email delivery, consent, correction, queued reminders and S
  globalThis.fetch=async(url,options)=>{
   if(!String(url).startsWith("https://api.twilio.com/"))return originalFetch(url,options);
   assert.equal(String(url),"https://api.twilio.com/2010-04-01/Accounts/AC"+"a".repeat(32)+"/Messages.json");
-  assert.equal(options.headers.Authorization,"Basic "+Buffer.from("SK"+"b".repeat(32)+":fake-test-key").toString("base64"));
+  assert.equal(options.headers.Authorization,"Basic "+Buffer.from("AC"+"a".repeat(32)+":fake-test-token").toString("base64"));
   const form=new URLSearchParams(options.body);
-  assert.equal(form.get("MessagingServiceSid"),"MG"+"c".repeat(32));
+  assert.equal(form.get("From"),"+12125550234");assert.equal(form.has("MessagingServiceSid"),false);
   const to=form.get("To"),body=form.get("Body");assert.match(to,/^\+1\d{10}$/);assert.match(body,/RELMM:/);assert.match(body,/Reply STOP/);
   texts.push({to,body});
   return to===rejectPhone?new Response(JSON.stringify({code:21610,message:"Opted out"}),{status:400}):new Response(JSON.stringify({sid:"SM"+texts.length.toString(16).padStart(32,"0"),status:"queued"}),{status:201});
@@ -42,6 +43,8 @@ test("studio SMS and email delivery, consent, correction, queued reminders and S
   };}
   const office=client(),guest=client(),root="/document-studio",publicPath="/public/studio-signing";
   await office("/auth/session");assert.equal((await office("/auth/login","POST",{identity:"owner",password:"Test-password-12345"})).status,200);
+  const terms=(await office("/moderation/terms")).data;
+  assert.equal((await office("/moderation/terms","POST",{version:terms.version,accepted:true})).status,200);
   const options=(await office(root+"/options")).data;
   assert.deepEqual(options.delivery,{email:true,sms:true});assert.equal(options.users.find(u=>u.id===owner.id).phone,"(212) 555-0123");
   const wid=(await office(root+"/workspaces","POST",{name:"SMS testing workspace"})).data.id,wpath=root+"/workspaces/"+wid;
@@ -56,6 +59,21 @@ test("studio SMS and email delivery, consent, correction, queued reminders and S
   assert.equal((await send({...request,signers:[signers[0],{...signers[1],smsConsent:false}]})).status,422);
   assert.equal((await send({...request,signers:[signers[0],{...signers[1],phone:"3105550124"}]})).status,422);
   assert.equal(texts.length,0);assert.equal(mails.length,0);
+  // Admin attestation is insufficient. Verify the actual public route and signed
+  // webhook record consent before any invite can reach Twilio.
+  assert.equal((await send(request)).status,422);
+  let inboundId=0;
+  async function keyword(phone,word){
+   const values={AccountSid:env.TWILIO_ACCOUNT_SID,MessageSid:"SM"+(++inboundId).toString(16).padStart(32,"0"),From:phone,To:env.TWILIO_FROM_NUMBER,Body:word,OptOutType:word,MessagingServiceSid:env.TWILIO_MESSAGING_SERVICE_SID};
+   const signature=createHmac("sha1",env.TWILIO_AUTH_TOKEN).update(env.TWILIO_INCOMING_WEBHOOK_URL+Object.keys(values).sort().map(k=>k+values[k]).join("")).digest("base64");
+   const response=await originalFetch(base+"/twilio/sms/incoming",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded","X-Twilio-Signature":signature},body:new URLSearchParams(values)});
+   assert.equal(response.status,200);
+  }
+  for(const phone of ["+13105550124","+14155550134","+14155550135"]){
+   const response=await originalFetch(base+"/public/sms-consent",{method:"POST",headers:{Origin:"https://relmm.com","Content-Type":"application/json"},body:JSON.stringify({phone,consent:true,version:"relmm-signing-v1"})});
+   assert.equal(response.status,200);
+   await keyword(phone,"START");
+  }
   env.TWILIO_SMS_ENABLED=false;assert.equal((await send(request)).status,503);env.TWILIO_SMS_ENABLED=true;
   const result=await send(request);assert.equal(result.status,201,JSON.stringify(result.data));assert.equal(result.data.sent,2);
   const eid=result.data.id,epath=root+"/envelopes/"+eid;
@@ -109,5 +127,11 @@ test("studio SMS and email delivery, consent, correction, queued reminders and S
   await pool.query("UPDATE legalflow.studio_signers SET next_reminder_at=now()-interval '1 minute' WHERE envelope_id=$1",[scheduled.data.id]);
   await processStudioMail();
   assert.equal((await pool.query("SELECT count(*)::int n FROM legalflow.studio_mail_jobs WHERE envelope_id=$1 AND channel='sms' AND kind='reminder' AND state='sent'",[scheduled.data.id])).rows[0].n,2);
+  env.SMTP_ENABLED=true;
+  await keyword("+13105550124","STOP");
+  const stoppedCount=texts.length;
+  const blocked=await office(root+"/envelopes/"+partial.data.id+"/signers/"+pd.signers[0].id+"/remind","POST");
+  assert.equal(blocked.data.sent,false);
+  assert.equal(texts.length,stoppedCount);
  }finally{globalThis.fetch=originalFetch;await new Promise(r=>server?server.close(r):r());await pool.end();await socket.stop();await db.close();}
 });

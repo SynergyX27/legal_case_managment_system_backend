@@ -1,46 +1,65 @@
-# RELMM backend companion — recipient consent for Document Studio SMS
+# RELMM backend — Document Studio SMS and recipient consent
 
-This is an additive patch for the existing Node/Express/PostgreSQL backend, NOT a full replacement. Apply it before publishing the companion static public site. Prerequisites: the previously delivered Document Studio SMS Delivery Update and Twilio Incoming SMS Webhook Update are installed. Keep unrelated backend changes.
+This is the complete backend source snapshot including the current Connect and
+onboarding features available in the workspace. It is not an installer patch.
+Back up the database and merge/replace source files in your current backend repo
+without overwriting secrets or Git history. If your deployed code contains later
+changes not in this snapshot, merge the SMS-specific changes instead.
 
-## 1. Install safely
+## 1. Install and validate
 
-Back up the database and commit/backup your current backend changes. Extract this package outside of your existing backend. From a shell with Node 22+:
-
-```bash
-node /path/to/extracted-package/apply-to-backend.mjs /path/to/existing/backend
-```
-
-On Windows, use quoted absolute paths (e.g. node "C:\\path\\to\\apply-to-backend.mjs" "D:\\projects\\backend").
-
-The installer checks exact integration anchors and all new-file conflicts before it writes anything. It adds the public consent router, service, migration and test, and makes targeted edits to app.js, signed webhook, SMS gateway and studio contact validation. If it reports missing prerequisites or incompatible code, STOP; do not overwrite other files. Merge against the current source or provide the latest backend for a tailored patch. The migration number is 060; if that migration name is already in use, resolve numbering before applying. Review git diff.
-
-In the actual backend run:
+Use Node 22.12+ and run:
 
 ```bash
+npm ci
 npm run migrate
-node --test test/sms-recipient-consent.test.js test/twilio-incoming-webhook.test.js
 npm run check
+node --test test/sms-recipient-consent.test.js test/twilio-incoming-webhook.test.js test/studio-sms-delivery.test.js
 ```
 
-The new test uses fake credentials and an isolated PGlite database; no real SMS or production database. If running older SMS delivery tests, they now need confirmed recipient consent in their test fixtures; do not bypass the consent gate in production.
+The consent migration is `060_sms_recipient_consent.sql`. The migration runner
+tracks full filenames and also supports the existing `060_connect.sql` migration.
+Do not renumber already applied migrations.
 
 ## 2. Backend Render environment variables
 
-Keep existing secrets (do not disclose them). Set:
+Keep **all unrelated environment variables** and the existing APP_ENCRYPTION_KEY.
+Set these six SMS-related entries in the backend service:
 
 ```dotenv
-SMS_CONSENT_ENABLED=true
-SMS_CONSENT_NUMBER=+12025550142
-SMS_CONSENT_ALLOWED_ORIGINS=https://relmm.com,https://www.relmm.com
+TWILIO_SMS_ENABLED=true
+TWILIO_ACCOUNT_SID=YOUR_ACCOUNT_SID
+TWILIO_AUTH_TOKEN=YOUR_NEW_AUTH_TOKEN
+TWILIO_FROM_NUMBER=+14705946090
+TWILIO_MESSAGING_SERVICE_SID=YOUR_APPROVED_MG_SID
 TWILIO_INCOMING_WEBHOOK_URL=https://platform.relmm.com/api/twilio/sms/incoming
-TWILIO_SMS_ENABLED=false
 ```
 
-Replace the RESERVED DUMMY number with your purchased real number. The same real number must be configured on the public site as VITE_SMS_NUMBER. Example numbers are not permitted by the enrollment API.
+Replace placeholders with real values in Render only. Never send secrets in chat.
+Rotate the exposed Auth Token. The sending API now uses Account SID + Auth Token
+and the exact To, From, Body form fields. It does not use API-key credentials or
+auto-select a sender through MessagingServiceSid. The MG SID still identifies
+the registered consent program and its inbound webhook. Keep the real sender
+in that approved Messaging Service and verify carrier delivery and opt-out.
 
-Existing TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN (actual account Auth Token for webhook HMAC validation), TWILIO_MESSAGING_SERVICE_SID (MG...), optional sending API-key credentials, and APP_ENCRYPTION_KEY must be set correctly. If TWILIO_FROM_NUMBER is also set, it must match SMS_CONSENT_NUMBER. Use a dedicated RELMM Messaging Service containing ONLY the one registered US number configured above. Do not rotate the existing APP_ENCRYPTION_KEY just for this feature; consent identifiers depend on it. Changing the sender/service or key intentionally requires fresh consents.
+SMS_CONSENT_NUMBER is no longer used; the same TWILIO_FROM_NUMBER is used for
+consent and outbound sending. TWILIO_API_KEY_SID and TWILIO_API_KEY_SECRET are
+not used by Studio SMS. SMS_CONSENT_ENABLED defaults to true when fully
+configured; an existing false value must be removed or set to true to enable
+enrollment. SMS_CONSENT_ALLOWED_ORIGINS defaults to
+https://relmm.com,https://www.relmm.com . Existing explicit overrides remain
+supported. If the approved sender/service and encryption key have not changed,
+previously confirmed consent identifiers remain valid.
 
-The web API may record pending consent while TWILIO_SMS_ENABLED=false (useful for campaign review); nothing is sent by this public POST. No existing attestation-only recipient is automatically enrolled. After campaign approval and Twilio configuration, set TWILIO_SMS_ENABLED=true and redeploy. Email-only signing is unchanged. Choose email for recipients who have not personally opted in.
+Public website Render service: VITE_SMS_NUMBER=+14705946090,
+VITE_SMS_API_URL=https://platform.relmm.com/api and VITE_CONTACT_EMAIL set
+to the real support inbox. Redeploy the public site if variables changed.
+Do not put Auth Tokens or other credentials into VITE variables.
+
+Keep TWILIO_SMS_ENABLED=false until the campaign/sender and the inbound
+webhook are configured. The consent form can record pending requests
+independently. SMS is unavailable unless the consent setup is complete;
+email-only signing remains available.
 
 ## 3. Twilio Messaging Service configuration
 
@@ -68,4 +87,6 @@ Do not send any unsolicited SMS or signing invitations until the recipient has c
 
 ## Testing limitations
 
-Patch anchors were checked against the available prior SMS-delivery and webhook source. Isolated database tests, the actual SMS gateway with mock Twilio HTTP calls, CORS/form tests and the existing signed webhook tests passed. The workspace has an older platform snapshot missing some unrelated later Studio modules, so a complete newest-platform build/integration was not verified. Run the full backend and Studio regression suite on your actual backend before deploying. No actual Twilio account changes or live SMS delivery were performed.
+Automated tests use isolated databases and mocked Twilio requests. No real
+SMS, production DB changes, or Twilio account changes are performed.
+Verify the deployment and carrier delivery with a consenting test recipient.

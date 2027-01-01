@@ -3,13 +3,14 @@ import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {PGlite} from "@electric-sql/pglite";
 import {normalizeConsentPhone,smsConsentConfig,hasConfirmedSmsConsent,recordWebConsent,consentInboundEvent,recordIncomingConsent} from "../src/services/sms-consent.service.js";
-const settings={SMS_CONSENT_ENABLED:"true",SMS_CONSENT_NUMBER:"+12125550234",TWILIO_MESSAGING_SERVICE_SID:"MG"+"a".repeat(32),APP_ENCRYPTION_KEY:"a".repeat(64),TWILIO_ACCOUNT_SID:"AC"+"a".repeat(32),TWILIO_AUTH_TOKEN:"test-only",TWILIO_INCOMING_WEBHOOK_URL:"https://platform.relmm.com/api/twilio/sms/incoming"};
+const settings={SMS_CONSENT_ENABLED:"true",TWILIO_FROM_NUMBER:"+12125550234",TWILIO_MESSAGING_SERVICE_SID:"MG"+"a".repeat(32),APP_ENCRYPTION_KEY:"a".repeat(64),TWILIO_ACCOUNT_SID:"AC"+"a".repeat(32),TWILIO_AUTH_TOKEN:"test-only",TWILIO_INCOMING_WEBHOOK_URL:"https://platform.relmm.com/api/twilio/sms/incoming"};
 const config=smsConsentConfig(settings);
 const phone="+13105550123";
 const inbound=(body,opt,n,extra={})=>new URLSearchParams({From:phone,To:config.number,Body:body,OptOutType:opt,MessageSid:"SM"+String(n).padStart(32,"0"),MessagingServiceSid:config.service,...extra});
 test("configuration and number normalization reject example sender and non-US formats",()=>{
  assert.equal(config.enabled,true);
- assert.equal(smsConsentConfig({...settings,SMS_CONSENT_NUMBER:"+12025550142"}).enabled,false);
+ assert.equal(smsConsentConfig({...settings,SMS_CONSENT_ENABLED:undefined}).enabled,true);
+ assert.equal(smsConsentConfig({...settings,TWILIO_FROM_NUMBER:"+12025550142"}).enabled,false);
  assert.equal(smsConsentConfig({...settings,SMS_CONSENT_ENABLED:"false"}).enabled,false);
  assert.equal(normalizeConsentPhone("(310) 555-0123"),phone);
  assert.equal(normalizeConsentPhone("+44 1234567890"),null);
@@ -76,7 +77,7 @@ test("public form CORS, explicit consent, and sender gateway fail-closed",async(
  const url="http://127.0.0.1:"+server.address().port+"/api/public/sms-consent";
  const send=(body,origin="https://relmm.com")=>fetch(url,{method:"POST",headers:{Origin:origin,"Content-Type":"application/json"},body:JSON.stringify(body)});
  let calls=0;const query=pool.query;pool.query=(...args)=>db.query(...args);
- const mockFetch=async()=>{calls++;return {ok:true,json:async()=>({sid:"SM"+"a".repeat(32),status:"accepted"})};};
+ const mockFetch=async(url,options)=>{calls++; const form=new URLSearchParams(options.body); assert.equal(form.get("From"),config.number); assert.equal(form.has("MessagingServiceSid"),false); assert.equal(options.headers.Authorization,"Basic "+Buffer.from(settings.TWILIO_ACCOUNT_SID+":"+settings.TWILIO_AUTH_TOKEN).toString("base64"));return {ok:true,json:async()=>({sid:"SM"+"a".repeat(32),status:"accepted"})};};
  try{
   const valid={phone,consent:true,version:"relmm-signing-v1"};
   const preflight=await fetch(url,{method:"OPTIONS",headers:{Origin:"https://relmm.com","Access-Control-Request-Method":"POST","Access-Control-Request-Headers":"content-type"}});
