@@ -61,6 +61,24 @@ webhook are configured. The consent form can record pending requests
 independently. SMS is unavailable unless the consent setup is complete;
 email-only signing remains available.
 
+## Revised single-step enrollment (optional)
+
+Default behavior remains the existing registered website + START flow.
+After receiving approval for the revised web-only opt-in method, set
+`SMS_CONSENT_MODE=single` in the backend and
+`VITE_SMS_CONSENT_MODE=single` in the public website, then deploy both.
+New v2 checkbox submissions enroll immediately; no START for new recipients.
+Previously opted-out numbers still need a new form and START to clear the
+provider opt-out. The success screen avoids revealing another number's
+subscription status. Unconfirmed legacy requests are not activated merely
+by changing the setting; a fresh v2 form must be submitted.
+Consent IDs and record structure remain unchanged; no new migration needed.
+Keep the signed incoming webhook and approved service configured for STOP.
+Do not activate the revised mode against the existing two-step campaign.
+To roll back, remove both mode variables and redeploy both projects;
+single-step-only consent is not eligible in double-step mode until a
+fresh v1 form and START are completed.
+
 ## 3. Twilio Messaging Service configuration
 
 In the dedicated Messaging Service's inbound integration, select Send a webhook, HTTP POST, and enter:

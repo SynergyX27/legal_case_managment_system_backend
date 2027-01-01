@@ -48,7 +48,7 @@ async function resolveContact(db,s){
  if(deliveryChannels(method).includes("sms")){
   assert(phone,422,"Enter a valid US-format phone number (+1 and 10 digits).");
   assert(s.smsConsent,422,"Confirm the recipient agreed to receive signing texts.");
-  assert(await hasConfirmedSmsConsent(db,phone),422,"Recipient SMS consent is not confirmed. Ask them to complete https://relmm.com/sms-consent and text START, or use email delivery.");
+  assert(await hasConfirmedSmsConsent(db,phone),422,"Recipient SMS consent is not confirmed. Ask them to complete https://relmm.com/sms-consent and follow the displayed instructions, or use email delivery.");
  }
  return {u,address,phone,method,display:u?.name||s.name||address||phone};
 }

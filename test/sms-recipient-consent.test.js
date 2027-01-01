@@ -5,6 +5,7 @@ import {PGlite} from "@electric-sql/pglite";
 import {normalizeConsentPhone,smsConsentConfig,hasConfirmedSmsConsent,recordWebConsent,consentInboundEvent,recordIncomingConsent} from "../src/services/sms-consent.service.js";
 const settings={SMS_CONSENT_ENABLED:"true",TWILIO_FROM_NUMBER:"+12125550234",TWILIO_MESSAGING_SERVICE_SID:"MG"+"a".repeat(32),APP_ENCRYPTION_KEY:"a".repeat(64),TWILIO_ACCOUNT_SID:"AC"+"a".repeat(32),TWILIO_AUTH_TOKEN:"test-only",TWILIO_INCOMING_WEBHOOK_URL:"https://platform.relmm.com/api/twilio/sms/incoming"};
 const config=smsConsentConfig(settings);
+const single=smsConsentConfig({...settings,SMS_CONSENT_MODE:"single"});
 const phone="+13105550123";
 const inbound=(body,opt,n,extra={})=>new URLSearchParams({From:phone,To:config.number,Body:body,OptOutType:opt,MessageSid:"SM"+String(n).padStart(32,"0"),MessagingServiceSid:config.service,...extra});
 test("configuration and number normalization reject example sender and non-US formats",()=>{
@@ -72,7 +73,8 @@ test("public form CORS, explicit consent, and sender gateway fail-closed",async(
  await db.exec("CREATE SCHEMA legalflow;");
  await db.exec(await readFile(new URL("../migrations/060_sms_recipient_consent.sql",import.meta.url),"utf8"));
  const app=express();
- app.use("/api/public/sms-consent",createSmsConsentRouter({config:()=>config,runTransaction:f=>db.transaction(f)}));
+ let routeConfig=config;
+ app.use("/api/public/sms-consent",createSmsConsentRouter({config:()=>routeConfig,runTransaction:f=>db.transaction(f)}));
  const server=app.listen(0,"127.0.0.1");await once(server,"listening");
  const url="http://127.0.0.1:"+server.address().port+"/api/public/sms-consent";
  const send=(body,origin="https://relmm.com")=>fetch(url,{method:"POST",headers:{Origin:origin,"Content-Type":"application/json"},body:JSON.stringify(body)});
@@ -97,5 +99,25 @@ test("public form CORS, explicit consent, and sender gateway fail-closed",async(
   await db.transaction(t=>recordIncomingConsent(t,consentInboundEvent(inbound("STOP","STOP",101),config)));
   await assert.rejects(sendStudioSms(phone,"test",{fetcher:mockFetch}),/consent/);
   assert.equal(calls,1);
+  // Revised method requires explicit activation and a fresh v2 checkbox.
+  const newPhone="+14155550123", singleForm={phone:newPhone,consent:true,version:"relmm-signing-v2"};
+  assert.equal((await send(singleForm)).status,422);
+  routeConfig=single;
+  const enrolled=await send(singleForm);
+  assert.equal(enrolled.status,200);
+  assert.deepEqual(await enrolled.json(),{ok:true,next:"web-consent-recorded",senderNumber:config.number});
+  assert.equal(await hasConfirmedSmsConsent(db,newPhone,single),true);
+  assert.equal(await hasConfirmedSmsConsent(db,newPhone,config),false);
+  assert.equal((await sendStudioSms(newPhone,"test",{fetcher:mockFetch,consentConfig:single})).status,"accepted");
+  assert.equal(calls,2);
+  const stop=consentInboundEvent(inbound("STOP","STOP",102,{From:newPhone}),single);
+  await db.transaction(t=>recordIncomingConsent(t,stop));
+  assert.equal(await hasConfirmedSmsConsent(db,newPhone,single),false);
+  assert.equal((await send(singleForm)).status,200);
+  assert.equal(await hasConfirmedSmsConsent(db,newPhone,single),false);
+  await assert.rejects(sendStudioSms(newPhone,"test",{fetcher:mockFetch,consentConfig:single}),/consent/);
+  assert.equal(calls,2);
+  await db.transaction(t=>recordIncomingConsent(t,consentInboundEvent(inbound("START","START",103,{From:newPhone}),single)));
+  assert.equal(await hasConfirmedSmsConsent(db,newPhone,single),true);
  }finally{pool.query=query;await pool.end();await new Promise(r=>server.close(r));await db.close();}
 });

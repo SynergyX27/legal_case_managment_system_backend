@@ -24,7 +24,7 @@ export async function sendStudioSms(to,body,{fetcher=globalThis.fetch,config=env
  const phone=normalizeUSPhone(to);
  if(!phone)throw new SmsError("Invalid SMS number");
  if(!consentConfig.enabled||consentConfig.number!==config.TWILIO_FROM_NUMBER||!(await hasConfirmedSmsConsent(db,phone,consentConfig)))
-  throw new SmsError("Recipient SMS consent is not confirmed. Ask them to complete https://relmm.com/sms-consent and text START.");
+  throw new SmsError("Recipient SMS consent is not confirmed. Ask them to complete https://relmm.com/sms-consent and follow the displayed instructions.");
  // Deliberately match the direct sender REST request. The approved Messaging
  // Service remains configured for inbound opt-out events, not sender selection.
  const form=new URLSearchParams({To:phone,From:config.TWILIO_FROM_NUMBER,Body:body});

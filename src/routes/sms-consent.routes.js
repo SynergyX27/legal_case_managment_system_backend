@@ -1,7 +1,7 @@
 import express from "express";
 import {rateLimit} from "express-rate-limit";
 import {transaction} from "../config/database.js";
-import {normalizeConsentPhone,recordWebConsent,smsConsentConfig,SMS_CONSENT_VERSION} from "../services/sms-consent.service.js";
+import {normalizeConsentPhone,recordWebConsent,smsConsentConfig,SMS_CONSENT_VERSION,SINGLE_STEP_CONSENT_VERSION} from "../services/sms-consent.service.js";
 export function createSmsConsentRouter({config=smsConsentConfig,runTransaction=transaction}={}){
  const router=express.Router();
  router.use((req,res,next)=>{
@@ -20,14 +20,14 @@ export function createSmsConsentRouter({config=smsConsentConfig,runTransaction=t
    if(!cfg.enabled)return res.status(503).json({error:"SMS consent is not configured"});
    if(!req.is("application/json")||!req.body||typeof req.body!=="object"||Array.isArray(req.body)||
     Object.keys(req.body).sort().join(",")!=="consent,phone,version"||
-    req.body.consent!==true||req.body.version!==SMS_CONSENT_VERSION||typeof req.body.phone!=="string")
+    req.body.consent!==true||!(req.body.version===SMS_CONSENT_VERSION||cfg.singleStep&&req.body.version===SINGLE_STEP_CONSENT_VERSION)||typeof req.body.phone!=="string")
      return res.status(422).json({error:"Valid phone and explicit consent required"});
    const phone=normalizeConsentPhone(req.body.phone);
    if(!phone)return res.status(422).json({error:"Enter a valid US mobile number"});
-   await runTransaction(db=>recordWebConsent(db,phone,cfg));
+   await runTransaction(db=>recordWebConsent(db,phone,cfg,req.body.version));
    // Same response for every number (no account or consent-status disclosure).
    // No SMS is sent by the web endpoint; the recipient texts START themselves.
-   res.json({ok:true,next:"text-start",senderNumber:cfg.number});
+   res.json({ok:true,next:req.body.version===SINGLE_STEP_CONSENT_VERSION?"web-consent-recorded":"text-start",senderNumber:cfg.number});
   });
  router.all("/",(req,res)=>res.set("Allow","POST, OPTIONS").status(405).end());
  return router;
