@@ -16,3 +16,8 @@ Templates/collections are user-owned; saved signatures are explicitly shareable 
 
 ## Complete case placeholders
 The Word picker now receives 53 built-in definitions and existing custom case fields from the backend. See CASE_PLACEHOLDER_CATALOG.md for the field list, access rules and deployment notes.
+
+## Case-based recipient selection and guided generation
+Choose **New batch**, select templates, select cases, and continue to **Recipients & document data**. Customer name, email and phone are loaded from the selected case's linked customer. Each case receives its own default email; override an address without changing the customer record, or clear it for print/download only. The backend also defaults omitted recipient entries to the linked customer; an explicitly blank entry remains blank. Invalid or missing customer emails are not guessed. A new batch resets previous recipient overrides.
+
+In **Generation history**, select a previous batch, filter by review or delivery status, approve ready PDFs, and select email-ready documents. **Fill missing emails** opens a confirmation editor for older generated documents that lack a recipient but have an available customer email. **Assign recipients** and individual **Edit recipient** support changes before delivery is queued. Confirm exact PDF names and addresses in the email dialog. The API verifies the reviewed recipients have not changed and enforces approval, valid email and 5 MB attachment limits. Delivery remains queued through SMTP; no SMS is sent by this workflow. No additional migration or environment variable is required.
