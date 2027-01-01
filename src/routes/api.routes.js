@@ -1,3 +1,4 @@
+import automationRouter from "../controllers/document-automation.controller.js";
 import {onboardingV2} from "../controllers/onboarding-v2.controller.js";
 import * as studioDashboard from "../controllers/studio-dashboard.controller.js";
 import {publicDeletionRouter,accountDeletionRouter} from "../controllers/account-deletion.controller.js";
@@ -173,6 +174,7 @@ api.post("/signing/inbox-v2/:id/draft",studioSubmitLimit,studio.accountDraft);
 api.get("/signing/inbox-v2/:id/comments",studio.accountComments);
 api.post("/signing/inbox-v2/:id/comments",studioSubmitLimit,studio.accountComments);
 const studioUpload=multer({storage:multer.memoryStorage(),limits:{fileSize:12*1024*1024,files:1,fields:1,fieldSize:65536}});
+api.use("/document-automation",automationRouter);
 api.use("/document-studio",studio.studioAccess);
 api.get("/document-studio/options",studio.options);
 api.get("/document-studio/dashboard",studioDashboard.dashboard);

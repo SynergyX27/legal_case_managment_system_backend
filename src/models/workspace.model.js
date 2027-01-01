@@ -287,6 +287,7 @@ export function documentView(d) {
   return {
     id: d.id,
     studioAgreement:!!d.studio_envelope_id,
+    automationDocument:!!d.automation_item_id,
     caseId: d.case_id,
     name: d.name,
     type: d.kind,

@@ -186,6 +186,10 @@ export async function sendEnvelope(req,res){
   const eid=randomUUID();
   const {signers,envelope}=await transaction(async db=>{
     await accessibleWorkspace(db,req.user,data.workspaceId);
+    if(req.automationItemId){
+      const linked=(await db.query("SELECT i.id,i.signing_envelope_id FROM legalflow.automation_items i JOIN legalflow.automation_jobs j ON j.id=i.job_id WHERE i.id=$1 AND j.owner_id=$2 AND i.status='approved' FOR UPDATE OF i",[req.automationItemId,req.user.id])).rows[0];
+      assert(linked&&!linked.signing_envelope_id,409,"A signing request already exists for this document.");
+    }
     let linkedCase=null;
     if(data.caseId){
       const scope=caseScope(req.user);
@@ -211,6 +215,7 @@ export async function sendEnvelope(req,res){
     envelope={...envelope,...updated.rows[0]};
     for(const r of resolved)await db.query("UPDATE legalflow.studio_signers SET prefill=$2,next_reminder_at=CASE WHEN $3::timestamptz IS NOT NULL AND next_reminder_at IS NOT NULL THEN $3::timestamptz+($4::int*interval '1 day') ELSE next_reminder_at END WHERE id=$1",[r.id,JSON.stringify(r.prefill),scheduled,data.reminderDays]);
     if(linkedCase)await ensureAgreementFolder(db,linkedCase.id);
+    if(req.automationItemId)await db.query("UPDATE legalflow.automation_items SET signing_envelope_id=$2 WHERE id=$1",[req.automationItemId,eid]);
     await audit(db,req.user,"studio.envelope.sent",eid);
     await studioEvent(db,eid,null,"request_created");
     if(scheduled)await studioEvent(db,eid,null,"scheduled",scheduled.toISOString());

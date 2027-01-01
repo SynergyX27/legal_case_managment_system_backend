@@ -1,3 +1,5 @@
+import {generateNext} from "./services/document-automation.service.js";
+import {transaction} from "./config/database.js";
 import {processOnboardingReminders} from "./controllers/onboarding-v2.controller.js";
 import {startStudioMailWorker} from "./services/studio-notifications.service.js";
 import {startPushWorker} from "./services/push-worker.js";
@@ -73,6 +75,9 @@ ppiTimer.unref();
 void syncPpiLedger().catch(e=>console.error("PPI ledger unavailable",e.message));
 await pool.query("SELECT 1 FROM legalflow.push_outbox LIMIT 1");
 await pool.query("SELECT 1 FROM legalflow.studio_mail_jobs LIMIT 1");
+await pool.query("SELECT 1 FROM legalflow.automation_items LIMIT 1");
+let automationRunning=false;
+const automationTimer=setInterval(async()=>{if(automationRunning)return;automationRunning=true;try{for(let n=0;n<10;n++)if(!await transaction(generateNext))break;}catch(e){console.error("Document automation worker:",e.message);}finally{automationRunning=false;}},2000);automationTimer.unref();
 const studioMailWorker=startStudioMailWorker();
 const pushWorker=startPushWorker(pool);
 const incomingWorker = startIncomingEmailWorker();
@@ -89,6 +94,7 @@ async function shutdown() {
   clearInterval(recoveryTimer);
   clearInterval(onboardingTimer);
   clearInterval(ppiTimer);
+  clearInterval(automationTimer);
   const timer = setTimeout(() => process.exit(1), 15000).unref();
   server.close(async () => {
     await studioMailWorker.stop();

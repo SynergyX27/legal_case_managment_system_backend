@@ -201,7 +201,7 @@ export async function updateFiles(req, res) {
       ).rows[0];
       assert(d?.case_id && d.state === "ready", 404, "Case file not found");
       await accessibleCase(req.user, d.case_id, db, { write: true });
-      assert(!d.studio_envelope_id,409,"Completed agreements are read-only.");
+      assert(!d.studio_envelope_id&&!d.automation_item_id,409,"Completed agreements are read-only.");
       assert(
         new Date(file.updatedAt).getTime() === d.updated_at.getTime(),
         409,

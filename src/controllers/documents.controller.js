@@ -41,6 +41,7 @@ export async function authorizeDocument(u, id, write = false, db = pool) {
     "Document not found",
   );
   if (d.case_id) {
+    if(d.automation_item_id)assert(!write,409,"Generated document is read-only.");
     if (d.studio_envelope_id){await requireCaseAgreementAccess(db,u,d);assert(!write,409,"Completed agreements are read-only.");}
     if (u.role === "crew") assert(!write && (d.approval === "approved" || d.uploaded_by === u.id),404,"Document not found");
     await collectionAccess(u, d.collection_id, db);
@@ -151,7 +152,7 @@ export async function upload(req, res) {
     )
   ).rows[0];
   if (existing) {
-    assert(!existing.studio_envelope_id,409,"Completed agreements are read-only.");
+    assert(!existing.studio_envelope_id&&!existing.automation_item_id,409,"Completed agreements are read-only.");
     assert(
       existing.uploaded_by === req.user.id &&
         existing.case_id === caseId &&
@@ -373,8 +374,9 @@ export async function content(req, res) {
   assert(d.state === "ready", 409, "This document is not available");
   const range = req.headers.range;
   assert(!range || /^bytes=\d*-\d*$/.test(range), 416, "Unsupported range");
-  if(d.studio_envelope_id){
-    const e=await readCompletedAgreement(pool,d.studio_envelope_id),buffer=e.working_pdf;
+  if(d.studio_envelope_id||d.automation_item_id){
+    const buffer=d.automation_item_id?(await pool.query("SELECT pdf FROM legalflow.automation_items WHERE id=$1 AND status='approved'",[d.automation_item_id])).rows[0]?.pdf:(await readCompletedAgreement(pool,d.studio_envelope_id)).working_pdf;
+    assert(buffer,404,"Document unavailable");
     let start=0,end=buffer.length-1;
     if(range){
       const [a,b]=range.slice(6).split("-");

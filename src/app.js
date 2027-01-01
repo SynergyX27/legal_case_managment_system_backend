@@ -100,6 +100,7 @@ export function createApp() {
   app.all(TWILIO_INCOMING_SMS_PATH, (req, res) => res.set("Allow", "POST").status(405).end());
   app.use("/api/public/sms-consent",createSmsConsentRouter());
   app.use("/api/cases/import/commit", express.json({ limit: "10mb" }));
+  app.use("/api/document-automation", express.json({ limit: "12mb" }));
   app.use("/api", express.json({ limit: "1mb" }));
   const Store = PgStore(session);
   app.use(

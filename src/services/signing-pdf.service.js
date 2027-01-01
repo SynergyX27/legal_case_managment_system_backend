@@ -1,3 +1,5 @@
+import PDFKit from "pdfkit";
+import {fileURLToPath} from "node:url";
 import { PDFDocument, PDFName, PDFDict, PDFSignature, PDFTextField, StandardFonts, rgb, PDFArray, PDFRef, PDFStream } from "pdf-lib";
 import { createHash } from "node:crypto";
 import { assert } from "../utils/errors.js";
@@ -165,6 +167,17 @@ export async function completePdf(source, png, fieldNames = null, details=null) 
     }
     if(!image){
       const val=details?.typedSignature;assert(typeof val==="string"&&val.trim(),422,"Create your signature.");
+      if(!details?.signatureStyle||details.signatureStyle==="classic"){
+        const area=await new Promise((resolve,reject)=>{
+          const source=new PDFKit({size:[r.width,r.height],margin:0,autoFirstPage:true});const chunks=[];
+          source.on("data",v=>chunks.push(v));source.on("end",()=>resolve(Buffer.concat(chunks)));source.on("error",reject);
+          try{source.font(fileURLToPath(new URL("../../assets/fonts/Z003-MediumItalic.otf",import.meta.url))).fontSize(Math.min(32,r.height-4));
+            const size=Math.min(source._fontSize,(r.width-4)*source._fontSize/Math.max(source.widthOfString(val),1));assert(size>=5,422,"Signature does not fit the field.");
+            source.fontSize(size).fillColor("#172b45").text(val,2,Math.max(0,(r.height-size)/2),{lineBreak:false});source.end();
+          }catch(e){source.end();reject(e);}
+        });
+        const [overlay]=await doc.embedPdf(area,[0]);pages[page].drawPage(overlay,{x:r.x,y:r.y,width:r.width,height:r.height});continue;
+      }
       const script=await doc.embedFont(({classic:StandardFonts.TimesRomanItalic,modern:StandardFonts.HelveticaOblique,bold:StandardFonts.TimesRomanBoldItalic})[details?.signatureStyle]||StandardFonts.TimesRomanItalic);
       let size=Math.min(28,r.height-4);
       try{size=Math.min(size,(r.width-4)*size/Math.max(script.widthOfTextAtSize(val,size),1));}catch{assert(false,422,"Use a signature image for unsupported characters.");}
