@@ -13,3 +13,6 @@ Back up PostgreSQL. Deploy the backend first. From the backend project root run 
 
 ## Boundaries
 Templates/collections are user-owned; saved signatures are explicitly shareable with office users. Case access is always scoped; customer accounts cannot modify original case data. A saved signature revocation blocks future generation; previously generated documents and queued snapshot jobs retain their original marks. PDF automation supports paragraph formatting, page layout, tables, images, page breaks and signature markers; exact Microsoft Word pagination/advanced formatting is not guaranteed. Up to 10,000 documents per job, up to 150 MB of template snapshots, 12 MB per generated PDF, 100 MB combined export, and 5 MB per email attachment. Very large jobs can be split. Generation errors require correcting the template and creating a new job. The classic signature font is bundled in all three sources with its license. Production delivery, native build/device checks and real case data were not tested here.
+
+## Complete case placeholders
+The Word picker now receives 53 built-in definitions and existing custom case fields from the backend. See CASE_PLACEHOLDER_CATALOG.md for the field list, access rules and deployment notes.

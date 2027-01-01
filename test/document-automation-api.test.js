@@ -24,6 +24,22 @@ test("automation API requires review, uses customer boundaries, files PDF and qu
  async function client(identity){let cookie="",csrf="";const call=async(path,method="GET",body)=>{const r=await fetch(base+path,{method,headers:{Origin:"http://localhost:8080",...(cookie?{Cookie:cookie}:{}),...(csrf?{"X-CSRF-Token":csrf}:{}),...(body?{"Content-Type":"application/json"}:{})},body:body?JSON.stringify(body):undefined});if(r.headers.get("set-cookie"))cookie=r.headers.get("set-cookie").split(";")[0];const data=r.headers.get("content-type")?.includes("json")?await r.json():await r.arrayBuffer();if(data?.csrfToken)csrf=data.csrfToken;return {status:r.status,data};};await call("/auth/session");assert.equal((await call("/auth/login","POST",{identity,password:"Test-password-12345"})).status,200);const terms=(await call("/moderation/terms")).data;assert.equal((await call("/moderation/terms","POST",{version:terms.version,accepted:true})).status,200);return call;}
  const c=await client("customer"),o=await client("owner");const root="/document-automation";
  const opts=await c(root+"/options");assert.equal(opts.status,200,JSON.stringify(opts.data));assert.deepEqual(opts.data.cases.map(v=>v.id),["c1"]);
+ // Verify expanded catalog, relationship resolution and protected values through the API.
+ assert.equal(opts.data.fields.vis_ri,"visRI");assert.equal(opts.data.fields.monthly_rent,"monthlyRent");assert.equal(opts.data.fields.assigned_staff,"staff.name");
+ assert.ok(!opts.data.fields.notes&&!opts.data.fields.service_instructions);
+ const ownerCatalog=await o(root+"/options");assert.equal(ownerCatalog.data.fields.notes,"notes");
+ const makeTemplate=(text,mappings={})=>({name:"Case field audit",blocks:[{type:"paragraph",paragraph:{runs:[{text}]}}],layout:{paper:"letter",landscape:false,margin:"normal"},mappings});
+ assert.equal((await c(root+"/templates","POST",makeTemplate("(@notes)"))).status,403);
+ assert.equal((await c(root+"/templates","POST",makeTemplate("(@alias)",{alias:"instructions"}))).status,403);
+ await pool.query("UPDATE legalflow.cases SET data=data||$1::jsonb WHERE id='c1'",[{refId:"GA27-00001",attorney:"Attorney Name",residentPhone:"4045550100",monthlyRent:600,moneyOwed:1200,visRI:"Ready",unit:"B2",serviceTime:"10:00",notes:"Internal only"}]);
+ const fullTemplate=await c(root+"/templates","POST",makeTemplate("(@ref_id) (@attorney) (@resident_phone) (@monthly_rent) (@balance_owed) (@vis_ri) (@unit) (@service_time) (@assigned_staff) (@case_manager)"));
+ assert.equal(fullTemplate.status,200,JSON.stringify(fullTemplate.data));
+ const expandedInput={templateIds:[fullTemplate.data.id],caseIds:["c1"]};
+ const expandedCheck=await c(root+"/preflight","POST",expandedInput);assert.deepEqual(expandedCheck.data.missing,[]);
+ const expandedJob=await c(root+"/jobs","POST",expandedInput);assert.equal(expandedJob.status,200,JSON.stringify(expandedJob.data));
+ const expandedValues=(await pool.query("SELECT field_values FROM legalflow.automation_items WHERE job_id=$1",[expandedJob.data.id])).rows[0].field_values;
+ assert.deepEqual(expandedValues,{ref_id:"GA27-00001",attorney:"Attorney Name",resident_phone:"4045550100",monthly_rent:"600.00",balance_owed:"1200.00",vis_ri:"Ready",unit:"B2",service_time:"10:00",assigned_staff:"owner",case_manager:"owner"});
+ await transaction(generateNext);
  const tpl=await c(root+"/templates","POST",{name:"Notification",blocks:[{type:"paragraph",paragraph:{runs:[{text:"Dear (@znme), case (@tscne) — (@address)"}]}}],layout:{paper:"letter",landscape:false,margin:"normal"}});assert.equal(tpl.status,200,JSON.stringify(tpl.data));
  const data={templateIds:[tpl.data.id],caseIds:["c1"],recipients:{c1:"jane@test.invalid"}};
  assert.equal((await c(root+"/preflight","POST",{...data,caseIds:["c2"]})).status,404);

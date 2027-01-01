@@ -8,7 +8,8 @@ import {can,caseScope,visible} from "../services/access.service.js";
 import {assert} from "../utils/errors.js";
 import {audit} from "../models/audit.model.js";
 import {caseInput} from "../validators/schemas.js";
-import {fields,sources,codes,resolveValues,combinePdfs,archiveItem} from "../services/document-automation.service.js";
+import {fields,codes,resolveValues,combinePdfs,archiveItem} from "../services/document-automation.service.js";
+import {catalogFor,allowedSources,defaultSource,fieldDefinitions,loadCasePlaceholderRows} from "../services/case-placeholder-catalog.js";
 import {env} from "../config/env.js";
 import JSZip from "jszip";
 const r=Router();export default r;
@@ -22,7 +23,19 @@ const email=z.string().trim().email().max(254);
 const batch=z.object({templateIds:z.array(id).min(1).max(30),caseIds:z.array(id).max(1000),overrides:z.record(z.record(code,z.string().max(4000))).default({}),recipients:z.record(z.union([email,z.literal("")])).default({}),persist:z.boolean().default(false)});
 r.use((req,res,next)=>{const u=req.user;assert(u?.status==="Active"&&(u.role==="customer"&&u.client_id||can(u,"document_studio.manage")&&can(u,"cases.details")&&can(u,"files.legal")),403,"Document automation permission required");next();});
 async function owned(db,table,id,u){const v=(await db.query("SELECT * FROM legalflow."+table+" WHERE id=$1 AND owner_id=$2",[id,u.id])).rows[0];assert(v,404,"Record not found");return v;}
-async function validateMappings(db,v){for(const src of Object.values(v.mappings)){if(sources.includes(src))continue;assert(src.startsWith("custom.")&&(await db.query("SELECT 1 FROM legalflow.custom_fields WHERE id=$1",[src.slice(7)])).rowCount,422,"Choose a supported case field.");}}
+async function validateMappings(db,v,user){
+ const allowed=allowedSources(user);
+ const used=codes(v.blocks);
+ const checked=new Set([...Object.values(v.mappings||{}),...used.map(k=>Object.hasOwn(v.mappings||{},k)?v.mappings[k]:defaultSource(k))]);
+ const customIds=[];
+ for(const src of checked){
+   if(allowed.has(src))continue;
+   if(src.startsWith("custom.")){customIds.push(src.slice(7));continue;}
+   assert(false,403,"A template field is not available to your account. Choose an authorized data source.");
+ }
+ if(customIds.length){const found=(await db.query("SELECT id FROM legalflow.custom_fields WHERE id=ANY($1::text[])",[customIds])).rows;assert(found.length===new Set(customIds).size,422,"Choose a supported case field.");}
+ return used.map(k=>Object.hasOwn(v.mappings||{},k)?v.mappings[k]:defaultSource(k));
+}
 async function signature(db,id,u){const v=(await db.query("SELECT * FROM legalflow.automation_signatures WHERE id=$1 AND (owner_id=$2 OR grants ? $2)",[id,u.id])).rows[0];assert(v,403,"Signature not authorized");return v;}
 async function checkCase(db,u,id){const v=(await db.query("SELECT c.*,cl.data AS client FROM legalflow.cases c JOIN legalflow.clients cl ON cl.id=c.client_id WHERE c.id=$1",[id])).rows[0];assert(visible(u,v),404,"Case not found");return v;}
 async function items(db,u,jobId,lock=false,metadata=false,onlyIds=null){await owned(db,"automation_jobs",jobId,u);const rows=(await db.query(`SELECT ${metadata?"i.id,i.case_id,i.name,i.status,i.error,i.recipient,i.signing_envelope_id":"i.*"},o.state AS email_status,o.last_error AS email_error,e.status AS signing_status FROM legalflow.automation_items i LEFT JOIN legalflow.email_outbox o ON o.id='automation-'||i.id LEFT JOIN legalflow.studio_envelopes e ON e.id=i.signing_envelope_id WHERE i.job_id=$1 AND ($2::text[] IS NULL OR i.id=ANY($2::text[])) ORDER BY i.position,i.id`+(lock?" FOR UPDATE OF i":""),[jobId,onlyIds])).rows;const ids=[...new Set(rows.map(i=>i.case_id).filter(Boolean))];if(ids.length){const cases=(await db.query("SELECT * FROM legalflow.cases WHERE id=ANY($1::text[])",[ids])).rows;assert(cases.length===ids.length&&cases.every(c=>visible(u,c)),404,"Case not found");}return rows;}
@@ -33,9 +46,9 @@ r.get("/options",async(req,res)=>{const u=req.user,s=caseScope(u);const cases=(a
  const jobs=(await pool.query("SELECT j.id,j.created_at,count(i.id)::int AS total,count(i.id) FILTER(WHERE i.status='approved')::int AS approved FROM legalflow.automation_jobs j LEFT JOIN legalflow.automation_items i ON i.job_id=j.id WHERE j.owner_id=$1 GROUP BY j.id ORDER BY j.created_at DESC LIMIT 100",[u.id])).rows;
  const people=u.role==="customer"?[]:(await pool.query("SELECT id,name FROM legalflow.users WHERE status='Active' AND role IN ('owner','manager','staff') ORDER BY email LIMIT 1000")).rows;
  const custom=(await pool.query("SELECT id,data->>'label' AS label FROM legalflow.custom_fields ORDER BY id")).rows;
- res.json({cases,templates,collections,jobs,signatures,people,fields,sources:[...sources,...custom.map(f=>"custom."+f.id)],sourceLabels:Object.fromEntries(custom.map(f=>["custom."+f.id,f.label||f.id])),canPersist:can(u,"cases.edit"),emailEnabled:env.SMTP_ENABLED});});
-r.post("/templates",async(req,res)=>{const v=template.parse(req.body),key=randomUUID();await validateMappings(pool,v);for(const b of v.blocks)if(b.type==="signature")await signature(pool,b.signatureId,req.user);await pool.query("INSERT INTO legalflow.automation_templates(id,owner_id,name,blocks,layout,mappings) VALUES($1,$2,$3,$4,$5,$6)",[key,req.user.id,v.name,JSON.stringify(v.blocks),v.layout,v.mappings]);res.json({id:key});});
-r.put("/templates/:id",async(req,res)=>{const v=template.parse(req.body);await validateMappings(pool,v);await owned(pool,"automation_templates",req.params.id,req.user);for(const b of v.blocks)if(b.type==="signature")await signature(pool,b.signatureId,req.user);await pool.query("UPDATE legalflow.automation_templates SET name=$3,blocks=$4,layout=$5,mappings=$6,updated_at=now() WHERE id=$1 AND owner_id=$2",[req.params.id,req.user.id,v.name,JSON.stringify(v.blocks),v.layout,v.mappings]);res.json({ok:true});});
+ res.json({cases,templates,collections,jobs,signatures,people,...catalogFor(u,custom),canPersist:can(u,"cases.edit"),emailEnabled:env.SMTP_ENABLED});});
+r.post("/templates",async(req,res)=>{const v=template.parse(req.body),key=randomUUID();await validateMappings(pool,v,req.user);for(const b of v.blocks)if(b.type==="signature")await signature(pool,b.signatureId,req.user);await pool.query("INSERT INTO legalflow.automation_templates(id,owner_id,name,blocks,layout,mappings) VALUES($1,$2,$3,$4,$5,$6)",[key,req.user.id,v.name,JSON.stringify(v.blocks),v.layout,v.mappings]);res.json({id:key});});
+r.put("/templates/:id",async(req,res)=>{const v=template.parse(req.body);await validateMappings(pool,v,req.user);await owned(pool,"automation_templates",req.params.id,req.user);for(const b of v.blocks)if(b.type==="signature")await signature(pool,b.signatureId,req.user);await pool.query("UPDATE legalflow.automation_templates SET name=$3,blocks=$4,layout=$5,mappings=$6,updated_at=now() WHERE id=$1 AND owner_id=$2",[req.params.id,req.user.id,v.name,JSON.stringify(v.blocks),v.layout,v.mappings]);res.json({ok:true});});
 r.delete("/templates/:id",async(req,res)=>{await transaction(async db=>{await owned(db,"automation_templates",req.params.id,req.user);await db.query("UPDATE legalflow.automation_collections SET template_ids=template_ids-$1::text WHERE owner_id=$2",[req.params.id,req.user.id]);await db.query("DELETE FROM legalflow.automation_templates WHERE id=$1 AND owner_id=$2",[req.params.id,req.user.id]);});res.json({ok:true});});
 r.post("/collections",async(req,res)=>{const v=z.object({name,templateIds:z.array(id).min(1).max(30)}).parse(req.body);for(const t of v.templateIds)await owned(pool,"automation_templates",t,req.user);const key=randomUUID();await pool.query("INSERT INTO legalflow.automation_collections VALUES($1,$2,$3,$4)",[key,req.user.id,v.name,JSON.stringify([...new Set(v.templateIds)])]);res.json({id:key});});
 r.delete("/collections/:id",async(req,res)=>{await pool.query("DELETE FROM legalflow.automation_collections WHERE id=$1 AND owner_id=$2",[req.params.id,req.user.id]);res.json({ok:true});});
@@ -45,9 +58,11 @@ r.put("/signatures/:id/grants",async(req,res)=>{const {grants}=z.object({grants:
 r.delete("/signatures/:id",async(req,res)=>{await transaction(async db=>{await owned(db,"automation_signatures",req.params.id,req.user);await db.query("DELETE FROM legalflow.automation_signatures WHERE id=$1",[req.params.id]);await audit(db,req.user,"automation.signature.revoked",req.params.id);});res.json({ok:true});});
 async function prepare(db,u,v,commit){
  const templateIds=[...new Set(v.templateIds)],caseIds=[...new Set(v.caseIds)],cs=caseIds.length?[]:[null];
- if(caseIds.length){const rows=(await db.query("SELECT c.*,cl.data AS client FROM legalflow.cases c JOIN legalflow.clients cl ON cl.id=c.client_id WHERE c.id=ANY($1::text[])",[caseIds])).rows;const byId=new Map(rows.map(c=>[c.id,c]));for(const cid of caseIds){const c=byId.get(cid);assert(visible(u,c),404,"Case not found");cs.push(c);}}
- assert(cs.length*templateIds.length<=10000,422,"Limit each batch to 10,000 documents");
- const templates=[];for(const t of templateIds){const tpl=await owned(db,"automation_templates",t,u);for(const b of tpl.blocks)if(b.type==="signature"){const s=await signature(db,b.signatureId,u);b.value=s.value;b.ownerId=s.owner_id;}templates.push(tpl);}
+ assert(Math.max(1,caseIds.length)*templateIds.length<=10000,422,"Limit each batch to 10,000 documents");
+ const templates=[],usedSources=new Set();
+ for(const t of templateIds){const tpl=await owned(db,"automation_templates",t,u);for(const source of await validateMappings(db,tpl,u))usedSources.add(source);for(const b of tpl.blocks)if(b.type==="signature"){const s=await signature(db,b.signatureId,u);b.value=s.value;b.ownerId=s.owner_id;}templates.push(tpl);}
+ const needFinancial=fieldDefinitions.some(d=>d.access==="financial"&&usedSources.has(d.source));
+ if(caseIds.length){const rows=await loadCasePlaceholderRows(db,caseIds,u,visible,needFinancial);const byId=new Map(rows.map(c=>[c.id,c]));for(const cid of caseIds){const c=byId.get(cid);assert(c,404,"Case not found");cs.push(c);}}
  const missing=[],prepared=[];
  const jobId=randomUUID();
  for(const c of cs){const key=c?.id||"manual",over=v.overrides[key]||{};let changes={};for(const t of templates){

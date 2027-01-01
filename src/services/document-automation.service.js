@@ -2,19 +2,15 @@ import PDFDocument from "pdfkit";
 import {PDFDocument as LibPDF} from "pdf-lib";
 import {fileURLToPath} from "node:url";
 import {randomUUID,createHash} from "node:crypto";
-export const fields = {
- znme:"residentName", tscne:"number", dtxc:"today", plaintiff:"plaintiff", address:"residentAddress",
- title:"title", service_date:"serviceDate", court:"court", county:"county", city:"city", state:"state", zip:"zip",
- ref:"ref", client_name:"client.name", client_email:"client.email", recipient_email:"manual"
-};
-export const sources = [...new Set([...Object.values(fields),"manual"])];
+import { defaultSource, fieldValue } from "./case-placeholder-catalog.js";
+export {fields,sources} from "./case-placeholder-catalog.js";
 const token=/\(\s*@([a-zA-Z][a-zA-Z0-9_]{0,63})\s*\)/g;
 export function paragraphs(blocks){return blocks.flatMap(b=>b.type==="paragraph"?[b.paragraph]:b.type==="table"?b.rows.flat(2):[]);}
 export function codes(blocks){return [...new Set(paragraphs(blocks).flatMap(p=>Array.from(p.runs.map(r=>r.text).join("").matchAll(token),m=>m[1])))];}
 export function resolveValues(template, c, overrides={}, today=new Date().toISOString().slice(0,10)){
  const values={}; for(const code of codes(template.blocks)){
- const src=Object.hasOwn(template.mappings,code)?template.mappings[code]:(Object.hasOwn(fields,code)?fields[code]:"manual");
- const original=src==="today"?today:src==="number"?c?.number:src.startsWith("client.")?c?.client?.[src.slice(7)]:src==="manual"?undefined:src.startsWith("custom.")?c?.data?.custom?.[src.slice(7)]:c?.data?.[src];
+ const src=Object.hasOwn(template.mappings||{},code)?template.mappings[code]:defaultSource(code);
+ const original=fieldValue(src,c,today);
  values[code]=Object.hasOwn(overrides,code)?overrides[code]:original==null?"":String(original);
  }return values;
 }
